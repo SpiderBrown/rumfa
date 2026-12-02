@@ -1,4 +1,4 @@
-import { Component, computed, inject, signal } from '@angular/core';
+import { Component, computed, effect, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { Router, RouterLink } from '@angular/router';
 import { IonButton, IonContent, IonFab, IonIcon } from '@ionic/angular';
@@ -13,7 +13,7 @@ import { CheckinFlow } from '../core/checkin-flow';
 import { Checklist, DAY_STAGES, type ChecklistItem, type DayStage } from '../core/checklist';
 import { DayJourney } from '../core/day';
 import { IrevChecks } from '../core/irev-checks';
-import { Tasks } from '../core/tasks';
+import { TASK_TYPES, Tasks, type FieldTask } from '../core/tasks';
 import { LiveCount } from '../core/live-count';
 import { type Stage, UnitFiguresService } from '../core/unit-figures';
 
@@ -56,11 +56,11 @@ const ITEM = Object.fromEntries(UNIT_FIGURE_ITEMS.map((i) => [i.key, i]));
       <button routerLink="/callback"><span class="ico grey"><ion-icon name="call" /></span>{{ t('Ask to be called') }}</button>
     </div>
 
-    <!-- Tasks the situation room sent me -->
+    <!-- Tasks the situation room or my coordinator sent me -->
     @for (k of tasks.open(); track k.id) {
       <button class="card roomtask" (click)="openTask(k.id)">
-        <span class="ico blue"><ion-icon name="headset" /></span>
-        <span class="rt"><small>{{ t('Task from the room') }}@if (!k.seen_at) { · <b class="new">{{ t('New') }}</b> }</small><b>{{ k.title }}</b></span>
+        <span class="ico blue"><ion-icon [name]="taskIcon(k)" /></span>
+        <span class="rt"><small>{{ t(k.kind === 'direct' ? 'Task from your coordinator' : 'Task from the room') }}@if (!k.seen_at) { · <b class="new">{{ t('New') }}</b> }</small><b>{{ k.title }}</b></span>
         <ion-icon name="chevron-forward" />
       </button>
     }
@@ -170,11 +170,6 @@ const ITEM = Object.fromEntries(UNIT_FIGURE_ITEMS.map((i) => [i.key, i]));
                       <div class="sub">{{ resultSent() ? t('Result sent') : t('The figures you already sent are filled in for you.') }}</div>
                       <ion-button expand="block" [fill]="resultSent() ? 'outline' : 'solid'" routerLink="/result">
                         <ion-icon slot="start" name="document-text" />{{ resultSent() ? t('Correct the result') : t('Fill in the result sheet') }}</ion-button>
-                      @if (irev.pending().length) {
-                        <ion-button expand="block" color="warning" routerLink="/irev-check"><ion-icon slot="start" name="alert-circle" />{{ t('Check your sheet against IReV') }}</ion-button>
-                      } @else if (resultSent()) {
-                        <ion-button expand="block" fill="clear" routerLink="/irev-check">{{ irev.list().length ? t('Your IReV check') : t('Is your sheet on IReV yet?') }}</ion-button>
-                      }
                     </div>
                   }
 
@@ -182,6 +177,32 @@ const ITEM = Object.fromEntries(UNIT_FIGURE_ITEMS.map((i) => [i.key, i]));
               }
             }
           </div>
+        }
+      </section>
+    }
+    <!-- The last part: IReV. It looks different because it does not depend on the agent: it waits for INEC to upload the sheet -->
+    @if (api.isAgent()) {
+      <section class="irevstep" [class.ready]="irev.pending().length" [class.done]="irevState() === 'matches'" [class.bad]="irevState() === 'differs'">
+        <div class="ih">
+          <span class="cloud"><ion-icon [name]="irevState() === 'matches' ? 'cloud-done' : irev.pending().length ? 'alert-circle' : 'cloud-download-outline'" /></span>
+          <div class="grow"><small>{{ t('Last step · waits for INEC') }}</small><b>{{ t('Check IReV') }}</b></div>
+          @if (irev.pending().length) { <span class="tag">{{ t('Ready') }}</span> }
+        </div>
+        @switch (irevState()) {
+          @case ('no_result') { <p>{{ t('Send your result first. Then Rumfa watches IReV for your unit and tells you when the sheet is there.') }}</p> }
+          @case ('waiting') {
+            <p>{{ t('Waiting for INEC to upload your sheet. Rumfa looks every 5 minutes and sends you a notification.') }}
+              @if (irev.lastLook(); as at) { <span class="sub">{{ t('Last looked') }} {{ clock(at) }}</span> }</p>
+            <ion-button expand="block" fill="outline" (click)="lookNow()" [disabled]="looking()">{{ t('Look now') }}</ion-button>
+          }
+          @case ('ready') {
+            <p>{{ t('Your sheet is on IReV. Compare it with the one you signed: if anything is different, the room opens a case with both sheets as evidence.') }}</p>
+            <ion-button expand="block" color="warning" routerLink="/irev-check"><ion-icon slot="start" name="alert-circle" />{{ t('Compare with IReV now') }}</ion-button>
+          }
+          @case ('matches') { <p><ion-icon name="checkmark-circle" class="okic" /> {{ t('IReV matches your sheet. Your day is done, thank you.') }}</p>
+            <ion-button expand="block" fill="clear" routerLink="/irev-check">{{ t('See the IReV sheet') }}</ion-button> }
+          @case ('differs') { <p>{{ t('You reported that IReV is different. The room has it, with both sheets.') }}</p>
+            <ion-button expand="block" fill="clear" routerLink="/irev-check">{{ t('See your IReV check') }}</ion-button> }
         }
       </section>
     }
@@ -197,6 +218,17 @@ const ITEM = Object.fromEntries(UNIT_FIGURE_ITEMS.map((i) => [i.key, i]));
     }
   </ion-content>`,
   styles: `
+    .irevstep { margin: 14px 12px 0; padding: 14px; border-radius: 18px; border: 2px dashed #93c5fd; background: #f0f7ff; }
+    .irevstep.ready { border-style: solid; border-color: #f59e0b; background: #fffbeb; box-shadow: 0 0 0 4px rgba(245,158,11,.15); }
+    .irevstep.done { border-style: solid; border-color: #86efac; background: #f0fdf4; } .irevstep.bad { border-style: solid; border-color: #fca5a5; background: #fef2f2; }
+    .irevstep .ih { display: flex; align-items: center; gap: 12px; } .irevstep .grow { flex: 1; }
+    .irevstep .grow small { display: block; font-size: 12px; font-weight: 700; color: #1d4ed8; text-transform: uppercase; letter-spacing: .04em; }
+    .irevstep .grow b { font-size: 18px; }
+    .irevstep .cloud { width: 42px; height: 42px; border-radius: 12px; background: #dbeafe; color: #1d4ed8; display: grid; place-items: center; font-size: 24px; }
+    .irevstep.ready .cloud { background: #fde68a; color: #92400e; } .irevstep.done .cloud { background: #bbf7d0; color: #166534; }
+    .irevstep .tag { background: #f59e0b; color: #fff; font-size: 12px; font-weight: 800; padding: 3px 10px; border-radius: 999px; }
+    .irevstep p { margin: 10px 0 6px; color: var(--r-ink-2); } .irevstep .sub { display: block; font-size: 12px; color: var(--r-muted); margin-top: 4px; }
+    .okic { color: #16a34a; vertical-align: -3px; }
     .hero { margin: 12px 12px 0; padding: 16px; border-radius: 20px; background: linear-gradient(135deg, #0f766e, #115e59); color: #fff; box-shadow: 0 6px 18px rgba(15,118,110,.25); }
     .hero-top { display: flex; justify-content: space-between; align-items: center; font-size: 13px; }
     .eyebrow { font-weight: 800; letter-spacing: .06em; text-transform: uppercase; opacity: .85; } .count { opacity: .85; }
@@ -277,6 +309,7 @@ export default class UnitPage {
   private opened = signal<DayStage | 'none' | null>(null);
 
   tasks = inject(Tasks);
+  taskIcon(k: FieldTask) { return (TASK_TYPES[k.task_type] ?? TASK_TYPES.go_there).icon; }
   openTask(id: string) { void this.router.navigate(['/task', id]); }
   constructor() { this.tasks.start(); if (this.api.isAgent()) { void this.lc.open(); this.irev.watch(() => this.resultSent()); } }
 
@@ -296,6 +329,27 @@ export default class UnitPage {
   turnout = computed(() => { const l = this.latest(); return l.registered && l.accredited != null ? l.accredited / l.registered : null; });
   resultSent = this.day.resultSent;
   irev = inject(IrevChecks);
+  looking = signal(false);
+  /** Where the IReV step stands: no result yet, waiting for INEC, sheet ready to compare, or answered */
+  irevState = computed<'no_result' | 'waiting' | 'ready' | 'matches' | 'differs'>(() => {
+    if (this.irev.pending().length) return 'ready';
+    const last = this.irev.list()[0];
+    if (last?.status === 'matches' || last?.status === 'differs') return last.status;
+    return this.resultSent() ? 'waiting' : 'no_result';
+  });
+  private seenReady = 0;
+  /** The sheet appearing while the app is open: say so (the push notification covers the app being closed) */
+  private readyAlert = effect(() => {
+    const n = this.irev.pending().length;
+    if (n > this.seenReady) { navigator.vibrate?.([300, 150, 300]); void this.ui.toast(this.t('Your sheet is on IReV. Compare it now.'), 'medium'); }
+    this.seenReady = n;
+  });
+  async lookNow() {
+    this.looking.set(true);
+    try { await this.ui.toast(this.t(await this.irev.checkNow()), 'medium'); await this.irev.load(); } catch (e) { await this.ui.error(e); }
+    this.looking.set(false);
+  }
+  clock(ms: number) { return new Date(ms).toLocaleTimeString('en-GB', { hour: 'numeric', minute: '2-digit', hour12: true }); }
   countDone = this.day.countDone;
   total = computed(() => { const c = this.lc.state(); return c ? Object.values(c.counts).reduce((a, b) => a + b, 0) + c.invalid : 0; });
   tasksOf(id: DayStage) { return this.day.tasksOf(id); }

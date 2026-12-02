@@ -1,4 +1,4 @@
-import { Component, OnDestroy, computed, effect, inject, input, signal } from '@angular/core';
+import { Component, OnDestroy, computed, effect, inject, input, signal, untracked } from '@angular/core';
 import { RouterLink } from '@angular/router';
 import { FormsModule } from '@angular/forms';
 import { DatePipe, DecimalPipe, JsonPipe } from '@angular/common';
@@ -13,6 +13,7 @@ import { kindOf } from '../../core/queues';
 import { LiveViewer } from './live-viewer';
 import { MediaItem, MediaThumb, MediaViewer, mediaType } from '../../core/media';
 import type { CaseRow } from './queue';
+import { OUTCOMES, TASK_TYPES, TASK_TYPE_ORDER, defaultTaskType, taskStatus, taskSteps, type CaseTask } from '../../core/tasks';
 
 interface Person { id: string; full_name: string; phone: string; role: string; level: string; area_code: string; deputy_of?: string | null }
 interface Contact { id: string; agency: string; title: string; person_name: string | null; level: string; area_code: string; status: string; source_type: string; last_call_ok_at: string | null }
@@ -33,8 +34,10 @@ const HIDDEN_EVENTS = ['report_merged', 'created'];
   selector: 'app-case-detail',
   imports: [RouterLink, FormsModule, DatePipe, DecimalPipe, JsonPipe, MatButtonModule, MatIconModule, MatMenuModule, MatTooltipModule, AgoPipe, LiveViewer, MediaThumb],
   template: `
+  <!-- Opening a case: a bar runs at the top, and the previous case fades until the new one is here -->
+  @if (loading()) { <div class="loadbar" role="progressbar" aria-label="Opening the case"><i></i></div> }
   @if (c(); as c) {
-  <div class="wrap" [class.embedded]="embedded()">
+  <div class="wrap" [class.embedded]="embedded()" [class.stale]="c.id !== id()" [attr.aria-busy]="loading()">
   @if (!embedded()) { <a routerLink="/room" class="back"><mat-icon>arrow_back</mat-icon> Situation room</a> }
 
   <!-- What, where, how long is left, and the actions -->
@@ -168,6 +171,13 @@ const HIDDEN_EVENTS = ['report_merged', 'created'];
               <div class="e-body">
                 <div><b>{{ e.who }}</b> <span class="muted">· {{ e.what }}</span></div>
                 @if (e.body) { <div class="txt">{{ e.body }}</div> }
+                @if (e.kind === 'report' && e.data.geo; as g) {
+                  <!-- Where the reporter's phone was: opens the exact spot on the map -->
+                  <a class="pin" [href]="'https://www.google.com/maps/search/?api=1&query=' + g.lat + ',' + g.lng" target="_blank" rel="noopener">
+                    <mat-icon aria-hidden="true">location_on</mat-icon>Reported from {{ g.lat.toFixed(5) }}, {{ g.lng.toFixed(5) }}@if (g.accuracy_m) { · ±{{ g.accuracy_m | number: '1.0-0' }} m }
+                    @if (g.distance_m != null && g.distance_m > 1500) { · {{ g.distance_m / 1000 | number: '1.0-1' }} km from the unit }</a>
+                  @if (g.outside_lga) { <span class="outside">Sent from outside their LGA: check before acting on it</span> }
+                }
                 @if (e.kind === 'report' && e.data.media_paths?.length) {
                   <div class="thumbs">@for (m of e.data.media_paths; track $index) { <app-media-thumb [items]="evidence()" [index]="evIndex('incident', e.data.id, $index)" [size]="150" [height]="104" /> }</div>
                 }
@@ -204,6 +214,26 @@ const HIDDEN_EVENTS = ['report_merged', 'created'];
       }
       @case ('people') {
         <div class="plist">
+          @if (tasks().length) {
+            <h4>Tasks sent</h4>
+            @for (k of tasks(); track k.id) {
+              <div class="ktask">
+                <div class="khead"><mat-icon>{{ taskType(k).icon }}</mat-icon>
+                  <div class="grow"><b>{{ k.title }}</b>
+                    <div class="muted xs">{{ taskType(k).label }} · to {{ k.assignee?.full_name ?? 'someone' }} · {{ k.created_at | ago }}</div></div>
+                  <span class="kst" [class]="k.status">{{ taskStatus(k) }}</span></div>
+                <div class="ksteps">
+                  @for (s of taskSteps(k); track s.label) { <span [class.done]="s.at"><mat-icon>{{ s.at ? 'check_circle' : 'radio_button_unchecked' }}</mat-icon>{{ s.label }}</span> }
+                </div>
+                @if (k.tries) { <div class="muted xs">{{ k.tries }} call(s), {{ k.missed }} not answered</div> }
+                @if (k.arrived_distance_m != null) { <div class="muted xs">Arrived {{ far(k.arrived_distance_m) }}</div> }
+                @if (k.outcome) { <div class="kout" [class]="k.outcome">{{ outcomes[k.outcome] }}</div> }
+                @if (k.status === 'cleared' && k.cleared_reason) { <div class="muted xs">{{ k.cleared_reason }}</div> }
+                @else if (k.last_note) { <div class="muted xs">“{{ k.last_note }}”</div> }
+              </div>
+            }
+            <h4>People</h4>
+          }
           @for (p of people(); track p.id) {
             <div class="prow">
               <span class="av sm" [style.background]="tone(p.role)">{{ initials(p.full_name) }}</span>
@@ -260,9 +290,30 @@ const HIDDEN_EVENTS = ['report_merged', 'created'];
     }
   </section>
   </div>
+  } @else if (loading()) {
+    <div class="skel" aria-hidden="true"><i class="h"></i><i></i><i></i><i class="s"></i></div>
   }`,
   styles: `
-    :host { display: block; container-type: inline-size; }
+    .ktask { border: 1px solid var(--r-line, #e3e6ea); border-radius: 12px; padding: 10px 12px; margin-bottom: 8px; }
+    .khead { display: flex; gap: 10px; align-items: flex-start; } .khead > mat-icon { color: #5b3fa8; }
+    .kst { font-size: 12px; font-weight: 700; white-space: nowrap; color: #5b3fa8; } .kst.done { color: #16a34a; } .kst.cleared { color: #6b7280; }
+    .ksteps { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 8px 0 4px; font-size: 12px; color: #9aa1ab; }
+    .ksteps span { display: inline-flex; align-items: center; gap: 3px; } .ksteps mat-icon { font-size: 16px; width: 16px; height: 16px; }
+    .ksteps .done { color: #1f2937; } .ksteps .done mat-icon { color: #16a34a; }
+    .kout { font-size: 13px; font-weight: 700; color: #16a34a; margin-top: 2px; } .kout.not_sorted { color: #c2410c; } .kout.false_alarm { color: #6b7280; }
+    :host { display: block; container-type: inline-size; position: relative; }
+    .pin { display: inline-flex; align-items: center; gap: 4px; font-size: 12.5px; color: var(--r-accent); text-decoration: none; margin-top: 4px; }
+    .pin mat-icon { font-size: 16px; width: 16px; height: 16px; } .pin:hover { text-decoration: underline; }
+    .outside { display: inline-block; margin: 4px 0 0 8px; font-size: 12px; font-weight: 700; color: #b42318; background: #fdecea; border-radius: 999px; padding: 1px 9px; }
+    .loadbar { position: sticky; top: 0; z-index: 5; height: 3px; overflow: hidden; background: color-mix(in srgb, var(--r-accent) 18%, transparent); border-radius: 2px; margin-bottom: -3px; }
+    .loadbar i { position: absolute; inset: 0 auto 0 0; width: 35%; background: var(--r-accent); animation: slide 0.9s ease-in-out infinite; }
+    @keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(300%); } }
+    .wrap.stale { opacity: .45; pointer-events: none; transition: opacity .15s; }
+    .skel { display: flex; flex-direction: column; gap: 12px; padding: 4px 0; }
+    .skel i { display: block; height: 90px; border-radius: 12px; background: linear-gradient(90deg, #eef0f3 25%, #f6f7f9 50%, #eef0f3 75%); background-size: 200% 100%; animation: shimmer 1.2s linear infinite; }
+    .skel i.h { height: 150px; } .skel i.s { height: 50px; }
+    @keyframes shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
+    @media (prefers-reduced-motion: reduce) { .loadbar i, .skel i { animation: none; } }
     .wrap { display: flex; flex-direction: column; gap: 14px; }
     .back { display: inline-flex; align-items: center; gap: 4px; text-decoration: none; color: var(--r-accent); font-weight: 600; }
     .card { background: #fff; border: 1px solid var(--r-line); border-radius: var(--r-radius); }
@@ -356,6 +407,8 @@ export class CaseDetailPage implements OnDestroy {
   private timer = setInterval(() => this.tick.update((n) => n + 1), 1000);
 
   c = signal<Detail | null>(null);
+  /** Opening a case (the first load of an id): a bar shows, the previous case fades */
+  loading = signal(false);
   incidents = signal<any[]>([]);
   viewer = inject(MediaViewer);
   alerts = signal<any[]>([]);
@@ -386,7 +439,8 @@ export class CaseDetailPage implements OnDestroy {
         caption: `${when(i.reported_at)} · ${i.volunteer?.full_name ?? 'Agent'}`,
         meta: [{ label: 'Sent by', value: `${i.volunteer?.full_name ?? 'Agent'} (${label(i.volunteer?.role)})` },
           { label: 'Reported', value: when(i.reported_at) }, { label: 'Polling unit', value: i.pu_code },
-          { label: 'Sent from', value: i.source === 'app' ? 'Agent app camera' : label(i.source) }],
+          { label: 'Sent from', value: i.source === 'app' ? 'Agent app camera' : label(i.source) },
+          ...(i.geo ? [{ label: 'Reported from', value: `${i.geo.lat.toFixed(5)}, ${i.geo.lng.toFixed(5)}${i.geo.outside_lga ? ' (outside their LGA)' : ''}` }] : [])],
       }));
     }
     for (const m of this.messages()) {
@@ -454,7 +508,8 @@ export class CaseDetailPage implements OnDestroy {
   constructor() {
     this.categories.set(Object.fromEntries(this.api.categories().map((x) => [x.code, x.label])));
     void this.api.get('/people/room-staff').then((s) => this.staff.set(s as any[])).catch(() => {});
-    effect(() => { const id = this.id(); this.tab.set('timeline'); void this.load(id); this.subscribe(id); });
+    // Only the case id drives this: what load() and subscribe() read must not re-run it (else it reloads forever)
+    effect(() => { const id = this.id(); untracked(() => { this.tab.set('timeline'); void this.load(id); this.subscribe(id); }); });
   }
 
   ngOnDestroy() { this.stopLive(); this.unfollow(); clearInterval(this.timer); }
@@ -477,7 +532,11 @@ export class CaseDetailPage implements OnDestroy {
 
   async load(id: string) {
     let d: any;
-    try { d = await this.api.get<any>(`/cases/${id}`); } catch (e) { this.ui.error(e); return; }
+    const first = this.c()?.id !== id;
+    if (first) this.loading.set(true);
+    try { d = await this.api.get<any>(`/cases/${id}`); } catch (e) { this.ui.error(e); if (first) this.loading.set(false); return; }
+    if (this.id() !== id) return;   // another case was opened meanwhile: its own load fills the page
+    this.loading.set(false);
     this.c.set(d.case);
     this.incidents.set(d.incidents); this.alerts.set(d.alerts); this.events.set(d.events);
     this.suggestions.set(d.suggestions); this.liveRequest.set(d.liveView);
@@ -497,6 +556,8 @@ export class CaseDetailPage implements OnDestroy {
     this.contacts.set((d.contacts as Contact[]).filter((k) => k.status !== 'draft')
       .sort((a, b) => (rank[a.status] ?? 9) - (rank[b.status] ?? 9) || b.area_code.length - a.area_code.length));
     this.mergeTargets.set(d.mergeTargets);
+    if (first) this.tasks.set([]);
+    void this.loadTasks(id);
   }
 
   private async loadMessages() {
@@ -567,14 +628,33 @@ export class CaseDetailPage implements OnDestroy {
     await this.ui.run(() => this.api.post(`/case-suggestions/${id}/decide`, { accept }), accept ? 'Linked' : 'Dismissed');
     await this.load(this.id());
   }
+  /** A task for a coordinator: what kind first (the one that fits this kind of report is suggested), then what to do */
   async task(p: Person) {
-    const b = await this.ui.prompt(`Task for ${p.full_name}`, 'What should they do?', { multiline: true, okLabel: 'Send' });
-    if (b) await this.ui.run(() => this.api.post(`/cases/${this.id()}/tasks`, { to: p.id, text: b }), 'Task sent by app and SMS');
+    const suggested = defaultTaskType(this.c()?.category ?? '');
+    const order = [suggested, ...TASK_TYPE_ORDER.filter((x) => x !== suggested)];
+    const type = await this.ui.choose(`Task for ${p.full_name}`, 'What kind of task?',
+      order.map((v) => ({ value: v, label: TASK_TYPES[v].label + (v === suggested ? ' (suggested)' : ''), hint: TASK_TYPES[v].hint })));
+    if (!type) return;
+    const b = await this.ui.prompt(`${TASK_TYPES[type].label}: ${p.full_name}`, 'What should they do?', { multiline: true, okLabel: 'Send' });
+    if (b) {
+      await this.ui.run(() => this.api.post(`/cases/${this.id()}/tasks`, { to: p.id, text: b, type }), 'Task sent by app and SMS');
+      void this.loadTasks(this.id());
+    }
   }
+  tasks = signal<CaseTask[]>([]);
+  readonly outcomes = OUTCOMES;
+  async loadTasks(id: string) {
+    const l = await this.api.get<CaseTask[]>(`/tasks/case/${id}`).catch(() => null);
+    if (l && this.id() === id) this.tasks.set(l);
+  }
+  taskType(k: CaseTask) { return TASK_TYPES[k.task_type] ?? TASK_TYPES.go_there; }
+  taskSteps(k: CaseTask) { return taskSteps(k); }
+  taskStatus(k: CaseTask) { return taskStatus(k); }
+  far(m: number) { return m <= 300 ? 'at the place' : `${m < 1000 ? m + ' m' : (m / 1000).toFixed(1) + ' km'} from the place`; }
   async askMore(p: Person) {
     const b = await this.ui.prompt(`Ask ${p.full_name} for more`, 'Message (app and SMS)', { multiline: true, okLabel: 'Send',
       value: 'Please send more photos or a short video of this from the app, if it is safe to do so.' });
-    if (b) await this.ui.run(() => this.api.post(`/cases/${this.id()}/tasks`, { to: p.id, text: b }), `Asked ${this.first(p.full_name)}`);
+    if (b) await this.ui.run(() => this.api.post(`/cases/${this.id()}/tasks`, { to: p.id, text: b, type: 'simple' }), `Asked ${this.first(p.full_name)}`);
   }
   async liveView(p: Person) {
     const r = await this.ui.run(() => this.api.post<{ requestId: string }>(`/cases/${this.id()}/live-view`, { agentId: p.id }), `Live video requested from ${p.full_name}`);

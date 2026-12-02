@@ -6,6 +6,7 @@ import { Calls } from '../core/calls';
 import { I18n } from '../core/i18n';
 import { Ui } from '../core/ui';
 import { AgoPipe } from '../core/clock';
+import { Tasks, taskStatus, type FieldTask } from '../core/tasks';
 
 interface Work {
   person: { id: string; full_name: string; phone: string; role: string; level: string; area_code: string; unit_name: string | null; ward_name: string | null; last_seen: string | null };
@@ -15,9 +16,9 @@ interface Work {
     result: { at: string; status: string; total_valid: number } | null;
     irev: { status: string; at: string } | null;
   };
-  timeline: { at: string; kind: string; text: string; detail: string | null }[];
+  timeline: { at: string; kind: string; text: string; detail: string | null; ref: string | null }[];
 }
-interface Task { id: string; title: string; status: string; kind: string; created_at: string; cleared_reason: string | null }
+interface Task { id: string; title: string; status: string; kind: string; task_type: string; created_at: string; cleared_reason: string | null; seen_at: string | null }
 
 const KIND_ICON: Record<string, [string, string]> = {
   checkin: ['location', 'teal'], checklist: ['clipboard', 'blue'], figures: ['stats-chart', 'blue'], count: ['speedometer', 'teal'],
@@ -45,6 +46,9 @@ const KIND_ICON: Record<string, [string, string]> = {
         <button class="call" (click)="call(w.person)"><ion-icon name="call" />{{ t('Call') }}</button>
         <a class="btn" [href]="'tel:' + w.person.phone"><ion-icon name="phone-portrait" />{{ t('Phone') }}</a>
       </div>
+      @if (canTask(w.person)) {
+        <button class="give" (click)="giveTask(w.person.id)"><ion-icon name="add-circle" />{{ t('Give them a task') }}</button>
+      }
 
       @if (w.day; as d) {
         <p class="section-title">{{ t('Progress') }}</p>
@@ -62,7 +66,7 @@ const KIND_ICON: Record<string, [string, string]> = {
       } @else { <p class="hint">{{ t('No election is live yet.') }}</p> }
 
       @if (tasks().length) {
-        <p class="section-title">{{ t('Tasks about them') }}</p>
+        <p class="section-title">{{ t('Tasks for or about them') }}</p>
         <div class="card flat">
           @for (k of tasks(); track k.id) {
             <button class="row-item task" (click)="openTask(k.id)">
@@ -74,16 +78,19 @@ const KIND_ICON: Record<string, [string, string]> = {
       <p class="section-title">{{ t('Timeline') }}</p>
       <div class="card flat">
         @for (e of w.timeline; track $index) {
-          <div class="row-item">
+          <!-- Reports, SOS and IReV differences open the issue (photos, what the room said, send it up) -->
+          <button class="row-item tl" [class.link]="!!e.ref" [disabled]="!e.ref" (click)="openIssue(e.ref)">
             <span class="ico sm" [class]="tone(e.kind)"><ion-icon [name]="icon(e.kind)" /></span>
             <span class="grow"><b>{{ t(e.text) }}</b>@if (e.detail) { <small>{{ e.detail }}</small> }</span>
-            <small class="when">{{ time(e.at) }}</small>
-          </div>
+            <small class="when">{{ time(e.at) }}</small>@if (e.ref) { <ion-icon name="chevron-forward" class="go" /> }
+          </button>
         } @empty { <div class="row-item"><span class="hint">{{ t('Nothing yet today.') }}</span></div> }
       </div>
     } @else { <p class="hint">{{ t('Loading…') }}</p> }
   </ion-content>`,
   styles: `
+    .give { width: 100%; margin: 10px 0 4px; border: 1.5px dashed var(--r-accent); background: var(--r-accent-soft); color: var(--r-accent); border-radius: 14px;
+      padding: 12px; font: inherit; font-weight: 800; display: flex; gap: 8px; align-items: center; justify-content: center; }
     .who { display: flex; align-items: center; gap: 14px; } .av.big { width: 58px; height: 58px; font-size: 20px; }
     .grow { flex: 1; min-width: 0; } .grow b { display: block; } .grow small { display: block; color: var(--r-muted); font-size: 13px; }
     .acts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 4px; }
@@ -102,6 +109,8 @@ const KIND_ICON: Record<string, [string, string]> = {
     .when { color: var(--r-muted); font-size: 12px; white-space: nowrap; }
     .task { width: 100%; background: #fff; border-left: 0; border-right: 0; border-top: 0; font: inherit; text-align: left; color: var(--r-ink); }
     .hint { color: var(--r-muted); }
+    .tl { width: 100%; background: #fff; border-left: 0; border-right: 0; border-top: 0; font: inherit; text-align: left; color: var(--r-ink); }
+    .tl:disabled { opacity: 1; } .tl .go { color: var(--r-muted); margin-left: 4px; }
   `,
 })
 export default class PersonPage {
@@ -109,6 +118,7 @@ export default class PersonPage {
   private api = inject(Api);
   private calls = inject(Calls);
   private router = inject(Router);
+  private taskSvc = inject(Tasks);
   private ui = inject(Ui);
   t = inject(I18n).t;
   w = signal<Work | null>(null);
@@ -145,8 +155,11 @@ export default class PersonPage {
   }
   taskStatus(k: Task) {
     if (k.status === 'cleared') return k.cleared_reason ?? this.t('Cleared');
-    return this.t(({ open: 'Open', on_way: 'On my way', arrived: 'Arrived', done: 'Done' } as Record<string, string>)[k.status] ?? k.status);
+    return this.t(taskStatus(k as unknown as FieldTask));
   }
+  /** A task for them (when they are just below me in my area) */
+  canTask(p: Work['person']) { return this.taskSvc.canTask(p); }
+  giveTask(id: string) { void this.router.navigate(['/task-new'], { queryParams: { to: id } }); }
   /** Time today; with the day for anything earlier */
   time(iso: string) {
     const d = new Date(iso), t = d.toLocaleTimeString('en-GB', { hour: 'numeric', minute: '2-digit', hour12: true });
@@ -163,5 +176,6 @@ export default class PersonPage {
       await this.calls.fromChat(r.channelId, [{ id: p.id, full_name: p.full_name, role: p.role }]);
     } catch { window.location.href = `tel:${p.phone}`; }
   }
+  openIssue(id: string | null) { if (id) void this.router.navigate(['/issue', id]); }
   openTask(id: string) { void this.router.navigate(['/task', id]); }
 }

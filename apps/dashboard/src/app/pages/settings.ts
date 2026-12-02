@@ -6,20 +6,21 @@ import { MatIconModule } from '@angular/material/icon';
 import { MatSlideToggleModule } from '@angular/material/slide-toggle';
 import { Api } from '../core/api';
 import { Ui } from '../core/ui';
+import { TASK_TYPES, TASK_TYPE_ORDER, type TaskType } from '../core/tasks';
 
 type Sev = 'critical' | 'high' | 'medium' | 'low';
 type Kind = 'security' | 'legal' | 'state' | 'helpdesk' | 'national';
 interface Timing { take: number; resolve: number; onMiss: 'up' | 'stay' }
 interface Rules {
   cases: Record<Sev, Timing> & { reopenMin: number };
-  routing: Record<string, { queue?: Kind; severity?: Sev }>;
+  routing: Record<string, { queue?: Kind; severity?: Sev; task?: TaskType }>;
   team: { silentMin: number; turnoutMin: number; snoozeMin: number };
   callbacks: { unitMin: number; otherMin: number; retryMin: number };
   alerts: { smsAfterMin: number };
   results: { estimateMinUnits: number; estimatePct: number };
   staffing: { useShifts: boolean; autoAssign: boolean };
 }
-interface Category { code: string; label: string; severity: Sev; queue: Kind }
+interface Category { code: string; label: string; severity: Sev; queue: Kind; task: TaskType }
 interface CallSettings { phone: boolean; bridged: boolean; webrtc: boolean; inapp: boolean }
 interface CheckinSettings { opens: string; anyDay: boolean }
 /** Where the client's hierarchy ends: its seat's level and top room. Cases never move past it. */
@@ -124,10 +125,10 @@ const SECTIONS = [
 
       <section class="r-card" id="routing">
         <div class="sh"><div><h2>Where reports go</h2>
-          <p class="hint">Which team gets each kind of report, and how urgent it starts. The urgency sets its timings above. SOS always goes to Security as critical.</p></div>
+          <p class="hint">Which team gets each kind of report, how urgent it starts, and the kind of task the nearest coordinator gets for it (they can change it). The urgency sets its timings above. SOS always goes to Security as critical.</p></div>
           <button mat-button (click)="resetGroup('routing')">Use Rumfa defaults</button></div>
         <table class="grid">
-          <thead><tr><th>Report</th><th>Goes to</th><th>Starts as</th><th></th></tr></thead>
+          <thead><tr><th>Report</th><th>Goes to</th><th>Starts as</th><th>Coordinator task</th><th></th></tr></thead>
           <tbody>
           @for (c of a.categories; track c.code) {
             <tr [class.changed]="!!r.routing[c.code]">
@@ -136,6 +137,8 @@ const SECTIONS = [
                 @for (k of kindsFor(a.hierarchy); track k.k) { <option [value]="k.k">{{ k.label }}{{ k.k === c.queue ? ' (default)' : '' }}</option> }</select></td>
               <td><select [attr.aria-label]="c.label + ': starts as'" [ngModel]="r.routing[c.code]?.severity ?? c.severity" (ngModelChange)="route(c, 'severity', $event)">
                 @for (s of sevs; track s) { <option [value]="s">{{ cap(s) }}{{ s === c.severity ? ' (default)' : '' }}</option> }</select></td>
+              <td><select [attr.aria-label]="c.label + ': coordinator task'" [ngModel]="r.routing[c.code]?.task ?? c.task" (ngModelChange)="route(c, 'task', $event)">
+                @for (k of taskTypes; track k) { <option [value]="k">{{ taskLabel(k) }}{{ k === c.task ? ' (default)' : '' }}</option> }</select></td>
               <td class="end">@if (r.routing[c.code]) { <button mat-button (click)="unroute(c.code)">Default</button> }</td>
             </tr>
           }
@@ -332,12 +335,15 @@ export class SettingsPage {
   private edit(fn: (r: Rules) => void) { this.draft.update((r) => { if (!r) return r; const n = structuredClone(r); fn(n); return n; }); }
   setCase(s: Sev, k: keyof Timing, v: any) { this.edit((r) => { (r.cases[s] as any)[k] = k === 'onMiss' ? v : Number(v); }); }
   set(group: 'cases' | 'team' | 'callbacks' | 'alerts' | 'results', k: string, v: any) { this.edit((r) => { (r[group] as any)[k] = Number(v); }); }
-  route(c: Category, k: 'queue' | 'severity', v: any) {
+  readonly taskTypes = TASK_TYPE_ORDER;
+  taskLabel(k: TaskType) { return TASK_TYPES[k].label; }
+  route(c: Category, k: 'queue' | 'severity' | 'task', v: any) {
     this.edit((r) => {
       const o = { ...(r.routing[c.code] ?? {}), [k]: v };
       if (o.queue === c.queue) delete o.queue;
       if (o.severity === c.severity) delete o.severity;
-      if (o.queue || o.severity) r.routing[c.code] = o; else delete r.routing[c.code];
+      if (o.task === c.task) delete o.task;
+      if (o.queue || o.severity || o.task) r.routing[c.code] = o; else delete r.routing[c.code];
     });
   }
   setStaffing(k: 'useShifts' | 'autoAssign', on: boolean) { this.edit((r) => { r.staffing[k] = on; }); }

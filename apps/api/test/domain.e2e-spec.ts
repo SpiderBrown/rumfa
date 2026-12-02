@@ -2,12 +2,13 @@ import { INestApplication } from '@nestjs/common';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
 import { encodeResultSms } from '../src/shared';
+import { ProvidersService } from '../src/common/providers.service';
 import { createTestApp, sessionFor } from './setup';
 
 const T_A = 'a1a1a1a1-0000-4000-8000-000000000001';
 const T_B = 'a2a2a2a2-0000-4000-8000-000000000002';
 const P = (n: string) => `b0000000-0000-4000-8000-0000000000${n}`;
-const ADMIN = P('01'), SUP = P('03'), OP_HA = P('04'), OP_EN = P('05'), WARD = P('11'), AGENT3 = P('20'), AGENT4 = P('21');
+const ADMIN = P('01'), SUP = P('03'), OP_HA = P('04'), OP_EN = P('05'), WARD = P('11'), AGENT3 = P('20'), AGENT4 = P('21'), LGA = P('10');
 const LIVE = '2027a000-0000-4000-8000-000000000001';
 const KEY = 'e2e-webhook-key-long-enough';
 const uuid = () => crypto.randomUUID();
@@ -26,7 +27,7 @@ describe('API endpoints and webhooks (e2e)', () => {
     process.env.STORAGE_DIR = `${process.env.TMPDIR ?? '/tmp'}/rumfa-e2e-storage`;
     ({ app, ds } = await createTestApp());
     http = request(app.getHttpServer());
-    for (const id of [ADMIN, SUP, OP_HA, OP_EN, WARD, AGENT3, AGENT4]) tok[id] = await sessionFor(app, id);
+    for (const id of [ADMIN, SUP, OP_HA, OP_EN, WARD, AGENT3, AGENT4, LGA]) tok[id] = await sessionFor(app, id);
     // Client B with its own admin, and the agent3 phone also working there (agent code ZZ9)
     await ds.query(`insert into public.tenants (id, name, settings) values ($1, 'Client B', '{"brand":"CLB"}')`, [T_B]);
     await ds.query(`insert into public.tenant_elections values ($1, $2, 'live')`, [T_B, LIVE]);
@@ -253,7 +254,7 @@ describe('API endpoints and webhooks (e2e)', () => {
     expect(onWay.on_way_at).not.toBeNull();
     await http.post(api(`/tasks/${task.id}/notes`)).set(as(WARD)).send({ body: 'Agent not reachable' }).expect(200);
     const events = await ds.query(`select body from public.case_events where case_id = $1 and kind = 'note' order by at`, [rep.body.case_id]);
-    expect(events.map((e: any) => e.body)).toEqual(expect.arrayContaining(["Task: On my way (I'm going to the PU)", 'Task note: Agent not reachable']));
+    expect(events.map((e: any) => e.body)).toEqual(expect.arrayContaining(["Task: On my way: I'm going to the PU", 'Task note: Agent not reachable']));
     // Someone else's task: not found; agents have no tasks here
     await http.get(api(`/tasks/${task.id}`)).set(as(AGENT4)).expect(404);
     expect((await http.get(api('/tasks/mine')).set(as(AGENT4)).expect(200)).body).toEqual([]);
@@ -282,7 +283,57 @@ describe('API endpoints and webhooks (e2e)', () => {
     expect(r.body.agent_code).toMatch(/^[2-9A-Z]{4}$/);
     expect(r.body.phone).toBe('+2348030000055');
     await http.post(api('/people')).set(as(WARD)).send({ fullName: 'Elsewhere', phone: '08030000056', role: 'agent', level: 'pu', areaCode: '19-29-01-001' }).expect(403);
-    await http.post(api('/people')).set(as(WARD)).send({ fullName: 'Admin?', phone: '08030000057', role: 'admin', level: 'national', areaCode: 'NG' }).expect(400);
+    await http.post(api('/people')).set(as(WARD)).send({ fullName: 'Admin?', phone: '08030000057', role: 'admin', level: 'national', areaCode: 'NG' }).expect(403);
+  });
+
+  it('who a coordinator may add: one level down plus volunteers, and a deputy only for themselves; supervisors add volunteers', async () => {
+    const add = (who: string, b: Record<string, unknown>) => http.post(api('/people')).set(as(who)).send({ fullName: 'Someone', ...b });
+    // A ward coordinator adds agents and volunteers, not other coordinators
+    await add(WARD, { phone: '08030000060', role: 'coordinator', level: 'ward', areaCode: '19-28-02' }).expect(403);
+    await add(WARD, { phone: '08030000061', role: 'volunteer', level: 'pu', areaCode: '19-28-02-006' }).expect(201);
+    // A deputy: same level and area, for themselves only
+    const dep = await add(WARD, { phone: '08030000062', role: 'coordinator', level: 'ward', areaCode: '19-28-02', deputyOf: WARD }).expect(201);
+    expect(dep.body.deputy_of).toBe(WARD);
+    await add(WARD, { phone: '08030000063', role: 'coordinator', level: 'ward', areaCode: '19-28-02', deputyOf: ADMIN }).expect(403);
+    // An LGA coordinator adds agents in the LGA too (not outside it)
+    await add(LGA, { phone: '08030000066', role: 'agent', level: 'pu', areaCode: '19-28-02-007' }).expect(201);
+    await add(LGA, { phone: '08030000067', role: 'agent', level: 'pu', areaCode: '19-29-01-001' }).expect(403);
+    // Supervisors: volunteers at units, nothing else
+    await add(SUP, { phone: '08030000064', role: 'volunteer', level: 'pu', areaCode: '19-28-02-006' }).expect(201);
+    await add(SUP, { phone: '08030000065', role: 'agent', level: 'pu', areaCode: '19-28-02-006' }).expect(403);
+  });
+
+  it('coordinators and issues in their area: a note, send it up (serious makes it critical); not for agents', async () => {
+    const rep = await http.post(api('/incidents')).set(as(AGENT3))
+      .send({ pu: '19-28-02-003', category: 'violence', description: 'Fight at the queue', clientId: uuid() }).expect(200);
+    const id = rep.body.case_id;
+    const list = (await http.get(api('/cases')).query({ status: 'queued,assigned,in_progress,escalated' }).set(as(WARD)).expect(200)).body;
+    expect(list.some((c: any) => c.id === id)).toBe(true);
+    await http.post(api(`/cases/${id}/field-note`)).set(as(WARD)).send({ text: 'On my way to the unit' }).expect(204);
+    await http.post(api(`/cases/${id}/raise`)).set(as(WARD)).send({ text: 'Armed men, two hurt', serious: true }).expect(204);
+    const d = (await http.get(api(`/cases/${id}`)).set(as(WARD)).expect(200)).body;
+    expect(d.case).toMatchObject({ status: 'escalated', severity: 'critical' });
+    expect(d.events.find((e: any) => e.kind === 'note' && e.body === 'On my way to the unit')).toMatchObject({ actor_name: 'Ward Coordinator' });
+    await http.post(api(`/cases/${id}/field-note`)).set(as(AGENT3)).send({ text: 'x' }).expect(403);
+  });
+
+  it('a coordinator enters the result of a unit with no agent, sees it on the unit page and confirms it; not outside their area', async () => {
+    const PU = '19-28-02-006';
+    await http.post(api('/results')).set(as(WARD)).send({ pu: PU, registered: 520, accredited: 210, rejected: 4, totalValid: 206,
+      votes: { APC: 120, PDP: 60, LP: 26 }, clientId: uuid() }).expect(200);
+    const v = (await http.get(api(`/team/unit/${PU}`)).set(as(WARD)).expect(200)).body;
+    expect(v.unit.code).toBe(PU);
+    expect(v.result).toMatchObject({ total_valid: 206, sent_by_role: 'coordinator', has_photo: false, confirmed_at: null });
+    await http.post(api(`/team/results/${v.result.id}/confirm`)).set(as(WARD)).expect(204);
+    const after = (await http.get(api(`/team/unit/${PU}`)).set(as(WARD)).expect(200)).body;
+    expect(after.result.confirmed_by).toBe('Ward Coordinator');
+    await http.get(api('/team/unit/19-29-01-001')).set(as(WARD)).expect(403);
+    // An agent still only sends their own unit
+    await http.post(api('/results')).set(as(AGENT3)).send({ pu: PU, registered: 1, accredited: 1, rejected: 0, totalValid: 1,
+      votes: { APC: 1 }, clientId: uuid() }).expect((r) => expect(r.status).toBeGreaterThanOrEqual(400));
+    // later tests count the results on the map
+    await ds.query(`delete from public.verifications where pu_code = $1`, [PU]);
+    await ds.query(`delete from public.result_submissions where pu_code = $1`, [PU]);
   });
 
   it('coded SMS: key required, the agent code picks the client, retries are ignored', async () => {
@@ -676,6 +727,10 @@ describe('API endpoints and webhooks (e2e)', () => {
     const b = await http.post(api('/topups/batches')).set(as(ADMIN)).send({ planId: plan.body.id }).expect(201);
     await http.post(api(`/topups/batches/${b.body.batchId}/approve`)).set(as(ADMIN)).send({ approve: true }).expect(400);
     await http.get(api('/topups/plans')).set(as(SUP)).expect(403);
+    // While it waits, the admin who prepared it can take it back
+    await http.post(api(`/topups/batches/${b.body.batchId}/approve`)).set(as(ADMIN)).send({ approve: false }).expect(204);
+    const [gone] = await ds.query(`select status, approved_by from public.topup_batches where id = $1`, [b.body.batchId]);
+    expect(gone).toEqual({ status: 'cancelled', approved_by: null });
   });
 
   it('operating rules: admins set case timings and routing; new cases follow them; "stay" keeps an overdue case', async () => {
@@ -972,7 +1027,22 @@ describe('API endpoints and webhooks (e2e)', () => {
     await http.post(api('/announcements/voice/preview')).set(as(AGENT3)).send({ area: '19-28-02', roles: ['agent'] }).expect(403);
     await http.post(api('/announcements/voice')).set(as(SUP)).send({ area: '19-28-02', roles: ['agent'], audioPath: 'elsewhere/x.wav' }).expect(400);
     const up = (await http.post(api('/media/upload-url')).set(as(SUP)).send({ kind: 'announcement', ext: 'wav' }).expect((r) => expect(r.status).toBeLessThan(300))).body;
+    // Without Africa's Talking voice: it arrives in the app only (a voice note in the ward chat), nothing left "sending"
+    const inApp = (await http.post(api('/announcements/voice')).set(as(SUP)).send({ area: '19-28-02', roles: ['agent'], audioPath: up.path, durationS: 12, title: 'Check in now' }).expect(200)).body;
+    expect(inApp).toMatchObject({ people: 2, canCall: false, inApp: true });
+    const [note] = await ds.query(`select m.id, m.kind, m.body, c.area_code from public.messages m join public.channels c on c.id = m.channel_id
+      where m.media_path = $1`, [up.path]);
+    expect(note).toMatchObject({ kind: 'voice', body: 'Check in now (12s)', area_code: '19-28-02' });
+    expect((await ds.query(`select status from public.voice_announcements where id = $1`, [inApp.id]))[0].status).toBe('done');
+    expect(await ds.query(`select 1 from public.voice_announcement_calls where announcement_id = $1`, [inApp.id])).toEqual([]);
+    // An agent in the ward plays it from the chat
+    await http.post(api('/media/view-url')).set(as(AGENT3)).send({ kind: 'message', id: note.id }).expect((r) => expect(r.status).toBeLessThan(300));
+    await ds.query(`delete from public.messages where id = $1`, [note.id]);
+
+    // With voice set up, everyone chosen also gets a phone call that plays it
+    const voice = jest.spyOn(app.get(ProvidersService), 'atVoiceReady').mockReturnValue(true);
     const sent = (await http.post(api('/announcements/voice')).set(as(SUP)).send({ area: '19-28-02', roles: ['agent'], audioPath: up.path, durationS: 20, title: 'Stay at your unit' }).expect(200)).body;
+    voice.mockRestore();
     expect(sent.people).toBe(2);
     const calls = await ds.query(`select id, volunteer_id, status from public.voice_announcement_calls where announcement_id = $1 order by volunteer_id`, [sent.id]);
     expect(calls.map((c: any) => c.status)).toEqual(['waiting', 'waiting']);
@@ -993,6 +1063,153 @@ describe('API endpoints and webhooks (e2e)', () => {
     await http.post(api(`/announcements/voice/${sent.id}/cancel`)).set(as(SUP)).expect(200);
     const [after] = await ds.query(`select status from public.voice_announcement_calls where id = $1`, [calls[1].id]);
     expect(after.status).toBe('cancelled');
+  });
+
+  it('geotags: where a report was made pins its issue and task; reports from outside the LGA are flagged; photo EXIF kept', async () => {
+    const clientId = uuid();
+    const rep = (await http.post(api('/incidents')).set(as(AGENT4))
+      .send({ pu: '19-28-02-004', category: 'violence', description: 'Thugs at the unit', clientId }).expect(200)).body;
+    // Inside the LGA (its centre), then the same report again: the first one is kept
+    const at = new Date().toISOString();
+    await http.post(api('/geotags')).set(as(AGENT4)).send({ kind: 'incident', clientId, pu: '19-28-02-004', lat: 12, lng: 8.375, accuracy: 12, at }).expect(204);
+    await http.post(api('/geotags')).set(as(AGENT4)).send({ kind: 'incident', clientId, lat: 6.5, lng: 3.3, at }).expect(204);
+    const d = (await http.get(api(`/cases/${rep.case_id}`)).set(as(SUP)).expect(200)).body;
+    expect(d.incidents.find((i: any) => i.client_id === clientId).geo).toMatchObject({ lat: 12, lng: 8.375, accuracy_m: 12, outside_lga: false });
+    // A task on the case (here from the room) takes the coordinator to that spot
+    const [t] = await ds.query(`insert into public.field_tasks (tenant_id, kind, title, assignee_id, case_id, pu_code) values ($1, 'room', 'Go and see', $2, $3, '19-28-02-004') returning id`,
+      [T_A, WARD, rep.case_id]);
+    expect((await http.get(api(`/tasks/${t.id}`)).set(as(WARD)).expect(200)).body.geo).toMatchObject({ lat: 12, lng: 8.375 });
+    await ds.query(`delete from public.field_tasks where id = $1`, [t.id]);
+    // A result sent from Lagos by an agent who works in this LGA: flagged for the room to check
+    const far = uuid();
+    await http.post(api('/geotags')).set(as(AGENT4)).send({ kind: 'result', clientId: far, lat: 6.5, lng: 3.3, accuracy: 20, at }).expect(204);
+    const out = (await http.get(api('/geotags/outside')).set(as(SUP)).expect(200)).body;
+    expect(out.find((g: any) => g.client_id === far)).toMatchObject({ kind: 'result', full_name: expect.any(String), lga_code: '19-28', pu_code: '19-28-02-004' });
+    expect(out.some((g: any) => g.client_id === clientId)).toBe(false);
+    await http.get(api('/geotags/outside')).set(as(AGENT4)).expect(403);
+    await http.post(api('/geotags')).set(as(SUP)).send({ kind: 'result', clientId: uuid(), lat: 6.5, lng: 3.3, at }).expect(403);
+    await http.post(api('/geotags')).set(as(AGENT4)).send({ kind: 'result', clientId: uuid(), lat: 95, lng: 3.3, at }).expect(400);
+    // A photo's EXIF, only for this organisation's own files
+    const path = `${T_A}/incident/19-28-02-004/x.jpg`;
+    await http.post(api('/media/meta')).set(as(AGENT4)).send({ path, kind: 'incident', clientId, source: 'camera', takenAt: at, lat: 12.01, lng: 8.37,
+      locationSource: 'exif', make: 'TECNO', model: 'KI5', width: 4000, height: 3000, exif: { Make: 'TECNO', ISO: 100 } }).expect(204);
+    await http.post(api('/media/meta')).set(as(AGENT4)).send({ path: `${T_B}/incident/x.jpg`, kind: 'incident' }).expect(400);
+    const [m] = await ds.query(`select make, model, location_source, exif from public.media_meta where path = $1`, [path]);
+    expect(m).toEqual({ make: 'TECNO', model: 'KI5', location_source: 'exif', exif: { Make: 'TECNO', ISO: 100 } });
+    await ds.query(`delete from public.field_geotags where client_id = any($1)`, [[clientId, far]]);
+    await ds.query(`update public.cases set status = 'resolved', resolved_at = now() where id = $1`, [rep.case_id]);
+  });
+
+  it('tasks: the Finished tab keeps tasks finished in the last 7 days, however long ago they were made', async () => {
+    const [t] = await ds.query(
+      `insert into public.field_tasks (tenant_id, kind, title, assignee_id, status, created_at, done_at)
+       values ($1, 'room', 'Old task finished today', $2, 'done', now() - interval '5 days', now()) returning id`, [T_A, WARD]);
+    const all = (await http.get(api('/tasks/mine')).query({ all: 1 }).set(as(WARD)).expect(200)).body;
+    expect(all.some((x: any) => x.id === t.id)).toBe(true);
+    expect((await http.get(api('/tasks/mine')).set(as(WARD)).expect(200)).body.some((x: any) => x.id === t.id)).toBe(false);
+    await ds.query(`delete from public.field_tasks where id = $1`, [t.id]);
+  });
+
+  it('task types: each has its own steps; calls are counted; the type can change; arrival is checked against the place', async () => {
+    // The type a task starts as: by why it exists, and for reports by category (which the client can change)
+    const def = async (kind: string, cat: string | null) => (await ds.query(`select app.default_task_type($1, $2, $3) as t`, [T_A, kind, cat]))[0].t;
+    expect(await def('not_checked_in', null)).toBe('phone_call');
+    expect(await def('team_report', 'violence')).toBe('go_there');
+    expect(await def('team_report', 'vote_buying')).toBe('check_report');
+    await ds.query(`update public.tenants set settings = jsonb_set(coalesce(settings, '{}'), '{rules}', coalesce(settings->'rules', '{}') || '{"routing": {"vote_buying": {"task": "go_there"}}}') where id = $1`, [T_A]);
+    expect(await def('team_report', 'vote_buying')).toBe('go_there');
+    await ds.query(`update public.tenants set settings = settings #- '{rules,routing,vote_buying}' where id = $1`, [T_A]);
+    const rep = (await http.post(api('/incidents')).set(as(AGENT3))
+      .send({ pu: '19-28-02-003', category: 'vote_buying', description: 'Money at the gate', clientId: uuid() }).expect(200)).body;
+    // The room sends a phone task from the case
+    await http.post(api(`/cases/${rep.case_id}/tasks`)).set(as(SUP)).send({ to: WARD, text: 'Call the agent', type: 'phone_call' }).expect(204);
+    await http.post(api(`/cases/${rep.case_id}/tasks`)).set(as(SUP)).send({ to: WARD, text: 'x', type: 'fly_there' }).expect(400);
+    const k = (await http.get(api('/tasks/mine')).set(as(WARD)).expect(200)).body.find((x: any) => x.case_id === rep.case_id && x.kind === 'room');
+    expect(k).toMatchObject({ task_type: 'phone_call', status: 'open', tries: 0 });
+    // Three calls, not answered: counted (the app then suggests going there)
+    for (const result of ['no_answer', 'busy', 'off']) await http.post(api(`/tasks/${k.id}/tries`)).set(as(WARD)).send({ result }).expect(200);
+    let t = (await http.get(api(`/tasks/${k.id}`)).set(as(WARD)).expect(200)).body;
+    expect(t).toMatchObject({ status: 'started', tries: 3, missed: 3 });
+    expect(t.started_at).not.toBeNull();
+    await http.post(api(`/tasks/${k.id}/tries`)).set(as(AGENT3)).send({ result: 'answered' }).expect(404);
+    // Becomes a visit: back to open, then arriving 0 m from the unit, then reported back with an outcome
+    t = (await http.post(api(`/tasks/${k.id}/type`)).set(as(WARD)).send({ type: 'go_there' }).expect(200)).body;
+    expect(t).toMatchObject({ task_type: 'go_there', status: 'open' });
+    await ds.query(`update public.polling_units set lat = 12.01, lng = 8.38 where code = '19-28-02-003' and lat is null`);
+    const [pu] = await ds.query(`select lat, lng from public.polling_units where code = '19-28-02-003'`);
+    await http.post(api(`/tasks/${k.id}/status`)).set(as(WARD)).send({ status: 'on_way' }).expect(200);
+    t = (await http.post(api(`/tasks/${k.id}/status`)).set(as(WARD)).send({ status: 'arrived', lat: Number(pu.lat), lng: Number(pu.lng) }).expect(200)).body;
+    if (!t.geo) expect(t.arrived_distance_m).toBe(0);
+    else expect(t.arrived_distance_m).toBeGreaterThanOrEqual(0);
+    t = (await http.post(api(`/tasks/${k.id}/status`)).set(as(WARD)).send({ status: 'done', outcome: 'sorted', note: 'They left' }).expect(200)).body;
+    expect(t).toMatchObject({ status: 'done', outcome: 'sorted' });
+    expect(t.notes.map((n: any) => n.body)).toEqual(expect.arrayContaining(['Called, no answer', 'Changed to Go there', 'Reported back: Sorted. They left']));
+    // The room sees it on the case
+    const ev = await ds.query(`select body from public.case_events where case_id = $1 and body like 'Task:%'`, [rep.case_id]);
+    expect(ev.length).toBeGreaterThanOrEqual(6);
+    const onCase = (await http.get(api(`/tasks/case/${rep.case_id}`)).set(as(SUP)).expect(200)).body;
+    expect(onCase.find((x: any) => x.id === k.id)).toMatchObject({ task_type: 'go_there', outcome: 'sorted', tries: 3, assignee: { id: WARD } });
+    await http.get(api(`/tasks/case/${rep.case_id}`)).set(as(WARD)).expect(403);
+    await ds.query(`delete from public.field_tasks where case_id = $1`, [rep.case_id]);
+  });
+
+  it('coordinator tasks: down the chain only (LGA → ward coordinators → agents); whoever gave it follows and can take it back', async () => {
+    // Who each can task
+    const lgaPeople = (await http.get(api('/tasks/people')).set(as(LGA)).expect(200)).body.map((p: any) => p.id);
+    expect(lgaPeople).toContain(WARD);
+    expect(lgaPeople).not.toContain(AGENT3);
+    const wardPeople = (await http.get(api('/tasks/people')).set(as(WARD)).expect(200)).body.map((p: any) => p.id);
+    expect(wardPeople).toEqual(expect.arrayContaining([AGENT3, AGENT4, P('12')]));
+    expect(wardPeople).not.toContain(LGA);
+    await http.get(api('/tasks/people')).set(as(AGENT3)).expect(403);
+    // Not down the chain: refused
+    await http.post(api('/tasks')).set(as(LGA)).send({ to: AGENT3, type: 'simple', title: 'Skip the ward' }).expect(403);
+    await http.post(api('/tasks')).set(as(WARD)).send({ to: LGA, type: 'simple', title: 'Up the chain' }).expect(403);
+    await http.post(api('/tasks')).set(as(AGENT3)).send({ to: AGENT4, type: 'simple', title: 'Agent to agent' }).expect(403);
+    // LGA → ward coordinator; ward → agent
+    const a = (await http.post(api('/tasks')).set(as(LGA)).send({ to: WARD, type: 'check_report', title: 'Check the queues at your units', priority: 'high' }).expect(201)).body;
+    expect(a).toMatchObject({ kind: 'direct', task_type: 'check_report', priority: 'high', created_by_name: expect.any(String) });
+    const b = (await http.post(api('/tasks')).set(as(WARD)).send({ to: AGENT3, type: 'simple', title: 'Send a photo of the queue', pu: '19-28-02-003' }).expect(201)).body;
+    // The agent sees and finishes theirs; the ward coordinator follows it under Sent
+    expect((await http.get(api('/tasks/mine')).set(as(AGENT3)).expect(200)).body.map((x: any) => x.id)).toContain(b.id);
+    await http.post(api(`/tasks/${b.id}/status`)).set(as(AGENT3)).send({ status: 'done' }).expect(200);
+    const sent = (await http.get(api('/tasks/sent')).set(as(WARD)).expect(200)).body;
+    expect(sent.find((x: any) => x.id === b.id)).toMatchObject({ status: 'done', assignee: { id: AGENT3 } });
+    await http.get(api(`/tasks/${b.id}`)).set(as(WARD)).expect(200);
+    await http.get(api(`/tasks/${b.id}`)).set(as(AGENT4)).expect(404);
+    // Only the person doing it moves it on; whoever gave it can take it back
+    await http.post(api(`/tasks/${a.id}/status`)).set(as(LGA)).send({ status: 'started' }).expect(403);
+    await http.post(api(`/tasks/${a.id}/cancel`)).set(as(WARD)).expect(403);
+    const c = (await http.post(api(`/tasks/${a.id}/cancel`)).set(as(LGA)).expect(200)).body;
+    expect(c.status).toBe('cleared');
+    expect(c.cleared_reason).toMatch(/^Taken back by/);
+    await ds.query(`delete from public.field_tasks where id = any($1)`, [[a.id, b.id]]);
+  });
+
+  it('authority contacts: by place (which places have which agencies), and deleted by whoever added them or the room', async () => {
+    const add = (who: string, b: Record<string, unknown>) => http.post(api('/contacts')).set(as(who))
+      .send({ agency: 'Police', title: 'DPO', phone: '08031112222', level: 'ward', areaCode: '19-28-02', ...b });
+    const a = (await add(WARD, {}).expect(201)).body.id;
+    const b = (await add(SUP, { agency: 'Media', title: 'Radio Kano desk', phone: '08031113333' }).expect(201)).body.id;
+    const cov = (await http.get(api('/contacts/coverage')).query({ area: '19-28' }).set(as(SUP)).expect(200)).body;
+    expect(cov.childLevel).toBe('ward');
+    expect(cov.children.find((k: any) => k.code === '19-28-02').by_agency).toMatchObject({ Police: 1, Media: 1 });
+    await http.get(api('/contacts/coverage')).query({ area: '37' }).set(as(WARD)).expect(403);
+    // The ward coordinator can delete their own, not the room's; the room can delete any of the organisation's
+    await http.delete(api(`/contacts/${b}`)).set(as(WARD)).expect((r) => expect(r.status).toBeGreaterThanOrEqual(400));
+    await http.delete(api(`/contacts/${a}`)).set(as(WARD)).expect(204);
+    await http.delete(api(`/contacts/${b}`)).set(as(SUP)).expect(204);
+    const left = (await http.get(api('/contacts')).query({ area: '19-28-02' }).set(as(SUP)).expect(200)).body;
+    expect(left.some((k: any) => k.id === a || k.id === b)).toBe(false);
+    expect((await ds.query(`select status from public.authority_contacts where id = $1`, [a]))[0].status).toBe('deleted');
+  });
+
+  it('signing out unlinks the phone from push notifications', async () => {
+    await http.post(api('/me/device-tokens')).set(as(AGENT3)).send({ token: 'tok-e2e-1', platform: 'android' }).expect(204);
+    await http.post(api('/me/device-tokens/remove')).set(as(AGENT4)).send({ token: 'tok-e2e-1' }).expect(204);   // not theirs: kept
+    expect(await ds.query(`select volunteer_id from public.device_tokens where token = 'tok-e2e-1'`)).toEqual([{ volunteer_id: AGENT3 }]);
+    await http.post(api('/me/device-tokens/remove')).set(as(AGENT3)).send({ token: 'tok-e2e-1' }).expect(204);
+    expect(await ds.query(`select 1 from public.device_tokens where token = 'tok-e2e-1'`)).toEqual([]);
   });
 
   it('search: cases, people and places from the top bar', async () => {

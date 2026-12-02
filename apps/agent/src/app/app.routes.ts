@@ -37,6 +37,7 @@ export const routes: Routes = [
       { path: 'area', loadComponent: () => import('./pages/coord-map').then((m) => m.default) },
       { path: 'requests', loadComponent: () => import('./pages/coord-callbacks').then((m) => m.default) },
       { path: 'tasks', loadComponent: () => import('./pages/tasks').then((m) => m.default) },
+      { path: 'issues', loadComponent: () => import('./pages/issues').then((m) => m.default) },
       { path: '', pathMatch: 'full', redirectTo: 'today' },
     ],
   },
@@ -52,6 +53,9 @@ export const routes: Routes = [
   { path: 'coord/team', canActivate: [ready], loadComponent: () => import('./pages/coord-team').then((m) => m.default) },
   { path: 'coord/contact', canActivate: [ready], loadComponent: () => import('./pages/coord-contact').then((m) => m.default) },
   { path: 'person/:id', canActivate: [ready], loadComponent: () => import('./pages/person').then((m) => m.default) },
+  { path: 'issue/:id', canActivate: [ready], loadComponent: () => import('./pages/issue').then((m) => m.default) },
+  { path: 'unit-view/:code', canActivate: [ready], loadComponent: () => import('./pages/unit-view').then((m) => m.default) },
+  { path: 'task-new', canActivate: [ready], loadComponent: () => import('./pages/new-task').then((m) => m.default) },
   { path: 'task/:id', canActivate: [ready], loadComponent: () => import('./pages/task').then((m) => m.default) },
   { path: 'live/:id', canActivate: [ready], loadComponent: () => import('./pages/live').then((m) => m.default) },
   // Older addresses (links, notifications) lead to the tabs

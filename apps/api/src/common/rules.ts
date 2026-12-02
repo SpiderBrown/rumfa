@@ -14,9 +14,19 @@ export type QueueKind = (typeof QUEUE_KINDS)[number];
  *  onMiss: when resolve time runs out, move it up to the client's top room (never past its seat: see
  *  20261114004600_seat_hierarchy) or keep it where it is and alert supervisors. */
 export interface CaseTiming { take: number; resolve: number; onMiss: 'up' | 'stay' }
+export const TASK_TYPES = ['go_there', 'phone_call', 'check_report', 'simple'] as const;
+export type TaskType = (typeof TASK_TYPES)[number];
+/** The task a coordinator gets for each kind of report, unless the client changes it (same as app.default_task_type) */
+export function defaultTaskType(category: string): TaskType {
+  if (['sos', 'violence', 'ballot_snatching', 'thugs', 'agent_denied', 'bvas_failure'].includes(category)) return 'go_there';
+  if (category === 'app_problem') return 'phone_call';
+  return 'check_report';
+}
+
 export interface Rules {
   cases: Record<Severity, CaseTiming> & { reopenMin: number };
-  routing: Record<string, { queue?: QueueKind; severity?: Severity }>;
+  /** task: the type of task the nearest coordinator gets for this kind of report */
+  routing: Record<string, { queue?: QueueKind; severity?: Severity; task?: TaskType }>;
   team: { silentMin: number; turnoutMin: number; snoozeMin: number };
   callbacks: { unitMin: number; otherMin: number; retryMin: number };
   alerts: { smsAfterMin: number };
@@ -75,7 +85,8 @@ export function rulesOf(settings: any): Rules {
     const o: Rules['routing'][string] = {};
     if (QUEUE_KINDS.includes(v.queue)) o.queue = v.queue;
     if (SEVERITIES.includes(v.severity)) o.severity = v.severity;
-    if (o.queue || o.severity) routing[c.code] = o;
+    if (TASK_TYPES.includes(v.task)) o.task = v.task;
+    if (o.queue || o.severity || o.task) routing[c.code] = o;
   }
   const group = <K extends 'team' | 'callbacks' | 'alerts' | 'results'>(k: K): Rules[K] =>
     Object.fromEntries(Object.entries(DEFAULT_RULES[k]).map(([f, d]) => [f, num(r[k]?.[f], d as number, `${k}.${f}`)])) as Rules[K];
@@ -109,6 +120,7 @@ export function rulesProblems(r: any): string[] {
     if (!ROUTABLE.some((c) => c.code === code)) { out.push(`Unknown report type ${code}`); continue; }
     if (v?.queue !== undefined && !QUEUE_KINDS.includes(v.queue)) out.push(`${code}: unknown team ${v.queue}`);
     if (v?.severity !== undefined && !SEVERITIES.includes(v.severity)) out.push(`${code}: unknown severity ${v.severity}`);
+    if (v?.task !== undefined && !TASK_TYPES.includes(v.task)) out.push(`${code}: unknown task type ${v.task}`);
   }
   const labels: Record<string, string> = {
     'team.silentMin': 'Silent after', 'team.turnoutMin': 'No turnout update after', 'team.snoozeMin': 'Followed-up people come back after',

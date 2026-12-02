@@ -7,7 +7,7 @@ import { tenantAuthSettings } from '../auth/auth.types';
 import { Db } from '../database/db.service';
 import { CALL_MODES, callSettings, checkinSettings, ownParty, tenantCallSettings, tenantSettings } from '../common/tenant-settings';
 import { elections } from '../common/fn';
-import { DEFAULT_RULES, ROUTABLE, rulesChanges, rulesOf, rulesProblems } from '../common/rules';
+import { DEFAULT_RULES, ROUTABLE, defaultTaskType, rulesChanges, rulesOf, rulesProblems } from '../common/rules';
 
 class CallSettingsDto {
   @ApiPropertyOptional({ description: 'Phone call on the caller\'s own airtime' }) @IsOptional() @IsBoolean() phone?: boolean;
@@ -42,7 +42,7 @@ export class SettingsController {
     return { name: t.name, brand: t.settings?.brand ?? t.name, calls: callSettings(t.settings), auth: tenantAuthSettings(t.settings),
       checkin: checkinSettings(t.settings), party: ownParty(t.settings), parties,
       rules: rulesOf(t.settings), defaults: DEFAULT_RULES, hierarchy: await this.hierarchy(u.tid),
-      categories: ROUTABLE.map((c) => ({ code: c.code, label: c.label, severity: c.severity, queue: c.queue })) };
+      categories: ROUTABLE.map((c) => ({ code: c.code, label: c.label, severity: c.severity, queue: c.queue, task: defaultTaskType(c.code) })) };
   }
 
   /** The seat's top level and room: where "move up" ends (cases never go past the seat) */

@@ -257,4 +257,21 @@ describe('Worker jobs on the database (e2e, providers faked)', () => {
     expect(d.delivered_at).not.toBeNull();
     await useProviders(ds, {});
   });
+
+  it('SMS: an accepted BulkSMSNigeria reply in other words is sent (charged), never sent again through Africa\'s Talking', async () => {
+    await useProviders(ds, { BULKSMSNIGERIA_TOKEN: 'bsn', BULKSMSNIGERIA_SENDER: 'ALAWA', AT_API_KEY: 'at' }, { sms: ['bulksmsnigeria', 'africastalking'], topups: ['vtpass'] });
+    await ds.query(`update public.outbox set status = 'sent' where status = 'queued'`);
+    const [a] = await ds.query(`insert into public.outbox (tenant_id, channel, to_phone, template, data) values ($1, 'sms', '+2348000000020', 'raw', '{"text":"hi"}') returning id`, [T_A]);
+    const seen: string[] = [];
+    global.fetch = (async (url: any) => {
+      seen.push(String(url).includes('bulksmsnigeria') ? 'bsn' : 'at');
+      return new Response(JSON.stringify({ status: 'OK', message: 'Message Sent', data: [{ messageId: 'bsn-9', cost: '4.20' }] }));
+    }) as any;
+    expect(await drainOutbox()).toBe(1);
+    global.fetch = realFetch;
+    expect(seen).toEqual(['bsn']);
+    const [r] = await ds.query(`select status, provider, provider_ref, cost_ngn from public.outbox where id = $1`, [a.id]);
+    expect([r.status, r.provider, r.provider_ref, Number(r.cost_ngn)]).toEqual(['sent', 'bulksmsnigeria', 'bsn-9', 4.2]);
+    await useProviders(ds, {});
+  });
 });

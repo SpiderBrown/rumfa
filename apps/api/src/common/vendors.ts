@@ -108,9 +108,16 @@ export async function bulkSmsNigeriaSend(to: string, text: string, reference?: s
   const r = await call(`${bsnBase()}/sms`, { method: 'POST', headers: bsnHeaders(), body: JSON.stringify(body) }, 'BulkSMSNigeria');
   const code = r.body?.code ?? r.body?.error?.code;
   if (r.status === 409 || code === 'BSNG-2012') return { ref: null, cost: null };   // the same SMS was sent a moment ago
-  if (r.status < 300 && r.body?.status === 'success') return { ref: r.body.data?.message_id ?? r.body.data?.id ?? null, cost: num(r.body.data?.cost) };
+  // Accepted (HTTP 2xx and not an explicit error): it is sent and charged, whatever words the reply uses.
+  // Treating such a reply as a failure would send the SMS again through the next provider.
+  const said = String(r.body?.status ?? '').toLowerCase();
+  if (r.status < 300 && !['error', 'failed', 'fail', 'false'].includes(said) && r.body?.success !== false) {
+    const d = r.body?.data ?? r.body ?? {};
+    const m = Array.isArray(d) ? d[0] ?? {} : d;
+    return { ref: m.message_id ?? m.id ?? m.messageId ?? null, cost: num(m.cost ?? m.total_cost ?? r.body?.cost) };
+  }
   const fields = r.body?.data?.errors ? Object.values(r.body.data.errors).flat().join(' ') : '';
-  const msg = [r.body?.error?.message ?? r.body?.message ?? `HTTP ${r.status}`, fields].filter(Boolean).join(': ');
+  const msg = [r.body?.error?.message ?? r.body?.message ?? (r.body?.raw ? `HTTP ${r.status} ${r.body.raw}` : `HTTP ${r.status}`), fields].filter(Boolean).join(': ');
   // 4xx (no funds, sender ID not approved, bad number, wrong token): refused, nothing sent
   throw new VendorError(`BulkSMSNigeria: ${msg}${code ? ` (${code})` : ''}`, r.status >= 400 && r.status < 500);
 }

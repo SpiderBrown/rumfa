@@ -3,10 +3,12 @@ import request from 'supertest';
 import { DataSource } from 'typeorm';
 import { keyedHash } from '../src/auth/crypto';
 import { createTestApp, sessionFor } from './setup';
+import { forgetProviderOrder } from '../src/common/vendors';
 
 const api = (p: string) => `/api/v1${p}`;
 const SECRET = 'e2e-secret-that-is-long-enough-for-tests';
 const ADMIN = 'b0000000-0000-4000-8000-000000000001';
+const WEBHOOK_KEY = 'platform-e2e-webhook-key-long-enough-12';
 const LIVE = '2027a000-0000-4000-8000-000000000001';
 const BASE = '2023b000-0000-4000-8000-000000000001';
 // A 2 x 2 red PNG
@@ -40,6 +42,7 @@ describe('Rumfa Console (e2e)', () => {
   const as = (t: string) => ({ Authorization: `Bearer ${t}` });
 
   beforeAll(async () => {
+    process.env.WEBHOOK_KEY = WEBHOOK_KEY;
     ({ app, ds } = await createTestApp());
     http = request(app.getHttpServer());
     clientAdmin = await sessionFor(app, ADMIN);
@@ -536,5 +539,128 @@ describe('Rumfa Console (e2e)', () => {
     expect(o).toHaveProperty('irev'); expect(o).toHaveProperty('ocr.waiting');
     expect((await http.post(api('/platform/background/outbox/retry')).set(as(st.access)).send({}).expect(200)).body.requeued).toBeGreaterThan(0);
     await http.get(api('/platform/background/overview')).set(as(clientAdmin)).expect(401);
+  });
+
+  it('providers: staff choose who sends SMS and top-ups, in order; only known providers; support can look, not change', async () => {
+    process.env.BULKSMSNIGERIA_TOKEN = 'bsn'; process.env.BULKSMSNIGERIA_SENDER = 'ALAWA';
+    await ds.query(`delete from public.platform_settings where key = 'providers'`);
+    const st = await signUp('providers-staff@rumfa.test', 'staff');
+    const sup = await signUp('providers-support@rumfa.test', 'support');
+    let g = (await http.get(api('/platform/providers')).set(as(sup.access)).expect(200)).body;
+    expect(g.order).toEqual({ sms: ['bulksmsnigeria', 'africastalking'], topups: ['airtimenigeria', 'vtpass', 'africastalking'] });
+    expect(g.updatedAt).toBeNull();
+    expect(g.providers.find((p: any) => p.id === 'bulksmsnigeria')).toMatchObject({ configured: true, missing: [], hasBalance: true });
+    expect(g.providers.find((p: any) => p.id === 'airtimenigeria')).toMatchObject({ configured: false, missing: ['AIRTIMENIGERIA_TOKEN'] });
+    const order = { sms: ['africastalking', 'bulksmsnigeria'], topups: ['vtpass'] };
+    await http.put(api('/platform/providers')).set(as(sup.access)).send(order).expect(403);
+    await http.put(api('/platform/providers')).set(as(st.access)).send({ sms: ['vtpass'], topups: ['vtpass'] }).expect(400);
+    await http.put(api('/platform/providers')).set(as(st.access)).send({ sms: [], topups: ['vtpass'] }).expect(400);
+    await http.put(api('/platform/providers')).set(as(st.access)).send({ sms: ['bulksmsnigeria', 'bulksmsnigeria'], topups: ['vtpass'] }).expect(400);
+    g = (await http.put(api('/platform/providers')).set(as(st.access)).send(order).expect(200)).body;
+    expect(g.order).toEqual(order);
+    expect(g.updatedBy).toBe('Test Staff');
+    expect((await ds.query(`select count(*)::int n from public.platform_audit where action = 'providers.order'`))[0].n).toBeGreaterThan(0);
+    await http.post(api('/platform/providers/test-sms')).set(as(st.access)).send({ phone: 'not a phone' }).expect(400);
+    await http.post(api('/platform/providers/test-sms')).set(as(st.access)).send({ phone: '08031234567', provider: 'africastalking' }).expect(400);
+    await http.get(api('/platform/providers')).set(as(clientAdmin)).expect(401);
+    await ds.query(`delete from public.platform_settings where key = 'providers'`);
+    process.env.BULKSMSNIGERIA_TOKEN = ''; process.env.BULKSMSNIGERIA_SENDER = '';
+  });
+
+  it('data plans: imported from AirtimeNigeria, codes added by hand, prices kept; client admins pick from them with prices', async () => {
+    process.env.AIRTIMENIGERIA_TOKEN = 'an'; process.env.VTPASS_API_KEY = 'vt'; process.env.VTPASS_SECRET_KEY = 'vs';
+    await ds.query(`delete from public.platform_settings where key = 'providers'`); forgetProviderOrder();
+    const st = await signUp('plans-staff@rumfa.test', 'staff');
+    const sup = await signUp('plans-support@rumfa.test', 'support');
+    const realFetch = global.fetch;
+    let price = 280;
+    global.fetch = (async () => new Response(JSON.stringify({ data: [
+      { network_operator: 'mtn', plan_summary: 'MTN 1GB 30 days', package_code: 'mtn_1gb_30d', agent_price: price, validity: '30 days' },
+      { network_operator: 'glo', plan_summary: 'Glo 1GB', package_code: 'glo_1gb', agent_price: 250 },
+    ] }))) as any;
+    try {
+      let r = (await http.post(api('/platform/data-bundles/import')).set(as(st.access)).send({ provider: 'airtimenigeria' }).expect(200)).body;
+      expect(r).toMatchObject({ added: 2, priceChanged: 0 });
+      await http.post(api('/platform/data-bundles/import')).set(as(sup.access)).send({ provider: 'airtimenigeria' }).expect(403);
+      // AirtimeNigeria changes a price: shown, not applied until someone says so
+      price = 300;
+      r = (await http.post(api('/platform/data-bundles/import')).set(as(st.access)).send({ provider: 'airtimenigeria' }).expect(200)).body;
+      expect(r).toMatchObject({ added: 0, priceChanged: 1 });
+      const mtn = r.bundles.find((b: any) => b.code === 'mtn_1gb_30d');
+      expect([Number(mtn.price_ngn), Number(mtn.provider_price_ngn)]).toEqual([280, 300]);
+      r = (await http.post(api('/platform/data-bundles/use-provider-prices')).set(as(st.access)).send({}).expect(200)).body;
+      expect(r.updated).toBe(1);
+    } finally { global.fetch = realFetch; }
+    // A VTpass code by hand; a price changed by hand; one hidden
+    const vt = (await http.post(api('/platform/data-bundles')).set(as(st.access))
+      .send({ provider: 'vtpass', network: 'airtel', code: 'airt-1000', name: 'Airtel 1.5GB', priceNgn: 1000, validity: '30 days' }).expect(201)).body;
+    await http.post(api('/platform/data-bundles')).set(as(st.access)).send({ provider: 'vtpass', network: 'airtel', code: 'airt-1000', name: 'Again', priceNgn: 1 }).expect(400);
+    await http.post(api('/platform/data-bundles')).set(as(st.access)).send({ provider: 'vtpass', network: 'airtel', code: 'bad code!', name: 'x', priceNgn: 5 }).expect(400);
+    await http.patch(api(`/platform/data-bundles/${vt.id}`)).set(as(st.access)).send({ priceNgn: 950 }).expect(200);
+    const glo = (await ds.query(`select id from public.data_bundles where code = 'glo_1gb'`))[0];
+    await http.patch(api(`/platform/data-bundles/${glo.id}`)).set(as(st.access)).send({ active: false }).expect(200);
+    await http.patch(api(`/platform/data-bundles/${glo.id}`)).set(as(sup.access)).send({ active: true }).expect(403);
+
+    // The client's admin sees what is offered, by provider and network, with prices
+    await ds.query(`update public.tenants set settings = coalesce(settings, '{}') || '{"addons":{"airtime":true}}' where id = (select tenant_id from public.volunteers where id = $1)`, [ADMIN]);
+    const offer = (await http.get(api('/topups/data-bundles')).set(as(clientAdmin)).expect(200)).body;
+    expect(offer.providers.map((p: any) => p.provider)).toEqual(['airtimenigeria', 'vtpass']);
+    expect(offer.providers[0].networks).toEqual({ mtn: [{ code: 'mtn_1gb_30d', name: 'MTN 1GB 30 days', price: 300, validity: '30 days' }] });
+    expect(offer.providers[1].networks.airtel[0]).toMatchObject({ code: 'airt-1000', price: 950 });
+    // A data plan: no amount typed; it is the dearest bundle chosen; unknown codes dropped
+    const plan = (await http.post(api('/topups/plans')).set(as(clientAdmin)).send({ name: 'Data test', kind: 'data', targetRoles: ['agent'],
+      dataBundles: { airtimenigeria: { mtn: 'mtn_1gb_30d', glo: 'glo_1gb' }, vtpass: { airtel: 'airt-1000' } } }).expect(201)).body;
+    expect(plan.amount_ngn).toBe(950);
+    expect(plan.data_bundles).toEqual({ airtimenigeria: { mtn: 'mtn_1gb_30d' }, vtpass: { airtel: 'airt-1000' } });
+    await http.post(api('/topups/plans')).set(as(clientAdmin)).send({ name: 'No bundle', kind: 'data', targetRoles: ['agent'], dataBundles: {} }).expect(400);
+    await http.post(api('/topups/plans')).set(as(clientAdmin)).send({ name: 'Airtime', kind: 'airtime', targetRoles: ['agent'] }).expect(400);
+  });
+
+  it('send to numbers: Rumfa staff top up typed-in numbers through a provider; each result kept; the provider reports back', async () => {
+    process.env.AIRTIMENIGERIA_TOKEN = 'an'; process.env.VTPASS_API_KEY = 'vt'; process.env.VTPASS_SECRET_KEY = 'vs';
+    await ds.query(`insert into public.platform_settings (key, value) values ('providers', '{"sms":["africastalking"],"topups":["airtimenigeria","vtpass"]}')
+                    on conflict (key) do update set value = excluded.value`); forgetProviderOrder();
+    const st = await signUp('send-staff@rumfa.test', 'staff');
+    const sup = await signUp('send-support@rumfa.test', 'support');
+    const realFetch = global.fetch;
+    const calls: { url: string; body: any }[] = [];
+    global.fetch = (async (url: any, init: any) => {
+      const body = JSON.parse(init.body); calls.push({ url: String(url), body });
+      if (String(url).includes('airtimenigeria')) {
+        if (body.phone === '08031111111') return new Response(JSON.stringify({ success: false, message: 'Insufficient wallet balance' }));
+        return new Response(JSON.stringify({ success: true, message: 'Order Submitted Successfully', details: { reference: `an-${body.customer_reference}`, total_cost: 49 } }));
+      }
+      return new Response(JSON.stringify({ code: '000', content: { transactions: { status: 'delivered', total_amount: 97 } } }));
+    }) as any;
+    try {
+      const send = (b: object, who = st.access) => http.post(api('/platform/topup-tests')).set(as(who)).send(b);
+      await send({ numbers: [{ phone: '08090906919' }], kind: 'airtime', amountNgn: 50 }, sup.access).expect(403);
+      await send({ numbers: [{ phone: '12345' }], kind: 'airtime', amountNgn: 50 }).expect(400);
+      await send({ numbers: [{ phone: '08090906919' }], kind: 'airtime' }).expect(400);
+      await send({ numbers: Array.from({ length: 5 }, (_, i) => ({ phone: `0803000000${i}` })), kind: 'airtime', amountNgn: 5000 }).expect(400);   // over ₦20,000
+      expect(calls).toEqual([]);
+      // 9mobile by prefix; an MTN number whose first provider refuses goes to VTpass
+      const rows = (await send({ numbers: [{ phone: '0809 090 6919' }, { phone: '+2348031111111' }], kind: 'airtime', amountNgn: 100 }).expect(200)).body;
+      expect(rows.map((r: any) => [r.phone, r.network, r.status, r.provider])).toEqual([
+        ['+2348090906919', '9mobile', 'pending', 'airtimenigeria'], ['+2348031111111', 'mtn', 'success', 'vtpass']]);
+      expect(calls[0].body).toMatchObject({ network_operator: '9mobile', phone: '08090906919', amount: 100, customer_reference: rows[0].id });
+      // AirtimeNigeria's report reaches the Console send
+      await request(app.getHttpServer()).post(`/api/v1/webhooks/airtimenigeria?key=${WEBHOOK_KEY}`)
+        .send({ reference: `an-${rows[0].id}`, customer_reference: rows[0].id, delivery_status: 'success' }).expect(200);
+      const list = (await http.get(api('/platform/topup-tests')).set(as(sup.access)).expect(200)).body;
+      expect(list.find((r: any) => r.id === rows[0].id)).toMatchObject({ status: 'success', sent_by: 'Test Staff' });
+      // Data: the bundle chosen for the network, at most its price
+      const [b] = await ds.query(`insert into public.data_bundles (provider, network, code, name, price_ngn) values ('airtimenigeria', '9mobile', '9m_500mb', '9mobile 500MB', 145.5) returning id`);
+      calls.length = 0;
+      const d = (await send({ numbers: [{ phone: '08090906919' }], kind: 'data', bundles: { '9mobile': b.id }, provider: 'airtimenigeria' }).expect(200)).body;
+      expect(d[0]).toMatchObject({ kind: 'data', bundle_code: '9m_500mb', status: 'pending' });
+      expect(calls[0].body).toMatchObject({ package_code: '9m_500mb', max_amount: '146' });
+      await send({ numbers: [{ phone: '08031234567' }], kind: 'data', bundles: { '9mobile': b.id } }).expect(400);   // no MTN bundle chosen
+      expect((await ds.query(`select count(*)::int n from public.platform_audit where action = 'providers.test_topup'`))[0].n).toBe(2);
+    } finally {
+      global.fetch = realFetch;
+      await ds.query(`delete from public.platform_settings where key = 'providers'`); forgetProviderOrder();
+      process.env.AIRTIMENIGERIA_TOKEN = ''; process.env.VTPASS_API_KEY = ''; process.env.VTPASS_SECRET_KEY = '';
+    }
   });
 });

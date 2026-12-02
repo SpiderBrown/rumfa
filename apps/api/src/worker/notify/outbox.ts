@@ -1,9 +1,11 @@
-// Sends queued notifications from public.outbox: push (FCM), SMS (Africa's Talking) and WhatsApp (Cloud API).
+// Sends queued notifications from public.outbox: push (FCM), SMS (the providers chosen in the Rumfa Console, in order:
+// BulkSMSNigeria, Africa's Talking...) and WhatsApp (Cloud API).
 // Templates are rendered here. One worker drains at a time (advisory lock in the worker loop).
 
 import { createSign } from 'node:crypto';
 import { workerConfig as config } from '../config';
 import { log, one, q } from '../context';
+import { africasTalkingSms, bulkSmsNigeriaSend, providerOrder, VendorError } from '../../common/vendors';
 
 interface OutboxRow {
   id: number; tenant_id: string | null; channel: 'push' | 'sms' | 'whatsapp'; to_volunteer: string | null;
@@ -86,16 +88,29 @@ async function sendPush(volunteerId: string, msg: { title: string; body: string 
   }
 }
 
-export async function sendSms(to: string, text: string): Promise<void> {
-  const base = config.at.username === 'sandbox' ? 'https://api.sandbox.africastalking.com' : 'https://api.africastalking.com';
-  const body = new URLSearchParams({ username: config.at.username, to, message: text });
-  if (config.at.senderId) body.set('from', config.at.senderId);
-  const res = await fetch(`${base}/version1/messaging`, {
-    method: 'POST', headers: { apiKey: config.at.apiKey, Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' }, body,
-  });
-  const j = (await res.json()) as any;
-  const r = j?.SMSMessageData?.Recipients?.[0];
-  if (!r || !['Success', 'Sent'].includes(r.status)) throw new Error(`SMS failed: ${r?.status ?? res.status}`);
+export interface SmsSent { provider: string; ref: string | null; cost: number | null }
+const SMS_SENDERS: Record<string, (to: string, text: string, reference?: string) => Promise<{ ref: string | null; cost: number | null }>> = {
+  bulksmsnigeria: bulkSmsNigeriaSend,
+  africastalking: (to, text) => africasTalkingSms(to, text),
+};
+
+/**
+ * One SMS through the providers chosen in the Console, in order: when one refuses (no funds, sender not approved,
+ * bad number) the next is tried. `reference` comes back with the delivery report.
+ */
+export async function sendSms(to: string, text: string, reference?: string): Promise<SmsSent> {
+  const order = await providerOrder(q, 'sms');
+  if (!order.length) throw new Error('No SMS provider is set up (Rumfa Console → Providers)');
+  const errors: string[] = [];
+  for (const provider of order) {
+    try { return { provider, ...(await SMS_SENDERS[provider](to, text, reference)) }; }
+    catch (e) {
+      errors.push((e as Error).message);
+      // Not known whether it went (no answer): don't send it again through another provider
+      if (e instanceof VendorError && !e.definite) break;
+    }
+  }
+  throw new Error(errors.join(' · '));
 }
 
 async function sendWhatsApp(to: string, template: string, params: string[]): Promise<void> {
@@ -120,7 +135,7 @@ async function brandOf(tenantId: string | null): Promise<string> {
   return brands.get(tenantId)!;
 }
 
-export type Senders = { push: typeof sendPush; sms: typeof sendSms; whatsapp: typeof sendWhatsApp };
+export type Senders = { push: typeof sendPush; sms: (to: string, text: string, reference?: string) => Promise<SmsSent | void>; whatsapp: typeof sendWhatsApp };
 const realSenders: Senders = { push: sendPush, sms: sendSms, whatsapp: sendWhatsApp };
 
 export async function drainOutbox(batch = 50, send: Senders = realSenders): Promise<number> {
@@ -131,22 +146,24 @@ export async function drainOutbox(batch = 50, send: Senders = realSenders): Prom
       const brand = await brandOf(r.tenant_id);
       const msg = render(r.template, r.data, brand);
       let phone = r.to_phone;
+      let via: SmsSent | void = undefined;
       if (!phone && r.to_volunteer) phone = (await one(`select phone from public.volunteers where id = $1`, [r.to_volunteer]))?.phone ?? null;
       if (r.channel === 'push') {
         try { await send.push(r.to_volunteer!, msg, { template: r.template, ...r.data }); }
         catch (e) {
           // No app token or push failed: fall back to SMS for anything important
-          if (phone && ['callback_request', 'case_task', 'live_view_request', 'case_assigned'].includes(r.template)) await send.sms(phone, `${brand}: ${msg.title}. ${msg.body}`);
+          if (phone && ['callback_request', 'case_task', 'live_view_request', 'case_assigned'].includes(r.template)) via = await send.sms(phone, `${brand}: ${msg.title}. ${msg.body}`, `ob-${r.id}`);
           else throw e;
         }
       } else if (r.channel === 'sms') {
         if (!phone) throw new Error('No phone');
-        await send.sms(phone, msg.body);
+        via = await send.sms(phone, msg.body, `ob-${r.id}`);
       } else {
         if (!phone) throw new Error('No phone');
         await send.whatsapp(phone, r.template, [msg.body]);
       }
-      await q(`update public.outbox set status = 'sent', sent_at = now(), attempts = attempts + 1 where id = $1`, [r.id]);
+      await q(`update public.outbox set status = 'sent', sent_at = now(), attempts = attempts + 1, provider = $2, provider_ref = $3, cost_ngn = $4 where id = $1`,
+        [r.id, via ? via.provider : null, via ? via.ref : null, via ? via.cost : null]);
       sent++;
     } catch (e) {
       await q(`update public.outbox set attempts = attempts + 1, last_error = $2, status = case when attempts + 1 >= 5 then 'failed' else 'queued' end where id = $1`,

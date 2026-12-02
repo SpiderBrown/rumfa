@@ -1,10 +1,11 @@
 import { BadRequestException, Body, Controller, Delete, Get, HttpCode, Param, ParseUUIDPipe, Patch, Post } from '@nestjs/common';
-import { ApiBearerAuth, ApiProperty, ApiPropertyOptional, ApiTags } from '@nestjs/swagger';
+import { ApiBearerAuth, ApiOperation, ApiProperty, ApiPropertyOptional, ApiTags } from '@nestjs/swagger';
 import { ArrayMaxSize, IsArray, IsBoolean, IsDateString, IsIn, IsInt, IsObject, IsOptional, IsString, IsUUID, Matches, Max, MaxLength, Min } from 'class-validator';
 import { Addon, CurrentUser, Roles } from '../auth/decorators';
 import type { AuthUser } from '../auth/auth.types';
 import { Db } from '../database/db.service';
 import { callFn } from '../common/fn';
+import { AN_NETWORKS, VENDORS, providerOrder } from '../common/vendors';
 import { ROOM } from './roles';
 
 // ---- Queues and shifts -----------------------------------------------------------------------------
@@ -62,8 +63,11 @@ export class ShiftsController {
 class PlanDto {
   @ApiProperty() @IsString() @MaxLength(120) name: string;
   @ApiProperty({ enum: ['airtime', 'data'] }) @IsIn(['airtime', 'data']) kind: string;
-  @ApiProperty({ description: 'Naira per person, chosen by the admin' }) @IsInt() @Min(50) @Max(1_000_000) amountNgn: number;
+  @ApiPropertyOptional({ description: 'Airtime: naira per person. Data: worked out from the bundles chosen (their price in Rumfa\'s list)' })
+  @IsOptional() @IsInt() @Min(50) @Max(1_000_000) amountNgn?: number;
   @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(60) dataPlanCode?: string;
+  @ApiPropertyOptional({ description: 'Data bundle per provider and network, e.g. {"airtimenigeria": {"mtn": "mtn_sme_1gb"}}' })
+  @IsOptional() @IsObject() dataBundles?: Record<string, Record<string, string>>;
   @ApiProperty() @IsArray() @ArrayMaxSize(10) @IsIn(['agent', 'volunteer', 'coordinator', 'operator', 'supervisor', 'analyst', 'legal', 'security', 'voice_ops', 'admin'], { each: true }) targetRoles: string[];
   @ApiPropertyOptional() @IsOptional() @IsArray() @ArrayMaxSize(200) @IsString({ each: true }) targetAreaCodes?: string[];
   @ApiPropertyOptional() @IsOptional() @IsBoolean() onboardedOnly?: boolean;
@@ -71,6 +75,19 @@ class PlanDto {
 }
 class BatchDto { @ApiProperty() @IsUUID() planId: string; }
 class ApproveDto { @ApiProperty() @IsBoolean() approve: boolean; }
+
+/** Only known providers and networks, short codes */
+function cleanBundles(b: unknown): Record<string, Record<string, string>> {
+  const out: Record<string, Record<string, string>> = {};
+  if (!b || typeof b !== 'object') return out;
+  for (const [prov, nets] of Object.entries(b as Record<string, unknown>)) {
+    if (!['airtimenigeria', 'vtpass'].includes(prov) || !nets || typeof nets !== 'object') continue;
+    for (const [net, code] of Object.entries(nets as Record<string, unknown>)) {
+      if (AN_NETWORKS.includes(net) && typeof code === 'string' && /^[\w.-]{1,80}$/.test(code)) (out[prov] ??= {})[net] = code;
+    }
+  }
+  return out;
+}
 
 @ApiTags('Top-ups')
 @ApiBearerAuth()
@@ -87,11 +104,45 @@ export class TopupsController {
 
   @Post('plans')
   async addPlan(@CurrentUser() u: AuthUser, @Body() d: PlanDto) {
+    let amount = d.amountNgn;
+    const bundles = d.kind === 'data' ? cleanBundles(d.dataBundles) : {};
+    if (d.kind === 'data') {
+      // Only bundles in Rumfa's list; the amount per person is the dearest one chosen
+      const chosen = Object.entries(bundles).flatMap(([prov, nets]) => Object.values(nets).map((code) => [prov, code]));
+      const known = chosen.length ? await this.db.system<{ provider: string; code: string; price_ngn: string }>(
+        `select provider, code, price_ngn from public.data_bundles where active and (provider, code) in (select * from unnest($1::text[], $2::text[]))`,
+        [chosen.map((c) => c[0]), chosen.map((c) => c[1])]) : [];
+      for (const [prov, nets] of Object.entries(bundles)) for (const [net, code] of Object.entries(nets)) {
+        if (!known.some((k) => k.provider === prov && k.code === code)) delete nets[net];
+      }
+      if (!known.length && !d.dataPlanCode) throw new BadRequestException('Choose a data bundle for at least one network');
+      if (known.length) amount = Math.ceil(Math.max(...known.map((k) => Number(k.price_ngn))));
+    }
+    if (!amount) throw new BadRequestException('Enter the amount per person');
+    d.amountNgn = amount;
     const [row] = await this.db.asUser(u, (q) => q(
-      `insert into public.topup_plans (tenant_id, name, kind, amount_ngn, data_plan_code, target_roles, target_area_codes, onboarded_only, scheduled_for, created_by)
-       values ($1, $2, $3, $4, $5, $6, coalesce($7::text[], '{}'), coalesce($8::boolean, true), $9, $10) returning *`,
-      [u.tid, d.name, d.kind, d.amountNgn, d.dataPlanCode ?? null, d.targetRoles, d.targetAreaCodes ?? null, d.onboardedOnly ?? null, d.scheduledFor ?? null, u.mid]));
+      `insert into public.topup_plans (tenant_id, name, kind, amount_ngn, data_plan_code, target_roles, target_area_codes, onboarded_only, scheduled_for, created_by, data_bundles)
+       values ($1, $2, $3, $4, $5, $6, coalesce($7::text[], '{}'), coalesce($8::boolean, true), $9, $10, $11) returning *`,
+      [u.tid, d.name, d.kind, d.amountNgn, d.dataPlanCode ?? null, d.targetRoles, d.targetAreaCodes ?? null, d.onboardedOnly ?? null, d.scheduledFor ?? null, u.mid,
+       JSON.stringify(bundles)]));
     return row;
+  }
+
+  @Get('data-bundles')
+  @ApiOperation({ summary: 'Data bundles Rumfa offers on each set-up provider, by network, with prices (kept in the Rumfa Console)' })
+  async dataBundles() {
+    const order = await providerOrder((sql, p) => this.db.system(sql, p), 'topups');
+    const rows = await this.db.system<{ provider: string; network: string; code: string; name: string; price_ngn: string; validity: string | null }>(
+      `select provider, network, code, name, price_ngn, validity from public.data_bundles where active and provider = any($1) order by price_ngn, name`, [order]);
+    const out = order.filter((id) => ['airtimenigeria', 'vtpass'].includes(id)).map((id) => ({
+      provider: id, name: VENDORS.find((v) => v.id === id)?.name ?? id,
+      networks: {} as Record<string, { code: string; name: string; price: number; validity: string | null }[]>,
+    }));
+    for (const r of rows) {
+      const p = out.find((x) => x.provider === r.provider);
+      if (p) (p.networks[r.network] ??= []).push({ code: r.code, name: r.name, price: Number(r.price_ngn), validity: r.validity });
+    }
+    return { order, providers: out.filter((p) => Object.keys(p.networks).length) };
   }
 
   @Get('batches')

@@ -12,6 +12,7 @@ import { ProvidersService } from '../common/providers.service';
 import { StorageService } from '../common/storage.service';
 import { groupRoom } from '../domain/app-calls.service';
 import { decodeSms, normaliseNgPhone, SmsDecodeError } from '../shared';
+import { deliveryOutcome } from '../common/vendors';
 
 const xml = (body: string) => `<?xml version="1.0" encoding="UTF-8"?>\n<Response>${body}</Response>`;
 const esc = (s: string) => s.replace(/[<>&"']/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&apos;' })[c]!);
@@ -259,11 +260,60 @@ export class WebhooksController {
       const j: any = await res.json();
       const st = String(j?.content?.transactions?.status ?? '').toLowerCase();
       const status = st === 'delivered' ? 'success' : ['failed', 'reversed'].includes(st) ? 'failed' : null;
-      if (status) await this.db.system(`update public.topups set status = $2, updated_at = now() where id = $1 and status = 'pending'`, [t.id, status]);
+      if (status) await this.topupResult(t.id, status, status === 'failed' ? 'VTpass: failed or reversed' : undefined);
     } catch (e) {
       this.log.warn(`VTpass requery failed for ${requestId}: ${(e as Error).message}`); // the worker re-checks pending top-ups anyway
     }
     return { response: 'success' };
+  }
+
+  // ---- AirtimeNigeria top-up results (not signed: the key in the URL, and they must match an order we sent) ----
+  @Post('airtimenigeria') @HttpCode(200)
+  async airtimeNigeria(@Query('key') key: string, @Body() b: any) {
+    this.key(key);
+    const ours = String(b?.customer_reference ?? b?.data?.customer_reference ?? '');
+    const ref = String(b?.reference ?? b?.data?.reference ?? '');
+    if (!/^[0-9a-f-]{36}$/i.test(ours)) return { ok: true };
+    // Only an order sent to AirtimeNigeria, with the reference they gave us (when we have it)
+    const [t] = await this.db.system(
+      `select id from public.topups where id = $1 and provider = 'airtimenigeria' and (provider_ref is null or provider_ref = $2)`, [ours, ref]);
+    const outcome = deliveryOutcome(b?.delivery_status ?? b?.data?.delivery_status ?? b?.data?.status);
+    if (!t) {
+      // A test send from the Rumfa Console
+      if (outcome) await this.db.system(
+        `update public.topup_tests set status = $2, last_error = $3, updated_at = now()
+          where id = $1 and provider = 'airtimenigeria' and (provider_ref is null or provider_ref = $4) and status in ('sending','pending','unknown')`,
+        [ours, outcome, outcome === 'failed' ? `AirtimeNigeria: ${String(b?.gateway_response ?? b?.data?.gateway_response ?? 'failed').slice(0, 300)}` : null, ref]);
+      return { ok: true };
+    }
+    if (outcome) await this.topupResult(t.id, outcome, outcome === 'failed' ? `AirtimeNigeria: ${String(b?.gateway_response ?? b?.data?.gateway_response ?? 'failed').slice(0, 300)}` : undefined);
+    return { ok: true };
+  }
+
+  // ---- BulkSMSNigeria delivery reports (not signed: the key in the URL; one per recipient, retried up to 3 times) ----
+  @Post('bulksmsnigeria') @HttpCode(200)
+  async bulkSmsNigeria(@Query('key') key: string, @Body() b: any) {
+    this.key(key);
+    const ours = String(b?.customer_reference ?? b?.data?.customer_reference ?? '');
+    const m = /^ob-(\d{1,18})$/.exec(ours);
+    const status = String(b?.delivery_status ?? b?.data?.delivery_status ?? '').toLowerCase().slice(0, 40);
+    if (!m || !status) return { ok: true };
+    await this.db.system(
+      `update public.outbox set delivery_status = $2, delivered_at = case when $3 then coalesce(delivered_at, now()) else delivered_at end
+        where id = $1 and provider = 'bulksmsnigeria' and ($4 = '' or provider_ref is null or provider_ref = $4)`,
+      [m[1], status, deliveryOutcome(status) === 'success', String(b?.message_id ?? b?.data?.message_id ?? '')]);
+    return { ok: true };
+  }
+
+  /** A top-up's final result from a provider: delivered (once, with the "airtime sent" SMS) or failed */
+  private async topupResult(id: string, status: 'success' | 'failed', error?: string) {
+    const [t] = await this.db.system(
+      `update public.topups set status = $2, last_error = $3, updated_at = now() where id = $1 and status in ('sending','pending','unknown') returning *`,
+      [id, status, error ?? null]);
+    if (t && status === 'success') {
+      await this.db.system(`insert into public.outbox (tenant_id, channel, to_volunteer, template, data) values ($1, 'sms', $2, 'topup_sent', $3)`,
+        [t.tenant_id, t.volunteer_id, JSON.stringify({ amount: t.amount_ngn, kind: t.kind })]);
+    }
   }
 
   // ---- LiveKit room events --------------------------------------------------------------------------

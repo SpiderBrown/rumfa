@@ -18,6 +18,8 @@ export const routes: Routes = [
       { path: 'contacts', loadComponent: () => import('./pages/contacts').then((m) => m.ContactsPage) },
       { path: 'places', loadComponent: () => import('./pages/places').then((m) => m.PlacesPage) },
       { path: 'elections', loadComponent: () => import('./pages/elections').then((m) => m.ElectionsPage) },
+      { path: 'providers', loadComponent: () => import('./pages/providers').then((m) => m.ProvidersPage) },
+      { path: 'data-plans', loadComponent: () => import('./pages/data-plans').then((m) => m.DataPlansPage) },
       { path: 'jobs', loadComponent: () => import('./pages/jobs').then((m) => m.JobsPage) },
       { path: 'irev', loadComponent: () => import('./pages/irev').then((m) => m.IrevPage) },
       { path: 'staff', loadComponent: () => import('./pages/staff').then((m) => m.StaffPage) },

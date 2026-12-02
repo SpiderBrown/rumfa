@@ -80,6 +80,8 @@ export class Shell {
     { title: 'Results data', links: [
       { path: '/irev', icon: 'cloud_download', label: 'IReV' },
       { path: '/jobs', icon: 'pending_actions', label: 'Background jobs' },
+      { path: '/providers', icon: 'cell_tower', label: 'Providers' },
+      { path: '/data-plans', icon: 'signal_cellular_alt', label: 'Data plans' },
     ] },
     { title: 'Platform', links: [
       { path: '/staff', icon: 'badge', label: 'Staff' },

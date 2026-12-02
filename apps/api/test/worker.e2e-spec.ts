@@ -8,6 +8,7 @@ import { setWorkerContext } from '../src/worker/context';
 import { processUnit, type Job } from '../src/worker/irev/jobs';
 import { drainOutbox } from '../src/worker/notify/outbox';
 import { processTopups } from '../src/worker/topups/send';
+import { forgetProviderOrder } from '../src/common/vendors';
 import request from 'supertest';
 import { createTestApp, sessionFor } from './setup';
 
@@ -15,6 +16,14 @@ const T_A = 'a1a1a1a1-0000-4000-8000-000000000001';
 const LIVE = '2027a000-0000-4000-8000-000000000001';
 const SAMPLES = resolve(__dirname, '../../../samples');
 const realFetch = global.fetch;
+const WEBHOOK_KEY = 'worker-e2e-webhook-key-long-enough-1234';
+/** Set up providers for one test (keys in the environment, the Console order) */
+async function useProviders(ds: DataSource, keys: Record<string, string>, order?: { sms: string[]; topups: string[] }) {
+  for (const k of ['BULKSMSNIGERIA_TOKEN', 'BULKSMSNIGERIA_SENDER', 'AIRTIMENIGERIA_TOKEN', 'VTPASS_API_KEY', 'VTPASS_SECRET_KEY', 'AT_API_KEY']) process.env[k] = keys[k] ?? '';
+  await ds.query(`delete from public.platform_settings where key = 'providers'`);
+  if (order) await ds.query(`insert into public.platform_settings (key, value) values ('providers', $1)`, [JSON.stringify(order)]);
+  forgetProviderOrder();
+}
 
 describe('Worker jobs on the database (e2e, providers faked)', () => {
   let app: INestApplication;
@@ -23,6 +32,7 @@ describe('Worker jobs on the database (e2e, providers faked)', () => {
   beforeAll(async () => {
     process.env.STORAGE_DRIVER = 'local';
     process.env.STORAGE_DIR = `${process.env.TMPDIR ?? '/tmp'}/rumfa-e2e-worker-storage`;
+    process.env.WEBHOOK_KEY = WEBHOOK_KEY;
     ({ app, ds } = await createTestApp());
     setWorkerContext({ db: app.get(Db), storage: app.get(StorageService) });
   });
@@ -111,6 +121,7 @@ describe('Worker jobs on the database (e2e, providers faked)', () => {
   });
 
   it('top-ups: an approved batch is sent once, confirmed people get an SMS', async () => {
+    await useProviders(ds, { VTPASS_API_KEY: 'vt', VTPASS_SECRET_KEY: 'vs' });
     await ds.query(`update public.tenants set settings = coalesce(settings, '{}') || '{"addons":{"airtime":true}}' where id = $1`, [T_A]);
     const [plan] = await ds.query(`insert into public.topup_plans (tenant_id, name, kind, amount_ngn, target_roles, created_by)
                                    values ($1, 'Day airtime', 'airtime', 200, '{agent}', 'b0000000-0000-4000-8000-000000000001') returning id`, [T_A]);
@@ -131,5 +142,119 @@ describe('Worker jobs on the database (e2e, providers faked)', () => {
     expect(rows.every((r: any) => r.status === 'success')).toBe(true);
     expect((await ds.query(`select status from public.topup_batches where id = $1`, [b.id]))[0].status).toBe('done');
     expect((await ds.query(`select count(*)::int as n from public.outbox where template = 'topup_sent'`))[0].n).toBe(2);
+  });
+
+  /** An approved batch for the two agents (both on Airtel in the seed) */
+  async function batchFor(kind: 'airtime' | 'data', amount: number, bundles: Record<string, Record<string, string>> = {}) {
+    await ds.query(`update public.tenants set settings = coalesce(settings, '{}') || '{"addons":{"airtime":true}}' where id = $1`, [T_A]);
+    const [plan] = await ds.query(`insert into public.topup_plans (tenant_id, name, kind, amount_ngn, target_roles, created_by, data_bundles)
+                                   values ($1, $2, $3, $4, '{agent}', 'b0000000-0000-4000-8000-000000000001', $5) returning id`,
+      [T_A, `Test ${kind} ${Math.random()}`, kind, amount, JSON.stringify(bundles)]);
+    const [b] = await ds.query(`insert into public.topup_batches (tenant_id, plan_id, status, created_by) values ($1, $2, 'approved', 'b0000000-0000-4000-8000-000000000001') returning id`, [T_A, plan.id]);
+    await ds.query(`insert into public.topups (tenant_id, batch_id, plan_id, volunteer_id, phone, network, kind, amount_ngn, idempotency_key)
+                    select tenant_id, $2::uuid, $3::uuid, id, phone, network, $4, $5, 'tu-' || $3::text || '-' || id from public.volunteers where tenant_id = $1 and role = 'agent' and status = 'active'`,
+      [T_A, b.id, plan.id, kind, amount]);
+    return b.id as string;
+  }
+  const rowsOf = (batch: string) => ds.query(`select id, status, provider, provider_ref, request_id, last_error from public.topups where batch_id = $1 order by phone`, [batch]);
+
+  it('top-ups through AirtimeNigeria: the bundle for each network, a fixed reference, delivered when it reports back', async () => {
+    await useProviders(ds, { AIRTIMENIGERIA_TOKEN: 'an', VTPASS_API_KEY: 'vt', VTPASS_SECRET_KEY: 'vs' }, { sms: ['africastalking'], topups: ['airtimenigeria', 'vtpass'] });
+    const batch = await batchFor('data', 500, { airtimenigeria: { airtel: 'airtel_1gb_cg_30days', mtn: 'mtn_sme_1gb' } });
+    // Airtel's bundle is in Rumfa's list at ₦480.30: the order may cost at most that; MTN's isn't: the plan's amount
+    await ds.query(`insert into public.data_bundles (provider, network, code, name, price_ngn) values ('airtimenigeria', 'airtel', 'airtel_1gb_cg_30days', 'Airtel 1GB', 480.3)
+                    on conflict (provider, code) do update set price_ngn = 480.3`);
+    const calls: { url: string; body: any }[] = [];
+    global.fetch = (async (url: any, init: any) => {
+      const body = JSON.parse(init.body);
+      calls.push({ url: String(url), body });
+      return new Response(JSON.stringify({ success: true, status: 'success', message: 'Order Submitted Successfully',
+        details: { reference: `an-${body.customer_reference}`, total_cost: 480, currency: 'NGN' } }));
+    }) as any;
+    expect(await processTopups()).toBe(2);
+    global.fetch = realFetch;
+    expect(calls.every((c) => c.url === 'https://www.airtimenigeria.com/api/v1/data')).toBe(true);
+    expect(calls.map((c) => `${c.body.phone} ${c.body.package_code}`).sort()).toEqual(['08000000020 mtn_sme_1gb', '08000000021 airtel_1gb_cg_30days']);
+    expect(calls.map((c) => `${c.body.package_code} ${c.body.max_amount}`).sort()).toEqual(['airtel_1gb_cg_30days 481', 'mtn_sme_1gb 500']);
+    expect(calls[0].body).toMatchObject({
+      callback_url: `https://api.rumfa.test/api/v1/webhooks/airtimenigeria?key=${WEBHOOK_KEY}` });
+    expect(calls.map((c) => c.body.phone).sort()).toEqual(['08000000020', '08000000021']);
+    let rows = await rowsOf(batch);
+    expect(rows.every((r: any) => r.status === 'pending' && r.provider === 'airtimenigeria' && r.request_id)).toBe(true);
+    // Pending ones are not sent again
+    expect(await processTopups()).toBe(0);
+    // Their report: delivered once (a repeat changes nothing), the person gets an SMS; a fake report is ignored
+    const before = (await ds.query(`select count(*)::int n from public.outbox where template = 'topup_sent'`))[0].n;
+    const hook = (b: object) => request(app.getHttpServer()).post(`/api/v1/webhooks/airtimenigeria?key=${WEBHOOK_KEY}`).send(b).expect(200);
+    await hook({ reference: `an-${rows[0].id}`, customer_reference: rows[0].id, delivery_status: 'success' });
+    await hook({ reference: `an-${rows[0].id}`, customer_reference: rows[0].id, delivery_status: 'success' });
+    await hook({ reference: 'someone-else', customer_reference: rows[1].id, delivery_status: 'success' });
+    await hook({ reference: `an-${rows[1].id}`, customer_reference: rows[1].id, data: { delivery_status: 'failed' }, gateway_response: 'Invalid number' });
+    await request(app.getHttpServer()).post('/api/v1/webhooks/airtimenigeria?key=wrong').send({}).expect(401);
+    rows = await rowsOf(batch);
+    expect(rows.map((r: any) => r.status)).toEqual(['success', 'failed']);
+    expect((await ds.query(`select count(*)::int n from public.outbox where template = 'topup_sent'`))[0].n).toBe(before + 1);
+  });
+
+  it('top-ups: a refusal moves on to the next provider; no answer means "check manually", never sent twice', async () => {
+    await useProviders(ds, { AIRTIMENIGERIA_TOKEN: 'an', VTPASS_API_KEY: 'vt', VTPASS_SECRET_KEY: 'vs' }, { sms: ['africastalking'], topups: ['airtimenigeria', 'vtpass'] });
+    const batch = await batchFor('airtime', 200);
+    const hits: string[] = [];
+    global.fetch = (async (url: any, init: any) => {
+      const u = String(url), body = JSON.parse(init.body);
+      hits.push(u.includes('airtimenigeria') ? `an:${body.phone}` : `vt:${body.phone}:${body.request_id}`);
+      if (u.includes('airtimenigeria')) {
+        // ...020: refused (price above the max); ...021: no answer
+        if (body.phone === '08000000020') return new Response(JSON.stringify({ success: false, status: 'failed', message: 'Request Dropped (Price Difference Alert)' }));
+        throw new Error('socket hang up');
+      }
+      return new Response(JSON.stringify({ code: '000', content: { transactions: { status: 'delivered' } } }));
+    }) as any;
+    expect(await processTopups()).toBe(2);
+    expect(await processTopups()).toBe(0);
+    global.fetch = realFetch;
+    const rows = await rowsOf(batch);
+    expect(rows[0]).toMatchObject({ status: 'success', provider: 'vtpass' });
+    expect(rows[1]).toMatchObject({ status: 'unknown', provider: 'airtimenigeria' });
+    expect(rows[1].last_error).toMatch(/did not answer.*Check it on the provider/);
+    // VTpass got the reference fixed before the first try; the unanswered one went nowhere else
+    expect(hits.filter((h) => h.startsWith('vt:'))).toEqual([`vt:08000000020:${rows[0].request_id}`]);
+    expect(hits.filter((h) => h.includes('08000000021'))).toEqual(['an:08000000021']);
+    // A pending one with no report for 30 minutes becomes "check manually" too
+    await ds.query(`update public.topups set status = 'pending', provider = 'airtimenigeria', updated_at = now() - interval '31 minutes' where id = $1`, [rows[0].id]);
+    await ds.query(`update public.topup_batches set status = 'sending' where id = $1`, [batch]);
+    await processTopups();
+    expect((await rowsOf(batch))[0].status).toBe('unknown');
+  });
+
+  it('SMS goes through the chosen providers in order: BulkSMSNigeria, then Africa\'s Talking when it refuses; delivery reports kept', async () => {
+    await useProviders(ds, { BULKSMSNIGERIA_TOKEN: 'bsn', BULKSMSNIGERIA_SENDER: 'ALAWA', AT_API_KEY: 'at' }, { sms: ['bulksmsnigeria', 'africastalking'], topups: ['vtpass'] });
+    await ds.query(`update public.outbox set status = 'sent' where status = 'queued'`);
+    const [a] = await ds.query(`insert into public.outbox (tenant_id, channel, to_phone, template, data) values ($1, 'sms', '+2348000000020', 'raw', '{"text":"first"}') returning id`, [T_A]);
+    const [b] = await ds.query(`insert into public.outbox (tenant_id, channel, to_phone, template, data) values ($1, 'sms', '+2348000000021', 'raw', '{"text":"nofunds"}') returning id`, [T_A]);
+    const seen: string[] = [];
+    global.fetch = (async (url: any, init: any) => {
+      const u = String(url);
+      if (u.includes('bulksmsnigeria')) {
+        const body = JSON.parse(init.body);
+        seen.push(`bsn ${body.to} ${body.from} ${body.customer_reference}`);
+        if (body.body.includes('nofunds')) return new Response(JSON.stringify({ status: 'error', code: 'BSNG-3001', error: { message: 'Insufficient balance' } }), { status: 402 });
+        return new Response(JSON.stringify({ status: 'success', data: { message_id: 'bsn-1', cost: 6.49 } }));
+      }
+      seen.push(`at ${new URLSearchParams(init.body).get('to')}`);
+      return new Response(JSON.stringify({ SMSMessageData: { Recipients: [{ status: 'Success', messageId: 'at-1', cost: 'NGN 4.00' }] } }));
+    }) as any;
+    expect(await drainOutbox()).toBe(2);
+    global.fetch = realFetch;
+    expect(seen).toEqual([`bsn 2348000000020 ALAWA ob-${a.id}`, `bsn 2348000000021 ALAWA ob-${b.id}`, 'at +2348000000021']);
+    const rows = await ds.query(`select id, provider, provider_ref, cost_ngn from public.outbox where id = any($1) order by id`, [[a.id, b.id]]);
+    expect(rows.map((r: any) => [r.provider, r.provider_ref, Number(r.cost_ngn)])).toEqual([['bulksmsnigeria', 'bsn-1', 6.49], ['africastalking', 'at-1', 4]]);
+    // BulkSMSNigeria's delivery report
+    await request(app.getHttpServer()).post(`/api/v1/webhooks/bulksmsnigeria?key=${WEBHOOK_KEY}`)
+      .send({ message_id: 'bsn-1', recipient: '2348000000020', delivery_status: 'DELIVRD', customer_reference: `ob-${a.id}` }).expect(200);
+    const [d] = await ds.query(`select delivery_status, delivered_at from public.outbox where id = $1`, [a.id]);
+    expect(d.delivery_status).toBe('delivrd');
+    expect(d.delivered_at).not.toBeNull();
+    await useProviders(ds, {});
   });
 });

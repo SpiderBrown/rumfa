@@ -65,7 +65,7 @@ export class CallsController {
       if (d.caseId && !(await q(`select 1 from public.cases where id = $1`, [d.caseId])).length) throw new NotFoundException('Case not found');
       const sql = d.target === 'volunteer'
         ? `select id, phone from public.volunteers where id = $1 and tenant_id = $2`
-        : `select id, phone from public.authority_contacts where id = $1 and tenant_id = $2 and status <> 'rejected'`;
+        : `select id, phone from public.authority_contacts where id = $1 and tenant_id = $2 and status not in ('rejected', 'deleted')`;
       return (await q(sql, [d.id, u.tid]))[0];
     });
     if (!target?.phone) throw new NotFoundException('Not found');

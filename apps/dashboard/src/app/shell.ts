@@ -82,31 +82,6 @@ function readFold() { try { return localStorage.getItem('rumfa.nav.slim') === '1
           <span class="live" [class.on]="e.status === 'live' || e.status === 'collation'" [matTooltip]="e.election_date">
             <i aria-hidden="true"></i>{{ e.status === 'live' ? 'Live' : e.status === 'collation' ? 'Collation' : e.status === 'closed' ? 'Closed' : 'Upcoming' }} · {{ e.name }}</span>
         }
-        @if (calls.active(); as c) {
-          @switch (c.phase) {
-            @case ('incoming') {
-              <span class="oncall ring"><mat-icon>ring_volume</mat-icon> App call from {{ c.label }}</span>
-              <button mat-flat-button (click)="calls.answer()">Answer</button>
-              <button mat-stroked-button (click)="calls.hangup()">Decline</button>
-            }
-            @case ('calling') {
-              <span class="oncall"><mat-icon>call</mat-icon> Calling {{ c.label }} in the app…</span>
-              <button mat-stroked-button (click)="calls.hangup()">Cancel</button>
-            }
-            @default {
-              <span class="oncall"><mat-icon>call</mat-icon> On call with {{ c.label }}
-                ({{ c.via === 'browser' ? 'headset' : c.via === 'app' ? 'app call' : 'your phone' }})</span>
-              @if (c.via === 'app') { <button mat-stroked-button (click)="calls.toggleMute()">{{ c.muted ? 'Unmute' : 'Mute' }}</button> }
-              <button mat-stroked-button (click)="calls.hangup()">Hang up</button>
-            }
-          }
-        }
-        @if (group.state(); as g) {
-          <span class="oncall"><mat-icon>groups</mat-icon> {{ g.title }} · {{ group.joined().length }} joined{{ group.ringing().length ? ', ' + group.ringing().length + ' ringing' : '' }}</span>
-          @if (group.missed().length && g.canPhone) { <button mat-stroked-button (click)="group.phoneMissed()">Phone {{ group.missed().length }}</button> }
-          <button mat-stroked-button (click)="group.toggleMute()">{{ group.muted() ? 'Unmute' : 'Mute' }}</button>
-          <button mat-flat-button (click)="group.end()">End call</button>
-        }
         @if (api.isRoom()) {
           <mat-button-toggle-group [value]="status()" (change)="setStatus($event.value)" hideSingleSelectionIndicator>
             <mat-button-toggle value="available">Available</mat-button-toggle>
@@ -118,6 +93,40 @@ function readFold() { try { return localStorage.getItem('rumfa.nav.slim') === '1
         <button mat-icon-button matTooltip="Sign out" (click)="signOut()"><mat-icon>logout</mat-icon></button>
       </mat-toolbar>
       <main class="content"><router-outlet /></main>
+      <!-- Calls float at the bottom of every page, so they are hard to miss and always in reach -->
+      @if (calls.active() || group.state()) {
+        <div class="callbar" role="status" [class.ringing]="calls.active()?.phase === 'incoming'">
+          @if (calls.active(); as c) {
+            @switch (c.phase) {
+              @case ('incoming') {
+                <span class="cico pulse"><mat-icon>ring_volume</mat-icon></span>
+                <span class="ctext"><b>{{ c.label }}</b><small>App call ringing</small></span>
+                <button mat-flat-button class="ok" (click)="calls.answer()"><mat-icon>call</mat-icon> Answer</button>
+                <button mat-flat-button class="no" (click)="calls.hangup()"><mat-icon>call_end</mat-icon> Decline</button>
+              }
+              @case ('calling') {
+                <span class="cico"><mat-icon>call</mat-icon></span>
+                <span class="ctext"><b>{{ c.label }}</b><small>Calling in the app…</small></span>
+                <button mat-flat-button class="no" (click)="calls.hangup()"><mat-icon>call_end</mat-icon> Cancel</button>
+              }
+              @default {
+                <span class="cico on"><mat-icon>call</mat-icon></span>
+                <span class="ctext"><b>{{ c.label }}</b>
+                  <small>On call · {{ c.via === 'browser' ? 'headset' : c.via === 'app' ? 'app call' : 'your phone' }}</small></span>
+                @if (c.via === 'app') { <button mat-stroked-button (click)="calls.toggleMute()"><mat-icon>{{ c.muted ? 'mic_off' : 'mic' }}</mat-icon> {{ c.muted ? 'Unmute' : 'Mute' }}</button> }
+                <button mat-flat-button class="no" (click)="calls.hangup()"><mat-icon>call_end</mat-icon> Hang up</button>
+              }
+            }
+          }
+          @if (group.state(); as g) {
+            <span class="cico on"><mat-icon>groups</mat-icon></span>
+            <span class="ctext"><b>{{ g.title }}</b><small>{{ group.joined().length }} joined{{ group.ringing().length ? ', ' + group.ringing().length + ' ringing' : '' }}</small></span>
+            @if (group.missed().length && g.canPhone) { <button mat-stroked-button (click)="group.phoneMissed()">Phone {{ group.missed().length }}</button> }
+            <button mat-stroked-button (click)="group.toggleMute()"><mat-icon>{{ group.muted() ? 'mic_off' : 'mic' }}</mat-icon> {{ group.muted() ? 'Unmute' : 'Mute' }}</button>
+            <button mat-flat-button class="no" (click)="group.end()"><mat-icon>call_end</mat-icon> End call</button>
+          }
+        </div>
+      }
     </mat-sidenav-content>
   </mat-sidenav-container>`,
   styles: `
@@ -154,8 +163,16 @@ function readFold() { try { return localStorage.getItem('rumfa.nav.slim') === '1
     .live.on { background: #e3f4ea; color: #146c3a; } .live.on i { background: #1f9d55; }
     @media (max-width: 1100px) { .live, .who { display: none; } }
     .spacer { flex: 1; }
-    .oncall { display: flex; align-items: center; gap: 4px; color: var(--mat-sys-primary); }
-    .oncall.ring { color: var(--mat-sys-tertiary); font-weight: 600; }
+    .callbar { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 1000; display: flex; align-items: center; gap: 12px;
+      padding: 10px 12px 10px 10px; border-radius: 999px; background: #111827; color: #fff; box-shadow: 0 10px 30px rgba(0,0,0,.3); max-width: calc(100vw - 32px); }
+    .callbar.ringing { background: #0f5132; }
+    .cico { width: 42px; height: 42px; border-radius: 50%; display: grid; place-items: center; background: #374151; flex: none; }
+    .cico.on { background: #16a34a; } .cico.pulse { background: #22c55e; animation: pulse 1s ease-in-out infinite; }
+    @keyframes pulse { 50% { transform: scale(1.12); box-shadow: 0 0 0 8px rgba(34,197,94,.25); } }
+    .ctext { display: flex; flex-direction: column; min-width: 0; margin-right: 6px; } .ctext b { font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .ctext small { font-size: 12px; color: #cbd5e1; }
+    .callbar button { border-radius: 999px; } .callbar .mat-mdc-outlined-button { color: #fff; border-color: #4b5563; }
+    .callbar .ok { background: #16a34a; color: #fff; } .callbar .no { background: #dc2626; color: #fff; }
     .content { padding: 20px 24px 32px; background: var(--r-ground); min-height: calc(100vh - 56px); box-sizing: border-box; }
   `,
 })

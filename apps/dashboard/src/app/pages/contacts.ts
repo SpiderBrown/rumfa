@@ -59,6 +59,45 @@ const STATUS: Record<string, { text: string; cls: string; hint: string }> = {
       </section>
     }
 
+    <!-- Where: drill down from your area (state → LGA → ward); the list and the coverage follow it -->
+    <div class="where">
+      <nav class="crumbs" aria-label="Area">
+        @for (a of path(); track a.code; let last = $last) {
+          @if (!last) { <button class="crumb r-focus" (click)="goTo(a.code)">{{ a.name }}</button><mat-icon aria-hidden="true">chevron_right</mat-icon> }
+          @else { <b>{{ a.name }}</b> }
+        }
+      </nav>
+      <div class="r-seg" role="tablist" aria-label="View">
+        <button role="tab" [class.on]="view() === 'list'" (click)="setView('list')"><mat-icon class="i">view_list</mat-icon>List</button>
+        <button role="tab" [class.on]="view() === 'places'" (click)="setView('places')"><mat-icon class="i">grid_on</mat-icon>By place</button>
+      </div>
+    </div>
+
+    @if (view() === 'places') {
+      <!-- Coverage: each place under this one, and how many contacts each key agency has there; gaps in red -->
+      <section class="r-card tbl" aria-label="Contacts by place">
+        @if (cov(); as c) {
+          <p class="here muted sm">For {{ path().at(-1)?.name }} itself:
+            @for (g of groups; track g.id) { <span class="pill" [class.none]="!sumOf(c.here, g)">{{ g.label }} {{ sumOf(c.here, g) }}</span> }</p>
+          @if (c.children.length) {
+            <table>
+              <thead><tr><th>{{ childName(c.childLevel) }}</th>@for (g of groups; track g.id) { <th class="r">{{ g.label }}</th> }<th class="r">All</th><th></th></tr></thead>
+              <tbody>
+                @for (k of c.children; track k.code) {
+                  <tr class="click" (click)="drill(k.code, k.name)">
+                    <td><b>{{ k.name }}</b> <span class="muted xs">{{ k.code }}</span></td>
+                    @for (g of groups; track g.id) { <td class="r"><span class="n" [class.none]="!sumOf(k.by_agency, g)">{{ sumOf(k.by_agency, g) || 'None' }}</span></td> }
+                    <td class="r"><b>{{ k.total }}</b></td>
+                    <td class="r"><mat-icon class="go" aria-hidden="true">chevron_right</mat-icon></td>
+                  </tr>
+                }
+              </tbody>
+            </table>
+            <p class="foot muted xs">{{ gaps() }} · Counts include contacts for the place and the places inside it. Click a place to go down a level.</p>
+          } @else { <p class="empty muted">No smaller places under this one.</p> }
+        } @else { <p class="empty muted">Loading…</p> }
+      </section>
+    } @else {
     <div class="tools">
       <div class="chips" role="tablist" aria-label="Agency">
         @for (a of agencyTabs(); track a.name) {
@@ -91,8 +130,8 @@ const STATUS: Record<string, { text: string; cls: string; hint: string }> = {
               <td class="muted">@if (k.last_call_ok_at) { {{ k.last_call_ok_at | ago }} } @else if (k.last_call_failed_at) { <span class="bad">failed {{ k.last_call_failed_at | ago }}</span> } @else { never }</td>
               <td class="r acts">
                 @if (k.phone) { <button mat-stroked-button (click)="call(k)"><mat-icon>call</mat-icon> Call</button> }
-                @if (needsAction(k)) {
-                  <button mat-icon-button [matMenuTriggerFor]="m" [attr.aria-label]="'Check ' + k.title"><mat-icon>more_horiz</mat-icon></button>
+                @if (needsAction(k) || canDelete(k)) {
+                  <button mat-icon-button [matMenuTriggerFor]="m" [attr.aria-label]="'More for ' + k.title"><mat-icon>more_horiz</mat-icon></button>
                   <mat-menu #m>
                     @if (k.phone && ['pending','stale','call_tested'].includes(k.status)) {
                       <button mat-menu-item (click)="markCall(k, true)"><mat-icon>check_circle</mat-icon> They answered</button>
@@ -102,6 +141,7 @@ const STATUS: Record<string, { text: string; cls: string; hint: string }> = {
                       <button mat-menu-item (click)="approve(k, true)"><mat-icon>verified</mat-icon> Approve</button>
                       <button mat-menu-item (click)="approve(k, false)"><mat-icon>block</mat-icon> Reject</button>
                     }
+                    @if (canDelete(k)) { <button mat-menu-item (click)="remove(k)"><mat-icon>delete</mat-icon> Delete</button> }
                   </mat-menu>
                 }
               </td>
@@ -110,6 +150,7 @@ const STATUS: Record<string, { text: string; cls: string; hint: string }> = {
         </tbody>
       </table>
     </section>
+    }
   </div>`,
   styles: `
     .page { display: flex; flex-direction: column; gap: 16px; max-width: 1400px; }
@@ -144,6 +185,19 @@ const STATUS: Record<string, { text: string; cls: string; hint: string }> = {
     .src { padding: 2px 8px; border-radius: 8px; font-size: 12px; white-space: nowrap; }
     .src.official { background: #e3f2e1; } .src.liaison { background: #e7f1fb; } .src.coordinator { background: #f9eeda; }
     .empty { margin: 0; padding: 24px; text-align: center; }
+    .where { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+    .crumbs { display: flex; align-items: center; gap: 2px; flex-wrap: wrap; font-size: 14px; }
+    .crumbs mat-icon { font-size: 18px; width: 18px; height: 18px; color: var(--r-muted); }
+    .crumb { border: 0; background: none; font: inherit; color: var(--r-accent); cursor: pointer; padding: 2px 4px; border-radius: 6px; }
+    .crumb:hover { text-decoration: underline; }
+    .r-seg .i { font-size: 18px; width: 18px; height: 18px; vertical-align: -4px; margin-right: 4px; }
+    tr.click { cursor: pointer; } tr.click:hover td { background: #fafbfc; }
+    .n { font-variant-numeric: tabular-nums; font-weight: 600; } .n.none { color: #b42318; font-weight: 700; font-size: 12px; }
+    .here { margin: 0; padding: 12px 14px; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; border-bottom: 1px solid var(--r-line); }
+    .pill { background: #e3f4ea; color: #146c3a; border-radius: 999px; padding: 1px 9px; font-size: 12px; font-weight: 700; }
+    .pill.none { background: #fdecea; color: #b42318; }
+    .go { color: var(--r-muted); font-size: 20px; width: 20px; height: 20px; vertical-align: middle; }
+    .foot { margin: 0; padding: 10px 14px; border-top: 1px solid var(--r-line); }
     .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
   `,
 })
@@ -152,7 +206,25 @@ export class ContactsPage {
   private ui = inject(Ui);
   private calls = inject(Calls);
   label = label;
-  readonly agencies = ['INEC', 'Police', 'Army', 'NSCDC', 'DSS', 'Fire service', 'Ambulance', 'Party legal team', 'Traditional ruler', 'Local government', 'Other'];
+  readonly agencies = ['INEC', 'Police', 'Army', 'NSCDC', 'DSS', 'Media', 'Fire service', 'Ambulance', 'Hospital', 'Party legal team', 'Traditional ruler', 'Local government', 'Other'];
+  /** The agencies every place should have, as coverage columns (security services counted together) */
+  readonly groups = [
+    { id: 'inec', label: 'INEC', agencies: ['INEC'] }, { id: 'police', label: 'Police', agencies: ['Police'] },
+    { id: 'security', label: 'Army · NSCDC · DSS', agencies: ['Army', 'NSCDC', 'DSS'] }, { id: 'media', label: 'Media', agencies: ['Media'] },
+    { id: 'emergency', label: 'Fire · Ambulance · Hospital', agencies: ['Fire service', 'Ambulance', 'Hospital'] },
+  ];
+  view = signal<'list' | 'places'>('list');
+  /** From my own area down to the place shown */
+  path = signal<{ code: string; name: string }[]>([]);
+  area = computed(() => this.path().at(-1)?.code ?? null);
+  cov = signal<{ area: string; childLevel: string | null; here: Record<string, number>; children: { code: string; name: string; total: number; by_agency: Record<string, number> }[] } | null>(null);
+  sumOf(by: Record<string, number>, g: { agencies: string[] }) { return g.agencies.reduce((a, x) => a + (by[x] ?? 0), 0); }
+  childName(l: string | null) { return ({ state: 'State', lga: 'LGA', ward: 'Ward' } as Record<string, string>)[l ?? ''] ?? 'Place'; }
+  gaps = computed(() => {
+    const c = this.cov(); if (!c) return '';
+    const miss = this.groups.map((g) => [g.label, c.children.filter((k) => !this.sumOf(k.by_agency, g)).length] as const).filter(([, n]) => n);
+    return miss.length ? 'Missing: ' + miss.map(([l, n]) => `${l} in ${n}`).join(', ') : 'Every place has each key agency';
+  });
   readonly states: { id: State; label: string }[] = [{ id: 'all', label: 'All' }, { id: 'todo', label: 'Needs checking' }, { id: 'verified', label: 'Verified' }];
   all = signal<Contact[]>([]);
   loaded = signal(false);
@@ -175,13 +247,50 @@ export class ContactsPage {
       || `${k.agency} ${k.title} ${k.person_name ?? ''} ${k.where?.name ?? ''} ${(k.where?.parents ?? []).join(' ')}`.toLowerCase().includes(f)));
   });
 
-  constructor() { void this.load(); }
+  constructor() {
+    const me = this.api.me();
+    const root = !me?.area_code || me.level === 'national' ? 'NG' : me.area_code;
+    this.path.set([{ code: root, name: root === 'NG' ? 'All areas' : 'My area' }]);
+    void this.load();
+    void this.loadCoverage();   // also gives the area's name for the path
+  }
 
   async load() {
     const s = this.state();
     const status = s === 'todo' ? 'pending,call_tested,stale' : s === 'verified' ? 'verified' : undefined;
-    try { this.all.set(await this.api.get<Contact[]>('/contacts', { status })); } catch (e) { this.ui.error(e); }
+    const area = this.area() === 'NG' ? undefined : this.area() ?? undefined;
+    this.loaded.set(false);
+    try { this.all.set(await this.api.get<Contact[]>('/contacts', { status, area })); } catch (e) { this.ui.error(e); }
     this.loaded.set(true);
+    if (this.view() === 'places') await this.loadCoverage();
+  }
+  async loadCoverage() {
+    this.cov.set(null);
+    try {
+      const c = await this.api.get<any>('/contacts/coverage', { area: this.area() ?? undefined });
+      this.cov.set(c);
+      // The place's real name in the path (the first step starts as "My area")
+      if (c?.name) this.path.update((p) => p.map((a) => (a.code === c.area ? { ...a, name: c.name } : a)));
+    } catch (e) { this.ui.error(e); }
+  }
+  setView(v: 'list' | 'places') { this.view.set(v); if (v === 'places') void this.loadCoverage(); }
+  /** Down a level; a ward has no smaller places, so its contacts are listed */
+  drill(code: string, name: string) {
+    this.path.update((p) => [...p, { code, name }]);
+    if (code.length >= 8) this.view.set('list');
+    void this.load();
+  }
+  goTo(code: string) { this.path.update((p) => p.slice(0, p.findIndex((a) => a.code === code) + 1)); void this.load(); }
+
+  /** The organisation's own contacts: the room deletes any; a coordinator deletes the ones they added */
+  canDelete(k: Contact) {
+    const me = this.api.me();
+    return !!k.tenant_id && (['admin', 'supervisor'].includes(me?.role ?? '') || k.added_by === me?.id);
+  }
+  async remove(k: Contact) {
+    if (!(await this.ui.confirm(`Delete ${k.person_name || k.title}?`, `${k.agency} · ${k.where?.name ?? k.area_code}. It leaves the contact list and cases; calls already made to it keep its name.`, 'Delete'))) return;
+    await this.ui.run(() => this.api.del(`/contacts/${k.id}`), 'Deleted');
+    await this.load();
   }
   setState(s: State) { this.state.set(s); void this.load(); }
 

@@ -7,6 +7,7 @@ import { Db } from '../database/db.service';
 import { callFn, selectFn } from '../common/fn';
 import { withCasePlaces } from './case-places';
 import { ROOM, SUPERVISORS } from './roles';
+import { TASK_TYPES } from './tasks.controller';
 
 class TextDto { @ApiProperty() @IsString() @MinLength(1) @MaxLength(4000) text: string; }
 class SeverityDto {
@@ -14,10 +15,19 @@ class SeverityDto {
   @ApiProperty() @IsString() @MinLength(1) @MaxLength(1000) reason: string;
 }
 class ToDto { @ApiProperty() @IsUUID() to: string; }
-class TaskDto { @ApiProperty() @IsUUID() to: string; @ApiProperty() @IsString() @MinLength(1) @MaxLength(1000) text: string; }
+class TaskDto {
+  @ApiProperty() @IsUUID() to: string;
+  @ApiProperty() @IsString() @MinLength(1) @MaxLength(1000) text: string;
+  @ApiPropertyOptional({ enum: TASK_TYPES, description: 'Go there, phone call, check and report, or simple (default: by the case category)' })
+  @IsOptional() @IsIn(TASK_TYPES as unknown as string[]) type?: string;
+}
 class MergeDto { @ApiProperty({ description: 'The case this one is merged into' }) @IsUUID() target: string; }
 class NextDto { @ApiPropertyOptional() @IsOptional() @IsUUID() queueId?: string; }
 class DecideDto { @ApiProperty() @IsBoolean() accept: boolean; }
+class RaiseDto {
+  @ApiProperty() @IsString() @MinLength(1) @MaxLength(2000) text: string;
+  @ApiPropertyOptional({ description: 'Also make it critical (enough evidence to act on)' }) @IsOptional() @IsBoolean() serious?: boolean;
+}
 class LiveViewDto { @ApiProperty() @IsUUID() agentId: string; }
 
 @ApiTags('Cases')
@@ -69,10 +79,13 @@ export class CasesController {
       if (!c) throw new NotFoundException('Case not found');
       // One connection per transaction: queries run one after another
       const incidents = await q(
-        `select i.*, json_build_object('id', v.id, 'full_name', v.full_name, 'phone', v.phone, 'role', v.role, 'level', v.level, 'area_code', v.area_code) as volunteer
+        `select i.*, json_build_object('id', v.id, 'full_name', v.full_name, 'phone', v.phone, 'role', v.role, 'level', v.level, 'area_code', v.area_code) as volunteer,
+                (select json_build_object('lat', g.lat, 'lng', g.lng, 'accuracy_m', g.accuracy_m, 'at', g.captured_at, 'outside_lga', g.outside_lga, 'distance_m', g.distance_m)
+                   from public.field_geotags g where g.tenant_id = i.tenant_id and g.client_id = i.client_id and g.kind = 'incident') as geo
            from public.incidents i left join public.volunteers v on v.id = i.volunteer_id where i.case_id = $1 order by i.reported_at`, [id]);
       const alerts = await q(`select * from public.alerts where case_id = $1 order by created_at`, [id]);
-      const events = await q(`select * from public.case_events where case_id = $1 order by at desc`, [id]);
+      const events = await q(`select e.*, v.full_name as actor_name, v.role as actor_role from public.case_events e left join public.volunteers v on v.id = e.actor_id
+         where e.case_id = $1 order by e.at desc`, [id]);
       const suggestions = await q(
         `select s.*, r.title as related_title from public.case_suggestions s left join public.cases r on r.id = s.related_case_id where s.case_id = $1`, [id]);
       const [channel] = await q(`select id from public.channels where case_id = $1`, [id]);
@@ -90,7 +103,7 @@ export class CasesController {
         [user.tid, chain, c.pu_code ?? null]);
       const contacts = await q(
         `select id, agency, title, person_name, level, area_code, status, source_type, last_call_ok_at from public.authority_contacts
-          where tenant_id = $1 and area_code = any($2) and status <> 'rejected'`, [user.tid, [...chain, 'NG']]);
+          where tenant_id = $1 and area_code = any($2) and status not in ('rejected', 'deleted')`, [user.tid, [...chain, 'NG']]);
       const mergeTargets = ROOM.includes(user.role) ? await q(
         `select id, title, category, report_count, status, severity, pu_code, area_code, created_at from public.cases
           where tenant_id = $1 and category = $2 and id <> $3 and status in ('queued','assigned','in_progress','escalated')
@@ -118,6 +131,19 @@ export class CasesController {
   @Post('cases/:id/notes') @HttpCode(204)
   async note(@CurrentUser() u: AuthUser, @Param('id', ParseUUIDPipe) id: string, @Body() b: TextDto) { await this.act(u, 'add_case_note', { p_case: id, p_body: b.text }); }
 
+  // ---- Coordinators in the field: issues in their own area ----
+  @Post('cases/:id/field-note') @HttpCode(204) @Roles(...ROOM, 'coordinator')
+  @ApiOperation({ summary: 'A note or an answer on an issue in your area (coordinators)' })
+  async fieldNote(@CurrentUser() u: AuthUser, @Param('id', ParseUUIDPipe) id: string, @Body() b: TextDto) {
+    await this.act(u, 'field_case_note', { p_case: id, p_body: b.text });
+  }
+
+  @Post('cases/:id/raise') @HttpCode(204) @Roles(...ROOM, 'coordinator')
+  @ApiOperation({ summary: 'Send an issue in your area up to the top room; "serious" also makes it critical (coordinators)' })
+  async raise(@CurrentUser() u: AuthUser, @Param('id', ParseUUIDPipe) id: string, @Body() b: RaiseDto) {
+    await this.act(u, 'field_escalate_case', { p_case: id, p_reason: b.text, p_serious: !!b.serious });
+  }
+
   @Post('cases/:id/resolve') @HttpCode(204) @Roles(...ROOM)
   async resolve(@CurrentUser() u: AuthUser, @Param('id', ParseUUIDPipe) id: string, @Body() b: TextDto) { await this.act(u, 'resolve_case', { p_case: id, p_outcome: b.text }); }
 
@@ -140,7 +166,7 @@ export class CasesController {
 
   @Post('cases/:id/tasks') @HttpCode(204) @Roles(...ROOM)
   @ApiOperation({ summary: 'Send a task to someone in the field (app and SMS)' })
-  async task(@CurrentUser() u: AuthUser, @Param('id', ParseUUIDPipe) id: string, @Body() b: TaskDto) { await this.act(u, 'send_case_task', { p_case: id, p_to: b.to, p_body: b.text }); }
+  async task(@CurrentUser() u: AuthUser, @Param('id', ParseUUIDPipe) id: string, @Body() b: TaskDto) { await this.act(u, 'send_case_task', { p_case: id, p_to: b.to, p_body: b.text, p_type: b.type }); }
 
   @Post('cases/:id/merge') @HttpCode(204) @Roles(...SUPERVISORS)
   async merge(@CurrentUser() u: AuthUser, @Param('id', ParseUUIDPipe) id: string, @Body() b: MergeDto) { await this.act(u, 'merge_cases', { p_source: id, p_target: b.target }); }

@@ -41,6 +41,9 @@ export class Calls {
   private ringTimer: any = null;
   private vibrateTimer: any = null;
   private ringer: { stop: () => void } | null = null;
+  private looking = new Set<string>();
+  /** The call this screen is answering (its own "answered" update must not stop it). */
+  private answering: string | null = null;
   readonly active = signal<ActiveCall | null>(null);
   /** Internet calls also need the call client set up in this app's config. */
   readonly modes = computed(() => (['inapp', 'bridged', 'webrtc', 'phone'] as CallMode[])
@@ -99,13 +102,22 @@ export class Calls {
   async incoming(callId: string) {
     const cur = this.active();
     if (cur?.callId === callId) return;
-    const c = await this.api.get<{ status: string; me: string; caller: { full_name: string } }>(`/calls/app/${callId}`).catch(() => null);
-    if (!c || c.status !== 'ringing' || c.me !== 'callee') return;
-    if (cur) { void this.api.post(`/calls/app/${callId}/end`, { reason: 'declined' }).catch(() => undefined); return; } // already on a call
-    this.active.set({ label: c.caller.full_name, kind: 'app', phase: 'incoming', callId });
-    navigator.vibrate?.([600, 400, 600]);
-    this.vibrateTimer = setInterval(() => navigator.vibrate?.([600, 400, 600]), 2000);
-    this.ringer = ring();
+    // The same ring can arrive several ways at once (live update, push, start-up check, fallback watch): handle it once,
+    // otherwise a second ringer starts and nothing ever stops it.
+    if (this.looking.has(callId)) return;
+    this.looking.add(callId);
+    try {
+      const c = await this.api.get<{ status: string; me: string; caller: { full_name: string } }>(`/calls/app/${callId}`).catch(() => null);
+      if (!c || c.status !== 'ringing' || c.me !== 'callee') return;
+      const now = this.active();
+      if (now?.callId === callId) return;
+      if (now) { void this.api.post(`/calls/app/${callId}/end`, { reason: 'declined' }).catch(() => undefined); return; } // already on a call
+      this.active.set({ label: c.caller.full_name, kind: 'app', phase: 'incoming', callId });
+      this.stopRinging();
+      navigator.vibrate?.([600, 400, 600]);
+      this.vibrateTimer = setInterval(() => navigator.vibrate?.([600, 400, 600]), 2000);
+      this.ringer = ring();
+    } finally { this.looking.delete(callId); }
   }
 
   async answer() {
@@ -114,6 +126,7 @@ export class Calls {
     // Keeps ringing if the microphone is blocked, so they can allow it and answer
     try { await VoiceRoom.checkMic(); } catch (e) { await this.ui.error(e); return; }
     this.stopRinging();
+    this.answering = a.callId!;
     try {
       const r = await this.api.post<{ url: string; token: string }>(`/calls/app/${a.callId}/answer`);
       await this.joinVoice(r.url, r.token, a.callId);
@@ -136,7 +149,8 @@ export class Calls {
     // Idle: rings come over the live connection. Only while it's down, look every 15 s; otherwise a safety check every 5 min.
     if (!a) { if (this.ticks % (this.api.live() ? 100 : 5) === 0) await this.checkIncoming().catch(() => undefined); return; }
     const isApp = a.via === 'app' || a.kind === 'app';
-    if (!isApp || !a.callId || a.phase === 'incoming' || (a.phase === 'connected' && this.ticks % 3)) return;
+    // While it rings here too: if the "ended" update is missed, this is what stops the ringing.
+    if (!isApp || !a.callId || (a.phase === 'incoming' && this.answering === a.callId) || (a.phase === 'connected' && this.ticks % 3)) return;
     const c = await this.api.get<{ status: string }>(`/calls/app/${a.callId}`).catch(() => null);
     if (c) this.onCallChange({ id: a.callId, op: 'update', status: c.status });
   }
@@ -147,6 +161,7 @@ export class Calls {
     const a = this.active();
     if (c.status === 'ringing' && c.op === 'insert') { void this.incoming(c.id); return; }
     if (a?.callId !== c.id) return;
+    if (c.status === 'answered' && a.phase === 'incoming' && this.answering !== c.id) { this.reset(); void this.ui.toast('Answered on another device', 'medium'); return; }
     if (c.status === 'answered' && a.phase === 'calling') { clearTimeout(this.ringTimer); this.active.set({ ...a, phase: 'connected' }); }
     else if (c.status && ENDED[c.status]) { this.reset(); void this.ui.toast(ENDED[c.status], 'medium'); }
   }
@@ -173,7 +188,7 @@ export class Calls {
   private stopRinging() { clearInterval(this.vibrateTimer); this.vibrateTimer = null; navigator.vibrate?.(0); this.ringer?.stop(); this.ringer = null; }
 
   private reset() {
-    clearTimeout(this.ringTimer); this.stopRinging();
+    clearTimeout(this.ringTimer); this.stopRinging(); this.answering = null;
     void this.voice?.leave(); this.voice = null;
     this.active.set(null);
   }

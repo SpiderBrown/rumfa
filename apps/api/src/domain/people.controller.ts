@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Delete, Get, HttpCode, Param, ParseUUIDPipe, Patch, Post, Query } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Body, Controller, Delete, Get, HttpCode, Param, ParseUUIDPipe, Patch, Post, Query } from '@nestjs/common';
 import { ApiBearerAuth, ApiProperty, ApiPropertyOptional, ApiTags } from '@nestjs/swagger';
 import { ArrayMaxSize, IsArray, IsBoolean, IsEmail, IsIn, IsOptional, IsString, IsUUID, MaxLength } from 'class-validator';
 import { randomInt } from 'node:crypto';
@@ -107,15 +107,21 @@ export class PeopleController {
     return this.db.asUser(user, (q) => selectFn(q, 'room_staff'));
   }
 
-  /** Admins add anyone; coordinators add agents, volunteers and ward coordinators inside their own area. */
-  @Post() @Roles('admin', 'coordinator')
+  /**
+   * Admins add anyone. Coordinators add one level down the chain plus volunteers, and a deputy for themselves:
+   * ward → agents and volunteers; LGA → ward coordinators and volunteers; state → LGA coordinators and volunteers.
+   * Supervisors add volunteers at units. (The database checks the same rules.)
+   */
+  @Post() @Roles('admin', 'coordinator', 'supervisor')
   async create(@CurrentUser() user: AuthUser, @Body() dto: CreatePersonDto) {
     const phone = normaliseNgPhone(dto.phone);
     if (!phone) throw new BadRequestException('Enter a Nigerian mobile number');
     const area = dto.level === 'pu' ? normalisePuCode(dto.areaCode) : dto.areaCode.trim();
     if (!area) throw new BadRequestException('Check the area code');
-    if (user.role === 'coordinator' && !['agent', 'volunteer', 'coordinator'].includes(dto.role)) {
-      throw new BadRequestException('Coordinators can add agents, volunteers and coordinators below them');
+    if (user.role !== 'admin') {
+      const [me] = await this.db.system(`select id, level, area_code from public.volunteers where id = $1`, [user.mid]);
+      const why = whyNotAllowed(user.role, me, { role: dto.role, level: dto.level, area, deputyOf: dto.deputyOf ?? null });
+      if (why) throw new ForbiddenException(why);
     }
     return this.db.asUser(user, async (q) => {
       const agentCode = dto.role === 'agent' ? await freeAgentCode(q, phone) : null;
@@ -154,4 +160,28 @@ async function freeAgentCode(q: Q, phone: string): Promise<string> {
     if (!taken) return code;
   }
   throw new BadRequestException('Could not allocate an agent code; try again');
+}
+
+const BELOW: Record<string, string> = { state: 'lga', lga: 'ward' };
+const LEVEL_NAME: Record<string, string> = { lga: 'LGA coordinators', ward: 'ward coordinators' };
+
+/** Who a coordinator or supervisor may add (the same rules as app.may_add_person), as a message to show; null when allowed. */
+export function whyNotAllowed(role: string, me: { id: string; level: string; area_code: string } | undefined,
+                              p: { role: string; level: string; area: string; deputyOf: string | null }): string | null {
+  if (!me) return 'Your account is not set up yet';
+  const inside = p.area !== me.area_code && (me.level === 'national' || p.area.startsWith(me.area_code + '-'));
+  if (p.deputyOf) {
+    return role === 'coordinator' && p.deputyOf === me.id && p.role === 'coordinator' && p.level === me.level && p.area === me.area_code
+      ? null : 'You can only add a deputy for yourself, for your own area';
+  }
+  if (role === 'supervisor') return p.role === 'volunteer' && p.level === 'pu' && inside ? null : 'Supervisors can add volunteers at polling units in their area';
+  if (role !== 'coordinator') return 'You cannot add people';
+  if (!inside) return 'You can only add people inside your own area';
+  if (p.role === 'volunteer') return p.level === 'pu' ? null : 'Volunteers are added to a polling unit';
+  if (p.role === 'agent') return (me.level === 'ward' || me.level === 'lga') && p.level === 'pu' ? null : 'Polling unit agents are added by their ward or LGA coordinator';
+  if (p.role === 'coordinator') {
+    const below = BELOW[me.level];
+    return below && p.level === below ? null : below ? `You can add ${LEVEL_NAME[below]} (one level below you)` : 'Ward coordinators add agents and volunteers, not coordinators';
+  }
+  return 'You cannot add that role';
 }

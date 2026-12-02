@@ -6,6 +6,7 @@ import { Db } from '../database/db.service';
 import { elections } from '../common/fn';
 import { ROOM } from './roles';
 import { spreadAround, spreadInside, type Spot } from './approx-places';
+import { pointInGeometry } from '../shared';
 
 /** The middle of the units already placed (by their location or their agents' check-ins), and a radius that holds them all */
 function fromCheckins(rows: { lat: number | null; lng: number | null }[]): Spot | null {
@@ -173,12 +174,16 @@ export class MapController {
        people as (
          select ${key('area_code')} as k,
                 count(*) filter (where role = 'agent')::int as agents,
-                (array_agg(jsonb_build_object('id', id, 'full_name', full_name) order by full_name)
+                (array_agg(jsonb_build_object('id', id, 'full_name', full_name) order by deputy_of is not null, full_name)
                    filter (where role = 'coordinator' and length(area_code) = $5 and not ${bySenatorial || byZone}))[1] as coordinator
            from public.volunteers where tenant_id = $1 and status in ('invited', 'active') and area_code like $3 group by 1),
        spots as (
-         select pu_code as k, avg(lat) as lat, avg(lng) as lng from public.checkins
-          where tenant_id = $1 and pu_code like $3 and lat is not null and accuracy_m < 200 group by 1)
+         select k, avg(lat) as lat, avg(lng) as lng from (
+           select pu_code as k, lat, lng from public.checkins
+            where tenant_id = $1 and pu_code like $3 and lat is not null and accuracy_m < 200
+           union all
+           select pu_code, lat, lng from public.field_geotags
+            where tenant_id = $1 and pu_code like $3 and accuracy_m < 100 and outside_lga is not true) x group by 1)
        select kids.code, kids.name, $4::text as parent, sh.geometry as shape,
               coalesce(sh.center_lat, pu.lat, sp.lat) as lat, coalesce(sh.center_lng, pu.lng, sp.lng) as lng,
               coalesce(un.units, 0) as units, coalesce(un.registered, pu.registered_voters, 0) as registered,
@@ -211,6 +216,34 @@ export class MapController {
     // seen and opened (shown as dashed circles, marked approximate). A ward with no outline gets one too.
     // A ward with no outline: a dashed circle around where its agents checked in (units share school compounds, so
     // this only needs to be roughly right); with no check-ins yet, a rough place inside its LGA
+    // Units placed where their agents checked in must stay inside their fence: the ward's outline, else the LGA's.
+    // A check-in from outside it (an outlier, or testing from somewhere else) doesn't move the unit; it is placed
+    // inside the fence with the units that have no location yet.
+    if (len === 12) {
+      const fence = shape?.geometry
+        ?? (await this.db.system(`select geometry from public.area_shapes where code = $1`, [parent.slice(0, 5)]))[0]?.geometry ?? null;
+      if (fence) for (const r of rows) {
+        if (!r.shape && r.lat != null && r.lng != null && !pointInGeometry(Number(r.lat), Number(r.lng), fence)) { r.lat = null; r.lng = null; }
+      }
+    }
+    // Wards with no outline, seen from their LGA: a rough circle around their units' known places (the unit's own
+    // location, its agents' check-ins and where reports were made from), kept inside the LGA outline
+    if (len === 8) {
+      const bare = rows.filter((r) => !r.shape);
+      if (bare.length) {
+        const pts = await this.db.system(
+          `select left(k, 8) as ward, lat, lng from (
+             select code as k, lat, lng from public.polling_units where ward_code = any($2) and lat is not null
+             union all select pu_code, lat, lng from public.checkins where tenant_id = $1 and left(pu_code, 8) = any($2) and lat is not null and accuracy_m < 200
+             union all select pu_code, lat, lng from public.field_geotags where tenant_id = $1 and left(pu_code, 8) = any($2) and accuracy_m < 100 and outside_lga is not true
+           ) x`, [u.tid, bare.map((r) => r.code)]);
+        for (const r of bare) {
+          const mine = pts.filter((p) => p.ward === r.code && (!shape?.geometry || pointInGeometry(Number(p.lat), Number(p.lng), shape.geometry)));
+          const spot = fromCheckins(mine);
+          if (spot) Object.assign(r, { lat: spot.lat, lng: spot.lng, radius_m: spot.radius_m, approx: true });
+        }
+      }
+    }
     const approxArea = len === 12 && !shape ? (fromCheckins(rows) ?? await this.wardSpot(parent)) : null;
     if (len === 8 || len === 12) {
       const missing = rows.filter((r) => !r.shape && (r.lat == null || r.lng == null));

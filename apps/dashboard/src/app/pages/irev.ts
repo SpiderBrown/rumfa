@@ -72,7 +72,7 @@ interface Latest { pu_code: string; pu_name: string; ward_name: string | null; s
           <tbody>
             @for (r of rows(); track r.area_code) {
               <tr class="click" (click)="isUnitLevel() ? openUnit(r) : go(r.area_code)" [class.sel]="unit()?.pu_code === r.area_code">
-                <td><b>{{ r.name ?? r.area_code }}</b> <span class="muted xs">{{ r.area_code }}</span></td>
+                <td><b>{{ r.name }}</b> <span class="muted xs">{{ r.area_code }}</span></td>
                 <td><div class="prog"><span class="mbar"><span [style.width.%]="pct(published(r), r.units)"></span></span>{{ published(r) | number }} / {{ r.units | number }}</div></td>
                 <td class="num">{{ r.ocr_read + r.ocr_confirmed | number }}</td>
                 <td class="num">@if (r.ocr_review) { <span class="pill hot">{{ r.ocr_review }}</span> } @else { — }</td>
@@ -221,7 +221,7 @@ export class IrevPage implements OnDestroy {
     this.loading.set(false);
     if (area !== this.parent() || !rows) return;
     this.rows.set(rows); this.latest.set(latest);
-    this.names.set({ ...this.names(), ...Object.fromEntries(rows.map((r) => [r.area_code, r.name ?? r.area_code])) });
+    this.names.set({ ...this.names(), ...Object.fromEntries(rows.map((r) => [r.area_code, r.name])) });
   }
   async loadStatus() {
     const e = this.election(); if (!e) return;

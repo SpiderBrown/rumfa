@@ -69,7 +69,11 @@ export class MediaController {
         case 'ec8a': return { bucket: 'ec8a' as Bucket, path: (await one(
           `select case when $2 then coalesce(full_photo_path, sheet_photo_path) else sheet_photo_path end p from public.result_submissions where id = $1`, [b.id, !!b.full]))?.p };
         case 'incident': return { bucket: 'incident-media' as Bucket, path: (await one(`select media_paths[$2 + 1] p from public.incidents where id = $1`, [b.id, b.index ?? 0]))?.p };
-        case 'message': return { bucket: 'chat-media' as Bucket, path: (await one(`select media_path p from public.messages where id = $1`, [b.id]))?.p };
+        case 'message': {
+          // Voice messages from My field team keep their recording where voice messages are stored
+          const p = (await one(`select media_path p from public.messages where id = $1`, [b.id]))?.p as string | undefined;
+          return { bucket: (p?.split('/')[1] === 'announcement' ? 'voice-notes' : 'chat-media') as Bucket, path: p };
+        }
         case 'callback': return { bucket: 'voice-notes' as Bucket, path: (await one(`select voice_note_path p from public.callback_requests where id = $1`, [b.id]))?.p };
         case 'voice': {
           if (!['voice_ops', 'admin'].includes(u.role)) throw new ForbiddenException();

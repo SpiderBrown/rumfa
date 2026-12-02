@@ -1,4 +1,5 @@
 import { Camera, CameraResultType, CameraSource } from '@capacitor/camera';
+import { metaFor, notePhoto } from './photo-meta';
 
 /** Takes a photo, resized on the phone so it uploads on weak networks (~200 KB). */
 export async function takePhoto(from: 'camera' | 'gallery' = 'camera'): Promise<{ blob: Blob; url: string } | null> {
@@ -7,6 +8,8 @@ export async function takePhoto(from: 'camera' | 'gallery' = 'camera'): Promise<
       source: from === 'gallery' ? CameraSource.Photos : CameraSource.Camera, correctOrientation: true });
     if (!p.webPath) return null;
     const blob = await (await fetch(p.webPath)).blob();
+    // EXIF (camera, time, GPS): the plugin's copy of the original's, and whatever the resized file still has
+    notePhoto(blob, await metaFor(blob, from === 'gallery' ? 'gallery' : 'camera', (p as { exif?: Record<string, unknown> }).exif));
     return { blob, url: p.webPath };
   } catch {
     return null;   // cancelled
@@ -22,7 +25,11 @@ export async function takeSheetPhoto(): Promise<{ original: Blob; small: Blob; u
     const p = await Camera.getPhoto({ quality: 92, resultType: CameraResultType.Uri, source: CameraSource.Camera, correctOrientation: true });
     if (!p.webPath) return null;
     const original = await (await fetch(p.webPath)).blob();
-    return { original, small: await shrink(original, 1280, 0.6), url: p.webPath };
+    const small = await shrink(original, 1280, 0.6);
+    // The light copy loses the EXIF when resized: read it from the original, for both
+    const meta = await metaFor(original, 'camera', (p as { exif?: Record<string, unknown> }).exif);
+    notePhoto(original, meta); notePhoto(small, meta);
+    return { original, small, url: p.webPath };
   } catch {
     return null;   // cancelled
   }

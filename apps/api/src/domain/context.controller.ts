@@ -23,6 +23,7 @@ class DeviceTokenDto {
   @ApiProperty() @IsString() @MaxLength(400) token: string;
   @ApiProperty({ enum: ['android', 'ios', 'web'] }) @IsIn(['android', 'ios', 'web']) platform: string;
 }
+class RemoveTokenDto { @ApiProperty() @IsString() @MaxLength(400) token: string; }
 class StatusDto {
   @ApiProperty({ enum: ['available', 'busy', 'away', 'offline'] }) @IsIn(['available', 'busy', 'away', 'offline']) status: string;
 }
@@ -109,6 +110,12 @@ export class ContextController {
   @ApiOperation({ summary: 'Register this phone for push notifications' })
   async deviceToken(@CurrentUser() user: AuthUser, @Body() dto: DeviceTokenDto) {
     await this.db.asUser(user, (q) => callFn(q, 'register_device', { p_token: dto.token, p_platform: dto.platform }));
+  }
+
+  @Post('device-tokens/remove') @HttpCode(204)
+  @ApiOperation({ summary: 'Signing out: this phone stops getting my push notifications' })
+  async removeDeviceToken(@CurrentUser() user: AuthUser, @Body() dto: RemoveTokenDto) {
+    await this.db.system(`delete from public.device_tokens where token = $1 and volunteer_id = $2`, [dto.token, user.mid]);
   }
 
   @Put('status') @HttpCode(204) @Roles(...ROOM)

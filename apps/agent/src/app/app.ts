@@ -75,7 +75,7 @@ export class App {
     if (!Capacitor.isNativePlatform()) return;
     const perm = await PushNotifications.requestPermissions();
     if (perm.receive !== 'granted') return;
-    await PushNotifications.addListener('registration', (t) => void this.api.post('/me/device-tokens', { token: t.value, platform: Capacitor.getPlatform() }).catch(() => undefined));
+    await PushNotifications.addListener('registration', (t) => { this.api.pushToken = t.value; void this.api.post('/me/device-tokens', { token: t.value, platform: Capacitor.getPlatform() }).catch(() => undefined); });
     await PushNotifications.addListener('pushNotificationActionPerformed', (a) => {
       const d = a.notification.data ?? {};
       if (d.template === 'app_call' && d.call_id) void this.calls.incoming(d.call_id);

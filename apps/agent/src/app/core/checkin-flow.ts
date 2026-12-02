@@ -1,5 +1,6 @@
 import { Injectable, inject } from '@angular/core';
 import { Geolocation } from '@capacitor/geolocation';
+import { rememberFix } from './geo';
 import { judgeCheckin } from '@rumfa/shared';
 import { Api } from './api';
 import { Checkin } from './checkin';
@@ -47,6 +48,7 @@ export class CheckinFlow {
     try {
       const p = await Geolocation.getCurrentPosition({ enableHighAccuracy: true, timeout: 15000 });
       pos = { lat: p.coords.latitude, lng: p.coords.longitude, accuracy: p.coords.accuracy };
+      rememberFix({ lat: p.coords.latitude, lng: p.coords.longitude, accuracy: Math.round(p.coords.accuracy), at: at.toISOString() });
     } catch { /* no location: asked for a reason below */ }
 
     // Within their own area? (the server checks again). Outside, or no location: allowed, with a reason

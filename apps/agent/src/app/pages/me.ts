@@ -272,15 +272,14 @@ export default class MePage {
     const waiting = this.outbox.pending().length;
     const msg = waiting ? 'Some things have not been sent yet. They stay on this phone and send after you sign in again.' : 'You will need your PIN to sign in again.';
     if (!(await this.ui.confirm('Sign out?', msg, 'Sign out', 'Cancel'))) return;
-    await this.api.signOut(); await this.router.navigateByUrl('/login');
+    await this.api.signOut(); this.api.restart('/login');
   }
 
   async switchTo(m: Membership) {
     if (this.outbox.waitingHere().length) { await this.ui.error(`Some reports for ${this.api.brand()} have not gone yet. Send them first.`); return; }
     try {
       await this.api.switchTenant(m.tid);
-      await this.ui.toast(`Now working for ${m.brand}`);
-      await this.router.navigateByUrl(this.api.me()?.onboarded_at ? '/' : '/onboarding');
+      this.api.restart(this.api.me()?.onboarded_at ? '/' : '/onboarding');
     } catch (e) { await this.ui.error(e); }
   }
 }

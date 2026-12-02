@@ -46,6 +46,9 @@ export function tipFor(a: MapArea, layer: MapLayer): string {
 export class AreaMap {
   private map: L.Map;
   private layer = L.layerGroup();
+  /** Names on the map (state, district, LGA, ward; unit names once zoomed in close) */
+  private labels = L.layerGroup();
+  private labelPts: { lat: number; lng: number; name: string; unit: boolean }[] = [];
   private lastParent = '';
 
   constructor(el: HTMLElement, tiles?: MapTiles | null) {
@@ -55,11 +58,33 @@ export class AreaMap {
     this.map.attributionControl.addAttribution('Boundaries: OCHA (CC BY-IGO), GRID3');
     this.map.fitBounds(NIGERIA);
     this.layer.addTo(this.map);
+    this.labels.addTo(this.map);
+    this.map.on('zoomend', () => this.drawLabels());
+    addLabelStyle();
+  }
+
+  private drawLabels() {
+    this.labels.clearLayers();
+    const units = this.labelPts.filter((p) => p.unit).length;
+    // Unit names only when they won't pile up: few of them, or zoomed in to street level
+    const showUnits = units <= 12 || this.map.getZoom() >= 15;
+    for (const p of this.labelPts) {
+      if (p.unit && !showUnits) continue;
+      const name = p.name.length > 26 ? p.name.slice(0, 25) + '…' : p.name;
+      L.marker([p.lat, p.lng], { interactive: false, keyboard: false,
+        icon: L.divIcon({ className: p.unit ? 'rumfa-label unit' : 'rumfa-label', html: `<span>${escHtml(name)}</span>`, iconSize: [0, 0] }) }).addTo(this.labels);
+    }
   }
 
   /** Draws the sub-areas. Zooms to them only when the area changes, not on live refreshes. */
   render(d: MapData, layer: MapLayer, onClick: (a: MapArea) => void, selected?: string | null) {
     this.layer.clearLayers();
+    this.labelPts = [];
+    const unit = d.childLevel === 'pu';
+    const label = (a: MapArea, at: L.LatLng | null) => {
+      const p = a.lat != null && a.lng != null && !a.shape ? L.latLng(Number(a.lat), Number(a.lng)) : at;
+      if (p) this.labelPts.push({ lat: p.lat, lng: p.lng, name: a.name, unit });
+    };
     const bounds = L.latLngBounds([]);
     if (d.shape) {
       const o = L.geoJSON(d.shape, { style: { color: '#1f2937', weight: 2, dashArray: '6 4', fill: false }, interactive: false });
@@ -77,17 +102,20 @@ export class AreaMap {
         const g = L.geoJSON(a.shape, { style: { color: sel ? '#111827' : '#4b5563', weight: sel ? 3 : 1, fillColor: f.colour, fillOpacity: f.opacity } });
         g.bindTooltip(tipFor(a, layer), { sticky: true }).on('click', () => onClick(a)).addTo(this.layer);
         bounds.extend(g.getBounds());
+        label(a, a.lat != null && a.lng != null ? L.latLng(Number(a.lat), Number(a.lng)) : g.getBounds().getCenter());
       } else if (a.approx && a.lat != null && a.lng != null && d.childLevel !== 'pu' && a.radius_m) {
         // Rough place of an area with no outline: a dashed circle about its size
         const c = L.circle([a.lat, a.lng], { radius: a.radius_m, color: sel ? '#111827' : '#4b5563', weight: sel ? 3 : 1.5, dashArray: '5 4',
           fillColor: f.colour, fillOpacity: Math.max(f.opacity * 0.8, 0.45) });
         c.bindTooltip(tipFor(a, layer), { sticky: true }).on('click', () => onClick(a)).addTo(this.layer);
         bounds.extend(c.getBounds());
+        label(a, null);
       } else if (a.lat != null && a.lng != null) {
         const m = L.circleMarker([a.lat, a.lng], { radius: d.childLevel === 'pu' ? 9 : 11, color: sel ? '#111827' : '#374151', weight: sel ? 3 : 1,
           fillColor: f.colour, fillOpacity: Math.max(f.opacity, 0.6), dashArray: a.approx ? '3 3' : undefined });
         m.bindTooltip(tipFor(a, layer)).on('click', () => onClick(a)).addTo(this.layer);
         bounds.extend(m.getLatLng());
+        label(a, null);
       }
     }
     if (d.parent !== this.lastParent) {
@@ -96,8 +124,23 @@ export class AreaMap {
       else if (d.center?.lat != null) this.map.setView([d.center.lat, d.center.lng], 9);
       else this.map.fitBounds(NIGERIA);
     }
+    this.drawLabels();
   }
 
   resize() { this.map.invalidateSize(); }
   destroy() { this.map.remove(); }
 }
+
+/** Label look (the map is outside the component's styles): dark text with a white halo, readable on any fill */
+function addLabelStyle() {
+  if (document.getElementById('rumfa-label-style')) return;
+  const st = document.createElement('style');
+  st.id = 'rumfa-label-style';
+  st.textContent = `.rumfa-label { pointer-events: none; }
+    .rumfa-label span { position: absolute; transform: translate(-50%, -50%); white-space: nowrap; font: 700 12px/1.2 system-ui, sans-serif;
+      color: #111827; text-shadow: 0 0 3px #fff, 0 0 3px #fff, 0 0 3px #fff, 0 0 2px #fff; letter-spacing: .01em; }
+    .rumfa-label.unit span { font-weight: 600; font-size: 11px; transform: translate(-50%, 9px); color: #1f2937; }`;
+  document.head.appendChild(st);
+}
+
+const escHtml = (s: string) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;" })[c]!);

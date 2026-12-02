@@ -1,6 +1,6 @@
 import { Component, computed, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
-import { Router, RouterLink } from '@angular/router';
+import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { IonBackButton, IonButtons, IonContent, IonFooter, IonHeader, IonIcon, IonSpinner, IonTitle, IonToolbar } from '@ionic/angular';
 import { UNIT_FIGURE_ITEMS, checkResult, figureFlags, partyColour, usedBallots, type ResultFigures, type UnitFigures } from '@rumfa/shared';
 import { Api } from '../core/api';
@@ -171,12 +171,14 @@ export default class ResultPage {
   private router = inject(Router);
   private ui = inject(Ui);
   t = inject(I18n).t;
-  pu = this.api.me()!.area_code;
+  /** A coordinator entering the result of a unit in their area (no agent there, or the agent can't send): ?pu=CODE */
+  readonly forUnit = this.api.isCoordinator() ? inject(ActivatedRoute).snapshot.queryParamMap.get('pu') : null;
+  pu = this.forUnit ?? this.api.me()!.area_code;
   parties = this.api.parties;
   private unitFigs = inject(UnitFiguresService);
   /** EC8A items 1 to 7 in sheet order (item 8 is worked out). `key` is the form field. */
   header = UNIT_FIGURE_ITEMS.filter((i) => i.item <= 7).map((i) => ({ ...i, key: i.key === 'total_valid' ? 'totalValid' : i.key }));
-  readonly stepNames = ['Figures', 'Votes', 'Photo', 'Check', 'IReV'];
+  readonly stepNames = this.forUnit ? ['Figures', 'Votes', 'Photo', 'Check'] : ['Figures', 'Votes', 'Photo', 'Check', 'IReV'];
   step = signal(0);
   camera = signal(false);
   looking = signal(false);
@@ -203,7 +205,7 @@ export default class ResultPage {
 
   /** Starts from the figures already sent today (setup, accreditation, close of poll) */
   private prefill(): Record<string, number | null> {
-    const l = inject(UnitFiguresService).latest();
+    const l: ReturnType<UnitFiguresService['latest']> = this.forUnit ? {} : inject(UnitFiguresService).latest();
     return { registered: l.registered ?? null, accredited: l.accredited ?? null, ballots_received: l.ballots_received ?? null,
       unused: l.unused ?? null, spoiled: l.spoiled ?? null, rejected: l.rejected ?? null, totalValid: l.total_valid ?? null, used: l.used ?? null };
   }
@@ -225,7 +227,8 @@ export default class ResultPage {
 
   async next() {
     if (this.step() === 0 && !this.headerFilled()) { await this.ui.error('Fill in items 1 to 7 (write 0 if none)'); return; }
-    if (this.step() === 2 && !this.photoUrl() && !(await this.ui.confirm('No photo yet', 'The photo is how the room checks your figures. Continue without it?', 'Continue'))) return;
+    if (this.step() === 2 && !this.photoUrl() && !this.forUnit
+      && !(await this.ui.confirm('No photo yet', 'The photo is how the room checks your figures. Continue without it?', 'Continue'))) return;
     this.step.set(this.step() + 1);
   }
 
@@ -245,11 +248,18 @@ export default class ResultPage {
     const f = this.figures();
     const issues = this.issues();
     if (issues.length && !(await this.ui.confirm('Figures do not add up', 'Submit exactly as written on the sheet?', 'Submit'))) return;
-    const version = Number(localStorage.getItem('rumfa.result.version') ?? '0') + 1;
-    localStorage.setItem('rumfa.result.version', String(version));
+    const vKey = this.forUnit ? `rumfa.result.version.${this.pu}` : 'rumfa.result.version';
+    const version = Number(localStorage.getItem(vKey) ?? '0') + 1;
+    localStorage.setItem(vKey, String(version));
     const item = await this.outbox.add('result', { pu: this.pu, version, registered: f.registered, accredited: f.accredited, rejected: f.rejected,
       total_valid: f.totalValid, votes: f.votes }, `Result for ${this.pu}`, this.blob);
     if (this.original) await this.originals.keep(item.id, this.pu, this.original).catch(() => undefined);
+    if (this.forUnit) {
+      // A coordinator's entry for a unit: no IReV step here (the unit page shows how it compares)
+      await this.ui.toast(this.outbox.online() ? 'Result sent for ' + this.pu : 'Saved. It sends when there is signal.', 'success');
+      await this.router.navigate(['/unit-view', this.pu], { replaceUrl: true });
+      return;
+    }
     // The summary figures (items 1 to 8) also go to "My polling unit", so the ballot checks run on the final sheet
     await this.unitFigs.send('result', this.unitFigures());
     // Last step: IReV, which waits for INEC; the app keeps looking every 5 minutes

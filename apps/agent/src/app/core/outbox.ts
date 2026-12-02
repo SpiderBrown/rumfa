@@ -4,6 +4,8 @@ import { encodeCallbackSms, encodeIncidentSms, encodeResultSms, type Severity } 
 import { Api, ApiError } from './api';
 import { Ui } from './ui';
 import { Originals } from './originals';
+import { currentFix, type GeoFix } from './geo';
+import { photoMeta, type PhotoMeta } from './photo-meta';
 
 /**
  * Offline-first queue. Every report is saved on the phone first (IndexedDB),
@@ -26,7 +28,12 @@ export interface OutItem {
   tenantId?: string;          // the organisation it was made for (people may work for several)
   memberId?: string;          // who made it: the person's membership in that organisation
   agentCode?: string | null;  // that organisation's agent code, used in the SMS fallback
+  geo?: GeoFix | null;        // where the phone was when it was made (sent to Rumfa after the report itself)
+  photoMeta?: (PhotoMeta | null)[];   // EXIF of photo, then photos, in the same order
 }
+
+/** Reports that carry where they were made (a check-in carries its own location; chat messages don't) */
+const GEOTAGGED: ItemKind[] = ['incident', 'incident_details', 'result', 'figures', 'quick', 'callback', 'checklist'];
 
 const DB = 'rumfa-outbox';
 const STORE = 'items';
@@ -90,10 +97,40 @@ export class Outbox {
     const me = this.api.me();
     const list = Array.isArray(photo) ? photo : photo ? [photo] : [];
     const item: OutItem = { id: crypto.randomUUID(), kind, payload, photo: list[0] ?? null, photos: list.slice(1), createdAt: Date.now(), status: 'waiting', label,
-      tenantId: me?.tenant_id, memberId: me?.id, agentCode: me?.agent_code ?? null };
+      tenantId: me?.tenant_id, memberId: me?.id, agentCode: me?.agent_code ?? null, photoMeta: list.length ? list.map((b) => photoMeta(b)) : undefined };
     await this.put(item);
     void this.sync();
+    // Where it was made: read without holding it up (an SOS goes at once); added before it sends, or sent after it
+    if (GEOTAGGED.includes(kind)) void this.attachGeo(item.id);
     return item;
+  }
+
+  private async attachGeo(id: string) {
+    const fix = await currentFix();
+    if (!fix) return;
+    const cur = this.all().find((x) => x.id === id);
+    if (!cur) return;
+    if (cur.status === 'sent') { await this.sendGeo(cur, fix); return; }
+    cur.geo = fix;
+    await this.put(cur);
+  }
+
+  /** The geotag of a sent report. Best effort: a report is never held back for it. */
+  private async sendGeo(i: OutItem, g: GeoFix) {
+    const pu = typeof i.payload['pu'] === 'string' && /^\d{2}-\d{2}-\d{2}-\d{3}$/.test(i.payload['pu']) ? i.payload['pu'] : undefined;
+    await this.api.post('/geotags', { kind: i.kind, clientId: i.id, pu, lat: g.lat, lng: g.lng, accuracy: g.accuracy, at: g.at }).catch(() => undefined);
+  }
+
+  /** Uploads a photo, then its EXIF next to it (best effort) */
+  private async uploadPhoto(i: OutItem, kind: string, blob: Blob, index: number, pu?: string): Promise<string> {
+    const path = await this.api.upload(kind, blob, 'jpg', pu);
+    const m = i.photoMeta?.[index] ?? null;
+    const geo = m?.lat == null && i.geo ? { lat: i.geo.lat, lng: i.geo.lng, locationSource: 'phone' } : {};
+    if (m || i.geo) {
+      await this.api.post('/media/meta', { path, kind, clientId: i.id, source: m?.source, takenAt: m?.takenAt, lat: m?.lat, lng: m?.lng,
+        locationSource: m?.locationSource, make: m?.make, model: m?.model, width: m?.width, height: m?.height, exif: m?.exif ?? {}, ...geo }).catch(() => undefined);
+    }
+    return path;
   }
 
   /** Takes back something not sent yet (e.g. an SOS sent by mistake while there was no signal). False if it already went. */
@@ -177,7 +214,12 @@ export class Outbox {
       for (const i of this.items().filter((x) => x.status === 'waiting' || x.status === 'sending').reverse()) {
         try {
           i.status = 'sending'; await this.put(i);
+          const stored = this.all().find((x) => x.id === i.id);
+          if (stored?.geo && !i.geo) i.geo = stored.geo;
           await this.send(i);
+          const after = this.all().find((x) => x.id === i.id);
+          if (after?.geo && !i.geo) i.geo = after.geo;
+          if (i.geo && GEOTAGGED.includes(i.kind)) await this.sendGeo(i, i.geo);
           i.status = 'sent'; i.error = undefined; i.photo = null; i.photos = [];
           this.online.set(true);
         } catch (e: any) {
@@ -198,7 +240,7 @@ export class Outbox {
     switch (i.kind) {
       case 'incident': {
         const mediaPaths: string[] = [];
-        for (const b of [i.photo, ...(i.photos ?? [])]) if (b) mediaPaths.push(await this.api.upload('incident', b, 'jpg', p['pu']));
+        for (const [n, b] of [i.photo, ...(i.photos ?? [])].entries()) if (b) mediaPaths.push(await this.uploadPhoto(i, 'incident', b, n, p['pu']));
         await this.api.post('/incidents', { pu: p['pu'], category: p['category'], severity: p['severity'] ?? undefined,
           description: p['description'] ?? undefined, mediaPaths, sos: !!p['sos'], clientId });
         return;
@@ -206,13 +248,13 @@ export class Outbox {
       case 'incident_details': {
         // Follows its report (the outbox sends oldest first), found on the server by that report's id
         const mediaPaths: string[] = [];
-        for (const b of [i.photo, ...(i.photos ?? [])]) if (b) mediaPaths.push(await this.api.upload('incident', b, 'jpg', p['pu']));
+        for (const [n, b] of [i.photo, ...(i.photos ?? [])].entries()) if (b) mediaPaths.push(await this.uploadPhoto(i, 'incident', b, n, p['pu']));
         await this.api.post('/incidents/details', { clientId: p['reportId'], category: p['category'] ?? undefined, note: p['note'] ?? undefined,
           mediaPaths, mistake: p['mistake'] ?? undefined });
         return;
       }
       case 'result': {
-        const photoPath = i.photo ? await this.api.upload('ec8a', i.photo, 'jpg', p['pu']) : undefined;
+        const photoPath = i.photo ? await this.uploadPhoto(i, 'ec8a', i.photo, 0, p['pu']) : undefined;
         await this.api.post('/results', { pu: p['pu'], registered: p['registered'], accredited: p['accredited'], rejected: p['rejected'],
           totalValid: p['total_valid'], votes: p['votes'], photoPath, clientId });
         return;
@@ -233,7 +275,7 @@ export class Outbox {
         await this.api.post('/quick-tallies', { pu: p['pu'], votes: p['votes'], clientId });
         return;
       case 'message': {
-        const mediaPath = i.photo ? await this.api.upload('chat', i.photo, 'jpg') : undefined;
+        const mediaPath = i.photo ? await this.uploadPhoto(i, 'chat', i.photo, 0) : undefined;
         await this.api.post(`/channels/${p['channel']}/messages`, { kind: p['kind'] ?? undefined, body: p['body'] ?? undefined, mediaPath, clientId });
         return;
       }

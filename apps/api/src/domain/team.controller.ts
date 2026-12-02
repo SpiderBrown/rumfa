@@ -50,7 +50,7 @@ export class TeamController {
     const { team: { silentMin: SILENT_MIN, turnoutMin: TURNOUT_MIN, snoozeMin: SNOOZE_MIN } } = await this.rules(u);
     const prefix = area === 'NG' ? '%' : `${area}-%`;
     const rows = await this.db.system(
-      `select v.id, v.full_name, v.phone, v.network, v.role, v.level, v.area_code, v.status,
+      `select v.id, v.full_name, v.phone, v.network, v.role, v.level, v.area_code, v.status, v.deputy_of,
               pu.name as unit_name, w.name as ward_name,
               ck.at as checked_in_at, fig.last_accr, open_cb.id as callback_id, trouble.id as trouble_id,
               greatest(dev.seen, ck.last_at, fig.last_any, inc.last_at, msg.last_at) as last_heard,
@@ -93,7 +93,7 @@ export class TeamController {
       const snoozed = r.snoozed ?? {};
       const open = needs.filter((n) => !snoozed[n]);
       return {
-        id: r.id, full_name: r.full_name, phone: r.phone, network: r.network, role: r.role, level: r.level, area_code: r.area_code,
+        id: r.id, full_name: r.full_name, phone: r.phone, network: r.network, role: r.role, level: r.level, area_code: r.area_code, deputy_of: r.deputy_of,
         place: [r.unit_name, r.ward_name ? `${r.ward_name} ward` : null].filter(Boolean).join(' · ') || r.area_code,
         checked_in_at: r.checked_in_at, last_heard: r.last_heard, needs: open, followed: needs.filter((n) => snoozed[n]).map((n) => ({ need: n, at: snoozed[n] })),
       };
@@ -110,7 +110,9 @@ export class TeamController {
     const children = kids.map((k) => {
       const inside = people.filter((p) => p.area_code === k.code || p.area_code.startsWith(k.code + '-'));
       const units = inside.filter((p) => p.level === 'pu');
-      const coord = inside.find((p) => p.role === 'coordinator' && p.area_code === k.code);
+      // The coordinator of the sub-area, not their deputy
+      const coord = inside.find((p) => p.role === 'coordinator' && p.area_code === k.code && !p.deputy_of)
+        ?? inside.find((p) => p.role === 'coordinator' && p.area_code === k.code);
       return { code: k.code, name: k.name, coordinator: coord ? { id: coord.id, full_name: coord.full_name } : null,
         agents: units.length, inPlace: units.filter((p) => p.checked_in_at).length, todo: inside.filter((p) => p.needs.length).length };
     }).filter((c) => c.agents || c.coordinator || c.todo);
@@ -204,20 +206,65 @@ export class TeamController {
               (select count(*)::int from public.incidents where election_id = $1 and volunteer_id = $2) as reports`, args);
     const timeline = await this.db.system(
       `select * from (
-         select at, 'checkin' as kind, case when inside is false then 'Checked in outside their area' else 'Checked in' end as text, null::text as detail from public.checkins where election_id = $1 and volunteer_id = $2
-         union all select max(at), 'checklist', count(*) || ' checklist answers', null from public.checklist_responses where election_id = $1 and volunteer_id = $2 having count(*) > 0
-         union all select reported_at, 'figures', case stage when 'accreditation' then 'Accredited so far: ' || (figures->>'accredited') else 'Sent ' || stage || ' figures' end, null
+         select at, 'checkin' as kind, case when inside is false then 'Checked in outside their area' else 'Checked in' end as text, null::text as detail, null::uuid as ref from public.checkins where election_id = $1 and volunteer_id = $2
+         union all select max(at), 'checklist', count(*) || ' checklist answers', null, null from public.checklist_responses where election_id = $1 and volunteer_id = $2 having count(*) > 0
+         union all select reported_at, 'figures', case stage when 'accreditation' then 'Accredited so far: ' || (figures->>'accredited') else 'Sent ' || stage || ' figures' end, null, null
            from public.unit_figure_updates where election_id = $1 and volunteer_id = $2
-         union all select coalesce(finished_at, started_at), 'count', case when finished_at is null then 'Started the live count' else 'Finished the live count: ' || total || ' ballots' end, null
+         union all select coalesce(finished_at, started_at), 'count', case when finished_at is null then 'Started the live count' else 'Finished the live count: ' || total || ' ballots' end, null, null
            from public.live_counts where election_id = $1 and volunteer_id = $2
-         union all select submitted_at, 'result', 'Sent the result' || case when version > 1 then ' (correction ' || version || ')' else '' end, status from public.result_submissions where election_id = $1 and volunteer_id = $2
-         union all select answered_at, 'irev', case status when 'matches' then 'IReV matches their sheet' else 'IReV is different from their sheet' end, note
+         union all select submitted_at, 'result', 'Sent the result' || case when version > 1 then ' (correction ' || version || ')' else '' end, status, null from public.result_submissions where election_id = $1 and volunteer_id = $2
+         union all select answered_at, 'irev', case status when 'matches' then 'IReV matches their sheet' else 'IReV is different from their sheet' end, note, case_id
            from public.irev_unit_checks where election_id = $1 and volunteer_id = $2 and answered_at is not null
-         union all select i.reported_at, case when i.is_sos then 'sos' else 'report' end, case when i.is_sos then 'SOS' else coalesce(c.label, i.category) end, i.description
+         union all select i.reported_at, case when i.is_sos then 'sos' else 'report' end, case when i.is_sos then 'SOS' else coalesce(c.label, i.category) end, i.description, i.case_id
            from public.incidents i left join public.incident_categories c on c.code = i.category where i.election_id = $1 and i.volunteer_id = $2
-         union all select created_at, 'callback', 'Asked to be called', coalesce(note, reason) from public.callback_requests where election_id = $1 and requester_id = $2
+         union all select created_at, 'callback', 'Asked to be called', coalesce(note, reason), null from public.callback_requests where election_id = $1 and requester_id = $2
        ) t where at is not null order by at desc limit 60`, args);
     return { person: p, day, timeline };
+  }
+
+  /**
+   * One polling unit, for a coordinator above it: who is there, the live count (an estimate while counting),
+   * the result the agent sent (figures, sheet photo, checks, who confirmed it), how it compares with IReV, and open issues.
+   */
+  @Get('unit/:pu')
+  @ApiOperation({ summary: 'A unit in my area: people, live count, latest result with its photo, IReV comparison and open issues' })
+  async unit(@CurrentUser() u: AuthUser, @Param('pu') pu: string) {
+    if (!/^\d{2}-\d{2}-\d{2}-\d{3}$/.test(pu)) throw new BadRequestException('Unknown polling unit');
+    if (!inScope(mapScope(u), pu)) throw new ForbiddenException('That unit is outside your area');
+    const { live } = await this.db.asUser(u, (q) => elections(q, u.tid));
+    const [unit] = await this.db.system(
+      `select pu.code, pu.name, pu.registered_voters, w.name as ward_name, l.name as lga_name
+         from public.polling_units pu join public.wards w on w.code = pu.ward_code join public.lgas l on l.code = left(pu.code, 5)
+        where pu.code = $1`, [pu]);
+    if (!unit) throw new NotFoundException('Unknown polling unit');
+    const people = await this.db.system(
+      `select v.id, v.full_name, v.phone, v.role, v.status, v.user_id is not null as activated,
+              (select min(c.at) from public.checkins c where c.volunteer_id = v.id and c.election_id is not distinct from $3) as checked_in_at
+         from public.volunteers v where v.tenant_id = $1 and v.area_code = $2 and v.status in ('active', 'invited') order by v.role, v.full_name`,
+      [u.tid, pu, live]);
+    if (!live) return { unit, people, election: null, liveCount: null, result: null, irev: null, issues: [] };
+    const [liveCount] = await this.db.system(
+      `select counts, invalid, total, status, updated_at, finished_at from public.live_counts where tenant_id = $1 and election_id = $2 and pu_code = $3`, [u.tid, live, pu]);
+    const [result] = await this.db.system(
+      `select r.id, r.version, r.source, r.registered, r.accredited, r.rejected, r.total_valid, r.votes, r.check_issues, r.status,
+              r.sheet_photo_path is not null as has_photo, r.submitted_at, v.full_name as sent_by, v.role as sent_by_role,
+              r.confirmed_at, c.full_name as confirmed_by
+         from public.result_submissions r join public.volunteers v on v.id = r.volunteer_id left join public.volunteers c on c.id = r.confirmed_by
+        where r.tenant_id = $1 and r.election_id = $2 and r.pu_code = $3 order by r.version desc limit 1`, [u.tid, live, pu]);
+    const [irev] = await this.db.system(
+      `select a.status as sheet, a.first_seen_at, ver.status as compare, ver.diff
+         from public.irev_availability a left join public.verifications ver on ver.tenant_id = $1 and ver.election_id = a.election_id and ver.pu_code = a.pu_code
+        where a.election_id = $2 and a.pu_code = $3`, [u.tid, live, pu]);
+    const issues = await this.db.asUser(u, (q) => q(
+      `select id, title, category, severity, status, report_count, created_at from public.cases
+        where tenant_id = $1 and pu_code = $2 and status in ('queued', 'assigned', 'in_progress', 'escalated') order by created_at desc`, [u.tid, pu]));
+    return { unit, people, election: live, liveCount: liveCount ?? null, result: result ?? null, irev: irev ?? null, issues };
+  }
+
+  /** "I looked at the figures and the photo, and they are right" (a coordinator above the unit) */
+  @Post('results/:id/confirm') @HttpCode(204)
+  async confirmResult(@CurrentUser() u: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
+    await this.db.asUser(u, (q) => q(`select public.confirm_result($1)`, [id]));
   }
 
   private check(scope: string, area: string) {

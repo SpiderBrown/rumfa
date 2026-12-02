@@ -22,9 +22,10 @@ export class IrevChecks {
   readonly lastLook = signal<number | null>(null);
 
   async load() {
-    if (this.api.me()?.role !== 'agent') return;
+    const me = this.api.me();
+    if (me?.role !== 'agent') { this.list.set([]); return; }
     const l = await this.api.get<IrevCheck[]>('/irev-checks/mine').catch(() => null);
-    if (l) this.list.set(l);
+    if (l && this.api.me()?.id === me.id) this.list.set(l);
   }
 
   /** Once the result is sent: look at IReV for my unit now and then (only while no sheet has been found) */

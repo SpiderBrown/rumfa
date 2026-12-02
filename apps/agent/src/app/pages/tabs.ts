@@ -12,7 +12,7 @@ interface Tab { id: string; icon: string; label: string; badge?: () => number | 
 /**
  * The app's main sections as bottom tabs (thumb reach, one hand), different by role:
  *  - at a polling unit (agents, volunteers): Today (the day's journey) · Chats · Me
- *  - coordinators: My area · Chats (with call requests on top) · Tasks · Me
+ *  - coordinators: My area · Issues (as they come in) · Chats (with call requests on top) · Tasks (with who needs a call) · Me
  * Everything else (report, result, live count, a chat) opens on top of the tabs.
  */
 @Component({
@@ -51,7 +51,8 @@ export default class TabsPage {
     const me: Tab = { id: 'me', icon: 'person-circle', label: 'Me', badge: () => this.badges.waiting() || null };
     if (this.api.isCoordinator()) {
       return [
-        { id: 'area', icon: 'map', label: 'My area' }, chats,
+        { id: 'area', icon: 'map', label: 'My area' },
+        { id: 'issues', icon: 'warning', label: 'Issues' }, chats,
         { id: 'tasks', icon: 'checkmark-done', label: 'Tasks', badge: () => this.tasks.open().length || null }, me,
       ];
     }

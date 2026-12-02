@@ -104,8 +104,8 @@ const CHILD_NAME: Record<string, string> = { state: 'States', lga: 'LGAs', ward:
           }
         </div>
         <div class="a-foot">
-          <span class="muted sm">@if (vPreview(); as pv) { {{ pv.more ? 'Too many people: choose a smaller area or fewer roles.' : pv.count + (pv.count === 1 ? ' person' : ' people') + ' will get the call' + (pv.names.length ? ': ' + pv.names.join(', ') + (pv.count > pv.names.length ? ' and ' + (pv.count - pv.names.length) + ' more' : '') : '.') }}
-            @if (!pv.canCall) { <br><b>Calls go out once Africa's Talking voice is set up for Rumfa.</b> } } @else { Counting… }</span>
+          <span class="muted sm">@if (vPreview(); as pv) { {{ pv.more ? 'Too many people: choose a smaller area or fewer roles.' : pv.count + (pv.count === 1 ? ' person' : ' people') + ' will get it' + (pv.names.length ? ': ' + pv.names.join(', ') + (pv.count > pv.names.length ? ' and ' + (pv.count - pv.names.length) + ' more' : '') : '.') }}
+            <br>@if (pv.canCall) { It arrives in the app's area chat at once, and each also gets a phone call that plays it. } @else { It arrives in the app's area chat at once. <b>Phone calls are off until Africa's Talking voice is set up.</b> } } @else { Counting… }</span>
           <button mat-flat-button (click)="sendVoice()" [disabled]="!clip() || recording() || vSending() || !vPreview()?.count || vPreview()?.more"><mat-icon>send</mat-icon> Send to {{ vPreview()?.count ?? '…' }}</button>
         </div>
         @if (voiceList().length) {
@@ -114,7 +114,7 @@ const CHILD_NAME: Record<string, string> = { state: 'States', lga: 'LGAs', ward:
             @for (m of voiceList(); track m.id) {
               <div class="vrow">
                 <span class="grow"><b>{{ m.title }}</b> <span class="muted xs">· {{ m.created_at | ago }} · {{ m.sender }}</span></span>
-                <span class="xs">{{ heard(m) }} of {{ total(m) }} heard{{ m.status === 'sending' && trying(m) ? ' · ' + trying(m) + ' still trying' : '' }}</span>
+                <span class="xs">@if (total(m)) { {{ heard(m) }} of {{ total(m) }} heard by phone } @else { In the app chat }{{ m.status === 'sending' && trying(m) ? ' · ' + trying(m) + ' still trying' : '' }}</span>
                 @if (m.status === 'sending') { <button mat-button (click)="cancelVoice(m.id)">Stop</button> } @else { <span class="muted xs">{{ m.status === 'cancelled' ? 'Stopped' : 'Done' }}</span> }
               </div>
             }
@@ -436,14 +436,17 @@ export class TeamPage implements OnDestroy {
   }
   async sendVoice() {
     const c = this.clip(), pv = this.vPreview(); if (!c || !pv) return;
-    if (!(await this.ui.confirm(`Call ${pv.count} ${pv.count === 1 ? 'person' : 'people'}?`, `Each gets a phone call that plays your ${c.seconds}-second message. Each call uses paid minutes.`, 'Send'))) return;
+    const who = `${pv.count} ${pv.count === 1 ? 'person' : 'people'}`;
+    if (!(await this.ui.confirm(`Send to ${who}?`, pv.canCall
+      ? `Your ${c.seconds}-second message goes to the area chat in the app, and each gets a phone call that plays it (paid minutes).`
+      : `Your ${c.seconds}-second message goes to the area chat in the app, with a notification.`, 'Send'))) return;
     this.vSending.set(true);
     const roles = this.groupRoles.filter((r) => this.gRoles().includes(r.id)).map((r) => r.label.toLowerCase());
     const ok = await this.ui.run(async () => {
       const path = await this.api.upload('announcement', c.blob, 'wav');
       return this.api.post('/announcements/voice', { area: this.groupArea(), roles: this.gRoles(), audioPath: path, durationS: c.seconds,
         title: `To ${roles.join(' and ')} in ${this.groupAreaName()}` });
-    }, `Calling ${pv.count} ${pv.count === 1 ? 'person' : 'people'} with your message`);
+    }, pv.canCall ? `Sent in the app; calling ${who}` : `Sent to ${who} in the app`);
     this.vSending.set(false);
     if (ok) { URL.revokeObjectURL(c.url); this.clip.set(null); await this.loadVoice(); }
   }

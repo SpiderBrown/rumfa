@@ -134,8 +134,23 @@ export class Api {
     this.connectLive();
   }
 
+  /** This phone's push token, once registered: unlinked on sign-out so the next person doesn't get this person's notifications */
+  pushToken: string | null = null;
+
+  /**
+   * Starts the app afresh after the account changes (sign-out, another organisation), so no screen or list kept in
+   * memory shows the previous person's tasks, chats or calls. Nothing stored on the phone is lost: unsent reports
+   * stay in the outbox, tagged with who made them, and send when that person signs in again.
+   */
+  restart(path = '/') {
+    // The app routes by #/… (works from files on the phone and any web host): change the route, then reload the page
+    window.location.replace(`${window.location.pathname}${window.location.search}#${path}`);
+    window.location.reload();
+  }
+
   /** Ends the session; the phone stays activated, so the PIN signs in again. */
   async signOut() {
+    if (this.sess && this.pushToken) await this.call('POST', '/me/device-tokens/remove', { token: this.pushToken }).catch(() => undefined);
     if (this.sess) await this.call('POST', '/auth/logout', { refreshToken: this.sess.refreshToken }, false).catch(() => undefined);
     this.saveSession(null);
     this.me.set(null);

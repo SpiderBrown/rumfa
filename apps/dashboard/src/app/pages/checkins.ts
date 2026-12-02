@@ -100,6 +100,23 @@ const LEVEL_NAME: Record<string, string> = { state: 'State', lga: 'LGA', ward: '
         @if (d.peopleTruncated) { <p class="sub">Showing the first {{ d.people.length }} who need attention. Open a smaller area to see everyone.</p> }
       </section>
     </div>
+    <!-- Reports (issues, results, figures, call requests) whose phone was outside the person's LGA: check before trusting them -->
+    @if (outside().length) {
+      <section class="out-sec">
+        <div class="ph"><h2>Reports sent from outside their LGA <span class="tag">{{ outside().length }}</span></h2>
+          <span class="sub">Last 3 days. The phone's location when the report was made, against the LGA the person works in.</span></div>
+        @for (g of outside(); track g.id) {
+          <div class="person">
+            <mat-icon class="st far">wrong_location</mat-icon>
+            <div class="who"><b>{{ g.full_name }}</b> <span class="tag">{{ g.role }}</span>
+              <div class="sub">{{ kindText(g.kind) }}@if (g.pu_code) { · PU {{ g.pu_code }} } · works in {{ g.lga_name ?? g.lga_code }}
+                @if (g.distance_m != null) { · {{ g.distance_m / 1000 | number: '1.0-1' }} km from the unit }</div></div>
+            <a mat-stroked-button [href]="'https://www.google.com/maps/search/?api=1&query=' + g.lat + ',' + g.lng" target="_blank" rel="noopener"><mat-icon>location_on</mat-icon> Where</a>
+            <span class="when">{{ g.captured_at | ago }}</span>
+          </div>
+        }
+      </section>
+    }
   } @else { <p>Loading…</p> }`,
   styles: `
     .head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
@@ -135,6 +152,7 @@ const LEVEL_NAME: Record<string, string> = { state: 'State', lga: 'LGA', ward: '
     .sub { font-size: 12px; color: var(--mat-sys-on-surface-variant); } .sub.warn { color: #b45309; } .sub.bad { color: #b3261e; font-weight: 600; }
     .tag { font-size: 11px; padding: 1px 6px; border-radius: 8px; background: var(--mat-sys-surface-container-high); margin-left: 4px; }
     .none { color: var(--mat-sys-on-surface-variant); }
+    .out-sec { margin-top: 20px; } .out-sec h2 { display: flex; align-items: center; gap: 6px; }
   `,
 })
 export class CheckinsPage implements OnDestroy {
@@ -159,6 +177,12 @@ export class CheckinsPage implements OnDestroy {
     }
   });
 
+  /** Reports made from outside the person's LGA (from the geotag sent with each report) */
+  outside = signal<{ id: number; kind: string; pu_code: string | null; lat: number; lng: number; captured_at: string; lga_code: string; lga_name: string | null;
+    distance_m: number | null; full_name: string; role: string }[]>([]);
+  kindText(k: string) { return ({ incident: 'Issue report', incident_details: 'More on an issue', result: 'Result', figures: 'Turnout figures', quick: 'Quick count',
+    callback: 'Call request', checklist: 'Checklist answer' } as Record<string, string>)[k] ?? k; }
+
   constructor() { void this.load(); }
   ngOnDestroy() { clearInterval(this.timer); this.stopLive(); if (this.pending) clearTimeout(this.pending); }
 
@@ -170,6 +194,7 @@ export class CheckinsPage implements OnDestroy {
       const d = await this.api.get<Summary>('/checkins/summary', { area: this.area ?? undefined });
       this.s.set(d);
       this.area = d.area;
+      this.outside.set(await this.api.get<any[]>('/geotags/outside', { area: d.area }).catch(() => []));
     } catch (e) { this.ui.error(e); clearInterval(this.timer); }
   }
 

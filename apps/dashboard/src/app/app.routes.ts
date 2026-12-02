@@ -21,9 +21,9 @@ export const routes: Routes = [
     path: '', canActivate: [signedIn], loadComponent: () => import('./shell').then((m) => m.Shell),
     children: [
       { path: '', pathMatch: 'full', canActivate: [landing], children: [] },
-      { path: 'room', loadComponent: () => import('./pages/room/queue').then((m) => m.QueuePage) },
-      // A case opens beside the queue
-      { path: 'room/case/:id', loadComponent: () => import('./pages/room/queue').then((m) => m.QueuePage) },
+      // One page for the queue and the case open beside it: opening a case keeps the list as it is (no reload, no flicker)
+      { path: 'room', loadComponent: () => import('./pages/room/queue').then((m) => m.QueuePage),
+        children: [{ path: '', children: [] }, { path: 'case/:id', children: [] }] },
       { path: 'team', canActivate: [roles('operator', 'supervisor', 'analyst', 'legal', 'security', 'admin')], loadComponent: () => import('./pages/team').then((m) => m.TeamPage) },
       { path: 'election-day', canActivate: [roles('operator', 'supervisor', 'analyst', 'legal', 'security', 'admin')], loadComponent: () => import('./pages/election-day').then((m) => m.ElectionDayPage) },
       { path: 'map', canActivate: [roles('operator', 'supervisor', 'analyst', 'legal', 'security', 'admin')], loadComponent: () => import('./pages/map').then((m) => m.MapPage) },

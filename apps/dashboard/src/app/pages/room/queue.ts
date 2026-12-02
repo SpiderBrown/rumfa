@@ -1,5 +1,7 @@
-import { Component, ElementRef, OnDestroy, computed, effect, inject, input, signal, viewChild } from '@angular/core';
-import { Router } from '@angular/router';
+import { Component, ElementRef, OnDestroy, computed, effect, inject, signal, viewChild } from '@angular/core';
+import { ActivatedRoute, NavigationEnd, Router } from '@angular/router';
+import { toSignal } from '@angular/core/rxjs-interop';
+import { filter as rxFilter, map as rxMap, startWith } from 'rxjs';
 import { MatButtonModule } from '@angular/material/button';
 import { MatIconModule } from '@angular/material/icon';
 import { MatTooltipModule } from '@angular/material/tooltip';
@@ -221,11 +223,13 @@ type View = 'open' | 'urgent' | 'mine' | 'untaken' | 'resolved';
   `,
 })
 export class QueuePage implements OnDestroy {
-  /** The case open on the right, from /room/case/:id */
-  id = input<string | undefined>(undefined);
   private api = inject(Api);
   private ui = inject(Ui);
   private router = inject(Router);
+  private route = inject(ActivatedRoute);
+  /** The case open on the right, from /room/case/:id (a child of this page, so the list stays while cases change) */
+  id = toSignal(this.router.events.pipe(rxFilter((e) => e instanceof NavigationEnd), startWith(null),
+    rxMap(() => this.route.firstChild?.snapshot.paramMap.get('id') ?? undefined)), { initialValue: undefined });
   readonly sevLabel = SEV_LABEL;
   readonly tabs = [{ id: 'open' as const, label: 'Open' }, { id: 'urgent' as const, label: 'Urgent' }, { id: 'mine' as const, label: 'Mine' },
     { id: 'untaken' as const, label: 'Not taken' }, { id: 'resolved' as const, label: 'Resolved today' }];

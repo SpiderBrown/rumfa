@@ -57,6 +57,6 @@ export default class LockPage {
     await this.api.signOut();
     this.api.forgetDevice();
     localStorage.removeItem('rumfa.pin');
-    await this.router.navigateByUrl('/login');
+    this.api.restart('/login');
   }
 }

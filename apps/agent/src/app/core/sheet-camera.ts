@@ -2,6 +2,7 @@ import { Component, ElementRef, OnDestroy, OnInit, inject, input, output, signal
 import { IonIcon } from '@ionic/angular';
 import { I18n } from './i18n';
 import { shrink, takeSheetPhoto } from './photo';
+import { notePhoto } from './photo-meta';
 
 export interface SheetShot { original: Blob; small: Blob; url: string }
 
@@ -136,7 +137,14 @@ export class SheetCamera implements OnInit, OnDestroy {
     if (!original) return;
     navigator.vibrate?.(20);
     this.stop();
-    this.shot.set({ original, small: await shrink(original, 1280, 0.6), url: URL.createObjectURL(original) });
+    const small = await shrink(original, 1280, 0.6);
+    // A frame from the live camera has no EXIF: record the time, the place (printed on it too) and the frame size
+    const k = this.coords;
+    const meta = { source: 'live-camera' as const, takenAt: new Date().toISOString(), width: c.width, height: c.height,
+      ...(k ? { lat: k.latitude, lng: k.longitude, locationSource: 'phone' as const } : {}),
+      exif: { stamp: true, userAgent: navigator.userAgent, ...(k ? { accuracy_m: Math.round(k.accuracy) } : {}) } };
+    notePhoto(original, meta); notePhoto(small, meta);
+    this.shot.set({ original, small, url: URL.createObjectURL(original) });
   }
 
   private stampOn(g: CanvasRenderingContext2D, w: number, h: number) {

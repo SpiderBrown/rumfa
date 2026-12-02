@@ -1,7 +1,7 @@
 import { Component, OnDestroy, computed, inject, signal } from '@angular/core';
 import { NgTemplateOutlet } from '@angular/common';
 import { Router, RouterLink } from '@angular/router';
-import { IonBadge, IonContent, IonFab, IonIcon, IonItem, IonLabel, IonList, IonListHeader, IonNote, IonRefresher,
+import { IonBadge, IonContent, IonFab, IonIcon, IonItem, IonLabel, IonList, IonNote, IonRefresher,
   IonRefresherContent, ViewWillEnter } from '@ionic/angular';
 import { Api } from '../core/api';
 import { Checkin } from '../core/checkin';
@@ -25,7 +25,7 @@ const LEVEL_ORDER: Record<string, number> = { ward: 0, lga: 1, state: 2 };
  */
 @Component({
   selector: 'page-messages',
-  imports: [NgTemplateOutlet, RouterLink, AppBar, AgoPipe, IonBadge, IonContent, IonFab, IonIcon, IonItem, IonLabel, IonList, IonListHeader, IonNote,
+  imports: [NgTemplateOutlet, RouterLink, AppBar, AgoPipe, IonBadge, IonContent, IonFab, IonIcon, IonItem, IonLabel, IonList, IonNote,
     IonRefresher, IonRefresherContent],
   template: `
   <app-bar [title]="t('Chats')" [sos]="api.atUnit()" />
@@ -76,16 +76,24 @@ const LEVEL_ORDER: Record<string, number> = { ward: 0, lga: 1, state: 2 };
         }
       </div>
     }
-    <ion-list>
-      @if (area().length) { <ion-list-header>{{ t('Teams') }}</ion-list-header> }
-      @for (c of area(); track c.id) { <ng-container *ngTemplateOutlet="row; context: { $implicit: c }" /> }
-      @if (others().length) { <ion-list-header>{{ t('Cases and direct') }}</ion-list-header> }
-      @for (c of others(); track c.id) { <ng-container *ngTemplateOutlet="row; context: { $implicit: c }" /> }
-      @if (loaded() && !area().length && !others().length) { <p class="empty">{{ t('No conversations yet.') }}</p> }
-    </ion-list>
+    <!-- Conversations in cards, as in the design: my teams first, then cases and direct chats -->
+    @if (area().length) {
+      <p class="section-title">{{ t('Teams') }}</p>
+      <ion-list class="group" lines="none">
+        @for (c of area(); track c.id) { <ng-container *ngTemplateOutlet="row; context: { $implicit: c }" /> }
+      </ion-list>
+    }
+    @if (others().length) {
+      <p class="section-title">{{ t('Cases and direct') }}</p>
+      <ion-list class="group" lines="none">
+        @for (c of others(); track c.id) { <ng-container *ngTemplateOutlet="row; context: { $implicit: c }" /> }
+      </ion-list>
+    }
+    @if (loaded() && !area().length && !others().length) { <p class="empty">{{ t('No conversations yet.') }}</p> }
+    <div class="endspace"></div>
 
     <ng-template #row let-c>
-      <ion-item [routerLink]="['/chat', c.id]" detail="false" lines="full" [class.unread]="c.unread">
+      <ion-item [routerLink]="['/chat', c.id]" detail="false" [class.unread]="c.unread" class="conv">
         <div slot="start" class="avatar" [class]="c.kind">
           @switch (c.kind) {
             @case ('case') { <ion-icon [name]="icon(c)" /> }
@@ -140,16 +148,22 @@ const LEVEL_ORDER: Record<string, number> = { ward: 0, lga: 1, state: 2 };
     .report { display: flex; align-items: center; gap: 8px; height: 54px; padding: 0 22px 0 18px; border: 0; border-radius: 27px; background: #ea580c;
       color: #fff; font: inherit; font-weight: 700; font-size: 16px; box-shadow: 0 4px 14px rgba(234,88,12,.4); }
     .report:active { background: #c2410c; transform: scale(.97); } .report ion-icon { font-size: 24px; }
-    ion-list { padding-bottom: 80px; }
+    ion-list.group { margin: 0 12px 4px; padding: 0; border-radius: 16px; border: 1px solid var(--r-line); overflow: hidden; background: #fff;
+      box-shadow: 0 1px 4px rgba(15,23,42,.04); }
+    ion-item.conv { --background: #fff; --padding-start: 14px; --inner-padding-end: 14px; --min-height: 72px; }
+    ion-item.conv + ion-item.conv { border-top: 1px solid var(--r-line); }
+    ion-item.conv:active { --background: #f6f7f9; }
+    .endspace { height: 90px; }
     .callme { display: flex; align-items: center; gap: 12px; width: calc(100% - 24px); margin: 12px 12px 6px; padding: 14px; border: 1px solid #d5eadb;
       border-radius: 16px; background: #f1f8f3; color: var(--ion-text-color); font: inherit; text-align: left; }
     .callme span { flex: 1; display: flex; flex-direction: column; gap: 2px; font-size: 14px; }
     .callme > ion-icon:first-child { font-size: 28px; color: var(--r-accent); } .callme .go { font-size: 20px; opacity: .5; } .cacts button.primary { background: var(--r-accent); color: #fff; }
     .hintline { margin-top: 8px; font-size: 12px; color: var(--ion-color-medium); text-align: center; }
-    .avatar { width: 46px; height: 46px; border-radius: 50%; display: grid; place-items: center; flex: none; margin-right: 12px;
-      background: #e7f1ea; color: var(--ion-color-primary); font-weight: 700; }
-    .avatar ion-icon { font-size: 22px; } .avatar.case { background: #fdeee4; color: #c2410c; } .avatar.direct { background: #e6eefb; color: #1d4ed8; }
-    h2 { font-size: 16px; font-weight: 600; display: flex; align-items: center; gap: 6px; }
+    .avatar { width: 46px; height: 46px; border-radius: 14px; display: grid; place-items: center; flex: none; margin-right: 12px;
+      background: #0f766e; color: #fff; font-weight: 800; }
+    .avatar ion-icon { font-size: 22px; } .avatar.case { background: #c2410c; color: #fff; } .avatar.direct { background: #1f4e8c; color: #fff; }
+    .coord .avatar.direct { border-radius: 50%; }
+    ion-label { margin: 12px 0; } h2 { font-size: 15.5px; font-weight: 700; display: flex; align-items: center; gap: 6px; }
     .sub { font-size: 12px; color: var(--ion-color-medium); }
     .prev { font-size: 14px; color: var(--ion-color-step-600, #555); }
     .unread .prev { color: var(--ion-text-color); font-weight: 600; }

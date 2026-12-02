@@ -12,7 +12,8 @@ interface Provider { id: string; name: string; services: Service[]; does: string
 interface BundleOpt { id: string; provider: string; network: string; code: string; name: string; price_ngn: string; validity: string | null; active: boolean }
 interface TestRow { id: string; phone: string; network: string; kind: string; amount_ngn: string; bundle_name: string | null; status: string; provider: string | null;
   provider_ref: string | null; cost_ngn: string | null; last_error: string | null; created_at: string; sent_by: string | null }
-interface Settings { order: Record<Service, string[]>; updatedAt: string | null; updatedBy: string | null; providers: Provider[]; deliveryReports: boolean }
+interface Night { mode: 'off' | 'next' | 'gateway'; gateway: string; from: string; to: string; mtnOnly: boolean }
+interface Settings { order: Record<Service, string[]>; smsNight: Night; nightNow: boolean; updatedAt: string | null; updatedBy: string | null; providers: Provider[]; deliveryReports: boolean }
 
 const SERVICES: { id: Service; title: string; hint: string }[] = [
   { id: 'sms', title: 'SMS', hint: 'Alerts, tasks and messages to people without the app. If the first refuses (no funds, sender not approved), the next one sends it.' },
@@ -89,6 +90,29 @@ function localNumber(raw: string): string | null {
             }
           </table>
           @if (warn(svc.id); as w) { <p class="bad-text"><mat-icon>warning</mat-icon> {{ w }}</p> }
+          @if (svc.id === 'sms') {
+            <div class="night">
+              <h3><mat-icon>bedtime</mat-icon> At night @if (s.nightNow) { <span class="chip warn">Night now</span> }</h3>
+              <p class="hint">MTN holds BulkSMSNigeria's regular route from about 7:45pm to 8am: messages show as sent (and are charged) but arrive in the morning.</p>
+              <div class="modes">
+                <label class="mode"><input type="radio" name="nightMode" value="next" [checked]="night().mode === 'next'" (change)="setNight({ mode: 'next' })" [disabled]="!api.canEdit" />
+                  <span><b>Send through the next provider</b><span class="hint">{{ nextName() }} sends it. BulkSMSNigeria is used only if it refuses (e.g. a DND number), and the message arrives in the morning.</span></span></label>
+                <label class="mode"><input type="radio" name="nightMode" value="gateway" [checked]="night().mode === 'gateway'" (change)="setNight({ mode: 'gateway' })" [disabled]="!api.canEdit" />
+                  <span><b>Use BulkSMSNigeria's night route</b><span class="hint">Its corporate route, which MTN delivers at night (needs approval from BulkSMSNigeria; costs more).</span>
+                    @if (night().mode === 'gateway') { <input class="gw" [ngModel]="night().gateway" (ngModelChange)="setNight({ gateway: $event })" placeholder="direct-corporate" aria-label="Night gateway" [disabled]="!api.canEdit" /> }</span></label>
+                <label class="mode"><input type="radio" name="nightMode" value="off" [checked]="night().mode === 'off'" (change)="setNight({ mode: 'off' })" [disabled]="!api.canEdit" />
+                  <span><b>No change</b><span class="hint">Night messages to MTN numbers arrive in the morning.</span></span></label>
+              </div>
+              @if (night().mode !== 'off') {
+                <div class="hours">
+                  <label>From <input type="time" [ngModel]="night().from" (ngModelChange)="setNight({ from: $event })" [disabled]="!api.canEdit" /></label>
+                  <label>to <input type="time" [ngModel]="night().to" (ngModelChange)="setNight({ to: $event })" [disabled]="!api.canEdit" /> (Lagos time)</label>
+                  <label class="chk"><input type="checkbox" [ngModel]="night().mtnOnly" (ngModelChange)="setNight({ mtnOnly: $event })" [disabled]="!api.canEdit" />
+                    Only MTN numbers <span class="hint">(by prefix: a number moved to MTN from another network is missed)</span></label>
+                </div>
+              }
+            </div>
+          }
         </div>
       }
       <div class="foot">
@@ -185,6 +209,14 @@ function localNumber(raw: string): string | null {
     select, input { padding: 8px 10px; border: 1px solid var(--r-line); border-radius: 8px; font: inherit; background: #fff; }
     .r { text-align: right; }
     .foot { display: flex; align-items: center; gap: 8px; margin-bottom: 16px; } .spacer { flex: 1; }
+    .night { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--r-line); }
+    .night h3 { display: flex; align-items: center; gap: 6px; margin: 0 0 4px; font-size: 14px; } .night h3 mat-icon { font-size: 18px; width: 18px; height: 18px; }
+    .modes { display: flex; flex-direction: column; gap: 8px; margin: 10px 0; }
+    .mode { display: flex; gap: 10px; align-items: flex-start; font-size: 13.5px; cursor: pointer; }
+    .mode > span { display: flex; flex-direction: column; gap: 2px; } .mode input[type=radio] { margin-top: 3px; }
+    .gw { margin-top: 6px; width: 220px; }
+    .hours { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; font-size: 13px; }
+    .hours label { display: inline-flex; gap: 6px; align-items: center; } .chk { font-weight: 400; }
     .test { flex-direction: row; align-items: center; gap: 8px; } .test input { width: 180px; }
     .banner { display: flex; gap: 10px; align-items: flex-start; padding: 12px 14px; border-radius: 10px; margin-bottom: 16px; font-size: 14px; }
     .banner.warn { background: #fdf3d8; color: #6b4a00; }
@@ -217,7 +249,16 @@ export class ProvidersPage {
   testResult = signal('');
   testPhone = '';
   testProvider = 'bulksmsnigeria';
-  changed = computed(() => JSON.stringify(this.draft()) !== JSON.stringify(this.s()?.order ?? null));
+  night = signal<Night>({ mode: 'next', gateway: '', from: '19:45', to: '08:00', mtnOnly: false });
+  changed = computed(() => JSON.stringify(this.draft()) !== JSON.stringify(this.s()?.order ?? null)
+    || JSON.stringify(this.night()) !== JSON.stringify(this.s()?.smsNight ?? null));
+  setNight(p: Partial<Night>) { this.night.update((n) => ({ ...n, ...p })); }
+  /** Who sends at night instead of BulkSMSNigeria */
+  nextName() {
+    const ps = this.options('sms');
+    const id = this.draft().sms.find((x) => x !== 'bulksmsnigeria' && ps.find((p) => p.id === x)?.configured);
+    return id ? ps.find((p) => p.id === id)!.name : 'The next provider (none chosen yet)';
+  }
 
   // ---- Airtime or data to typed-in numbers ----
   readonly networks = NETWORKS;
@@ -281,7 +322,7 @@ export class ProvidersPage {
   async load() {
     try {
       const s = await this.api.get<Settings>('/platform/providers');
-      this.s.set(s); this.draft.set(structuredClone(s.order));
+      this.s.set(s); this.draft.set(structuredClone(s.order)); this.night.set({ ...s.smsNight });
       this.testProvider = s.order.sms[0] ?? 'bulksmsnigeria';
       void this.loadBalances();
     } catch (e) { this.ui.error(e); }
@@ -305,18 +346,18 @@ export class ProvidersPage {
     if (ok[0] !== list[0]) return `${ps.find((p) => p.id === list[0])?.name} is not set up, so ${ps.find((p) => p.id === ok[0])?.name} is used first.`;
     return null;
   }
-  reset() { const s = this.s(); if (s) this.draft.set(structuredClone(s.order)); }
+  reset() { const s = this.s(); if (s) { this.draft.set(structuredClone(s.order)); this.night.set({ ...s.smsNight }); } }
   async save() {
     this.saving.set(true);
-    const s = await this.ui.run(() => this.api.put<Settings>('/platform/providers', this.draft()), 'Saved. It applies within a minute.');
-    if (s) { this.s.set(s); this.draft.set(structuredClone(s.order)); }
+    const s = await this.ui.run(() => this.api.put<Settings>('/platform/providers', { ...this.draft(), smsNight: this.night() }), 'Saved. It applies within a minute.');
+    if (s) { this.s.set(s); this.draft.set(structuredClone(s.order)); this.night.set({ ...s.smsNight }); }
     this.saving.set(false);
   }
   async testSms() {
     this.testing.set(true); this.testResult.set('');
-    const r = await this.ui.run(() => this.api.post<{ provider: string; ref: string | null; cost: number | null }>('/platform/providers/test-sms',
+    const r = await this.ui.run(() => this.api.post<{ provider: string; ref: string | null; cost: number | null; gateway: string | null }>('/platform/providers/test-sms',
       { phone: this.testPhone, provider: this.testProvider }));
-    if (r) this.testResult.set(`Sent through ${r.provider}${r.cost != null ? ` · cost ₦${r.cost}` : ''}${r.ref ? ` · ref ${r.ref}` : ''}.`);
+    if (r) this.testResult.set(`Sent through ${r.provider}${r.gateway ? ` (night route ${r.gateway})` : ''}${r.cost != null ? ` · cost ₦${r.cost}` : ''}${r.ref ? ` · ref ${r.ref}` : ''}.`);
     this.testing.set(false);
   }
 }

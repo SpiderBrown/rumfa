@@ -1,19 +1,21 @@
 import { BadRequestException, Body, Controller, Get, HttpCode, Post, Put } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiProperty, ApiPropertyOptional, ApiTags } from '@nestjs/swagger';
-import { IsArray, IsIn, IsOptional, IsString } from 'class-validator';
+import { IsArray, IsIn, IsObject, IsOptional, IsString } from 'class-validator';
 import { Db } from '../database/db.service';
 import { CurrentStaff, Platform } from '../auth/decorators';
 import type { PlatformUser } from '../auth/auth.types';
 import { normaliseNgPhone } from '../shared';
 import {
   VENDORS, africasTalkingBalance, africasTalkingSms, airtimeNigeriaBalance, bulkSmsNigeriaBalance, bulkSmsNigeriaSend, callbackUrl,
-  checkOrder, forgetProviderOrder, isConfigured, missingEnv, savedOrder,
+  checkNight, checkOrder, forgetProviderOrder, isConfigured, isNight, missingEnv, savedNight, savedOrder, smsRoute,
 } from '../common/vendors';
 import { audit } from './audit';
 
 class OrderDto {
   @ApiProperty({ type: [String], description: 'SMS providers in order: the first is used, the next ones when it refuses' }) @IsArray() sms: string[];
   @ApiProperty({ type: [String], description: 'Airtime and data providers in order' }) @IsArray() topups: string[];
+  @ApiPropertyOptional({ description: 'SMS at night: {mode: off|next|gateway, gateway, from: "19:45", to: "08:00", mtnOnly}' })
+  @IsOptional() @IsObject() smsNight?: Record<string, unknown>;
 }
 class TestSmsDto {
   @ApiProperty() @IsString() phone: string;
@@ -39,10 +41,12 @@ export class PlatformProvidersController {
   @Get()
   @ApiOperation({ summary: 'The order chosen for SMS and top-ups, and every provider: what it does and whether its keys are set' })
   async get() {
+    const night = await savedNight(this.q);
     const [row] = await this.q(`select p.updated_at, s.full_name as updated_by from public.platform_settings p
                                   left join public.platform_staff s on s.id = p.updated_by where p.key = 'providers'`);
     return {
       order: await savedOrder(this.q),
+      smsNight: night, nightNow: isNight(night),
       updatedAt: row?.updated_at ?? null, updatedBy: row?.updated_by ?? null,
       providers: VENDORS.map((v) => ({ id: v.id, name: v.name, services: v.services, does: v.does,
         configured: isConfigured(v.id), missing: missingEnv(v.id), hasBalance: !!BALANCE[v.id] })),
@@ -53,10 +57,10 @@ export class PlatformProvidersController {
   @Put() @Platform('owner', 'staff')
   @ApiOperation({ summary: 'Save the order for SMS and top-ups (applies within a minute, no restart)' })
   async save(@CurrentStaff() s: PlatformUser, @Body() d: OrderDto) {
-    let value: { sms: string[]; topups: string[] };
-    try { value = { sms: checkOrder('sms', d.sms), topups: checkOrder('topups', d.topups) }; }
+    const before = { ...(await savedOrder(this.q)), smsNight: await savedNight(this.q) };
+    let value: { sms: string[]; topups: string[]; smsNight: ReturnType<typeof checkNight> };
+    try { value = { sms: checkOrder('sms', d.sms), topups: checkOrder('topups', d.topups), smsNight: d.smsNight ? checkNight(d.smsNight) : before.smsNight }; }
     catch (e) { throw new BadRequestException((e as Error).message); }
-    const before = await savedOrder(this.q);
     await this.q(
       `insert into public.platform_settings (key, value, updated_at, updated_by) values ('providers', $1, now(), $2)
        on conflict (key) do update set value = excluded.value, updated_at = now(), updated_by = excluded.updated_by`, [JSON.stringify(value), s.sid]);
@@ -84,9 +88,11 @@ export class PlatformProvidersController {
     if (!provider || !isConfigured(provider)) throw new BadRequestException('That provider is not set up on the server');
     const text = 'Rumfa: test SMS from the Rumfa Console. No reply needed.';
     try {
-      const r = provider === 'bulksmsnigeria' ? await bulkSmsNigeriaSend(phone, text, `test-${Date.now()}`) : await africasTalkingSms(phone, text);
+      // The route it would take now (BulkSMSNigeria's night route at night)
+      const gateway = smsRoute([provider], await savedNight(this.q), phone).find((x) => x.provider === provider)?.gateway;
+      const r = provider === 'bulksmsnigeria' ? await bulkSmsNigeriaSend(phone, text, `test-${Date.now()}`, gateway) : await africasTalkingSms(phone, text);
       await audit(this.q, s, 'providers.test_sms', 'provider', null, { provider, phone });
-      return { ok: true, provider, ref: r.ref, cost: r.cost };
+      return { ok: true, provider, ref: r.ref, cost: r.cost, gateway: gateway ?? null };
     } catch (e) {
       throw new BadRequestException((e as Error).message);
     }

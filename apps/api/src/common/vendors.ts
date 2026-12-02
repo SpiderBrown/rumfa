@@ -46,12 +46,58 @@ export async function savedOrder(q: Q): Promise<Record<Service, string[]>> {
   return { sms: pick('sms'), topups: pick('topups') };
 }
 
-let cache: { at: number; order: Record<Service, string[]> } | null = null;
+/**
+ * SMS at night. MTN stops delivering BulkSMSNigeria's regular route from about 7:45pm to 8am (Lagos time): those
+ * messages are "sent" and charged but arrive in the morning. At night either
+ *   next    – the next provider sends it (BulkSMSNigeria only if every other one refuses: late beats never), or
+ *   gateway – BulkSMSNigeria sends it on another route (its corporate route, which MTN delivers at night), or
+ *   off     – no change.
+ */
+export interface SmsNight { mode: 'off' | 'next' | 'gateway'; gateway: string; from: string; to: string; mtnOnly: boolean }
+export const DEFAULT_NIGHT: SmsNight = { mode: 'next', gateway: '', from: '19:45', to: '08:00', mtnOnly: false };
+const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+/** A valid night rule; throws with the problem in plain words */
+export function checkNight(v: unknown): SmsNight {
+  const o = (v && typeof v === 'object' ? v : {}) as Partial<SmsNight>;
+  const n: SmsNight = { ...DEFAULT_NIGHT, ...o, gateway: String(o.gateway ?? '').trim(), mtnOnly: !!o.mtnOnly };
+  if (!['off', 'next', 'gateway'].includes(n.mode)) throw new Error('Choose what happens to SMS at night');
+  if (!HHMM.test(n.from) || !HHMM.test(n.to) || n.from === n.to) throw new Error('Night hours: two different times, like 19:45 and 08:00');
+  if (n.mode === 'gateway' && !/^[A-Za-z0-9_-]{1,40}$/.test(n.gateway)) throw new Error("Enter BulkSMSNigeria's night route (gateway), e.g. direct-corporate");
+  return { mode: n.mode, gateway: n.gateway, from: n.from, to: n.to, mtnOnly: n.mtnOnly };
+}
+export async function savedNight(q: Q): Promise<SmsNight> {
+  const [row] = await q(`select value from public.platform_settings where key = 'providers'`);
+  try { return checkNight(row?.value?.smsNight ?? DEFAULT_NIGHT); } catch { return DEFAULT_NIGHT; }
+}
+
+/** Is it night (in Lagos, UTC+1) by this rule? */
+export function isNight(n: SmsNight, now = new Date()): boolean {
+  const m = (now.getUTCHours() * 60 + now.getUTCMinutes() + 60) % 1440;
+  const [f, t] = [n.from, n.to].map((x) => Number(x.slice(0, 2)) * 60 + Number(x.slice(3)));
+  return f < t ? m >= f && m < t : m >= f || m < t;
+}
+
+/** The providers to try for one SMS, in order, with the route to use (BulkSMSNigeria's night gateway) */
+export function smsRoute(order: string[], night: SmsNight, phone: string, now = new Date()): { provider: string; gateway?: string }[] {
+  const plain = order.map((provider) => ({ provider }));
+  if (night.mode === 'off' || !order.includes('bulksmsnigeria') || !isNight(night, now)) return plain;
+  if (night.mtnOnly && guessNetwork(phone) !== 'mtn') return plain;
+  if (night.mode === 'gateway') return order.map((provider) => provider === 'bulksmsnigeria' ? { provider, gateway: night.gateway } : { provider });
+  return [...order.filter((p) => p !== 'bulksmsnigeria'), 'bulksmsnigeria'].map((provider) => ({ provider }));
+}
+
+let cache: { at: number; order: Record<Service, string[]>; night: SmsNight } | null = null;
+async function cached(q: Q) {
+  if (!cache || Date.now() - cache.at > 20_000) cache = { at: Date.now(), order: await savedOrder(q), night: await savedNight(q) };
+  return cache;
+}
 /** The providers to use, in order, leaving out those whose keys are not set (cached for 20 s) */
 export async function providerOrder(q: Q, service: Service): Promise<string[]> {
-  if (!cache || Date.now() - cache.at > 20_000) cache = { at: Date.now(), order: await savedOrder(q) };
-  return cache.order[service].filter(isConfigured);
+  return (await cached(q)).order[service].filter(isConfigured);
 }
+/** The night rule for SMS (cached for 20 s) */
+export async function smsNight(q: Q): Promise<SmsNight> { return (await cached(q)).night; }
 export function forgetProviderOrder() { cache = null; }
 
 export class VendorError extends Error {
@@ -98,10 +144,12 @@ async function call(url: string, init: RequestInit, who: string): Promise<{ stat
 const bsnBase = () => (env('BULKSMSNIGERIA_BASE_URL') || 'https://www.bulksmsnigeria.com/api/v2').replace(/\/+$/, '');
 const bsnHeaders = () => ({ Authorization: `Bearer ${env('BULKSMSNIGERIA_TOKEN')}`, Accept: 'application/json', 'Content-Type': 'application/json' });
 
-export async function bulkSmsNigeriaSend(to: string, text: string, reference?: string): Promise<{ ref: string | null; cost: number | null }> {
+export async function bulkSmsNigeriaSend(to: string, text: string, reference?: string, gateway?: string): Promise<{ ref: string | null; cost: number | null }> {
   const body: Record<string, unknown> = { from: env('BULKSMSNIGERIA_SENDER'), to: intlPhone(to), body: text };
-  // Optional route; when left out BulkSMSNigeria picks one (the API takes a network name such as "mtn")
-  if (env('BULKSMSNIGERIA_GATEWAY')) body.gateway = env('BULKSMSNIGERIA_GATEWAY');
+  // Route: the night route when it's night (Console), else BULKSMSNIGERIA_GATEWAY; when left out BulkSMSNigeria
+  // picks its regular route (direct-refund for API sends)
+  const route = gateway || env('BULKSMSNIGERIA_GATEWAY');
+  if (route) body.gateway = route;
   if (reference) body.customer_reference = reference;
   const cb = callbackUrl('bulksmsnigeria');
   if (cb) body.callback_url = cb;

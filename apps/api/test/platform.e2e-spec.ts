@@ -556,8 +556,15 @@ describe('Rumfa Console (e2e)', () => {
     await http.put(api('/platform/providers')).set(as(st.access)).send({ sms: ['vtpass'], topups: ['vtpass'] }).expect(400);
     await http.put(api('/platform/providers')).set(as(st.access)).send({ sms: [], topups: ['vtpass'] }).expect(400);
     await http.put(api('/platform/providers')).set(as(st.access)).send({ sms: ['bulksmsnigeria', 'bulksmsnigeria'], topups: ['vtpass'] }).expect(400);
+    await http.put(api('/platform/providers')).set(as(st.access)).send({ ...order, smsNight: { mode: 'gateway', gateway: '' } }).expect(400);
+    await http.put(api('/platform/providers')).set(as(st.access)).send({ ...order, smsNight: { mode: 'next', from: '25:00', to: '08:00' } }).expect(400);
+    expect(g.smsNight).toEqual({ mode: 'next', gateway: '', from: '19:45', to: '08:00', mtnOnly: false });
+    g = (await http.put(api('/platform/providers')).set(as(st.access)).send({ ...order, smsNight: { mode: 'gateway', gateway: 'direct-corporate', from: '19:30', to: '08:00', mtnOnly: true } }).expect(200)).body;
+    expect(g.smsNight).toEqual({ mode: 'gateway', gateway: 'direct-corporate', from: '19:30', to: '08:00', mtnOnly: true });
+    // Saving the order alone keeps the night rule
     g = (await http.put(api('/platform/providers')).set(as(st.access)).send(order).expect(200)).body;
     expect(g.order).toEqual(order);
+    expect(g.smsNight.mode).toBe('gateway');
     expect(g.updatedBy).toBe('Test Staff');
     expect((await ds.query(`select count(*)::int n from public.platform_audit where action = 'providers.order'`))[0].n).toBeGreaterThan(0);
     await http.post(api('/platform/providers/test-sms')).set(as(st.access)).send({ phone: 'not a phone' }).expect(400);

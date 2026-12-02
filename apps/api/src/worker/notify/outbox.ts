@@ -5,7 +5,7 @@
 import { createSign } from 'node:crypto';
 import { workerConfig as config } from '../config';
 import { log, one, q } from '../context';
-import { africasTalkingSms, bulkSmsNigeriaSend, providerOrder, VendorError } from '../../common/vendors';
+import { africasTalkingSms, bulkSmsNigeriaSend, providerOrder, smsNight, smsRoute, VendorError } from '../../common/vendors';
 
 interface OutboxRow {
   id: number; tenant_id: string | null; channel: 'push' | 'sms' | 'whatsapp'; to_volunteer: string | null;
@@ -89,7 +89,7 @@ async function sendPush(volunteerId: string, msg: { title: string; body: string 
 }
 
 export interface SmsSent { provider: string; ref: string | null; cost: number | null }
-const SMS_SENDERS: Record<string, (to: string, text: string, reference?: string) => Promise<{ ref: string | null; cost: number | null }>> = {
+const SMS_SENDERS: Record<string, (to: string, text: string, reference?: string, gateway?: string) => Promise<{ ref: string | null; cost: number | null }>> = {
   bulksmsnigeria: bulkSmsNigeriaSend,
   africastalking: (to, text) => africasTalkingSms(to, text),
 };
@@ -102,8 +102,9 @@ export async function sendSms(to: string, text: string, reference?: string): Pro
   const order = await providerOrder(q, 'sms');
   if (!order.length) throw new Error('No SMS provider is set up (Rumfa Console → Providers)');
   const errors: string[] = [];
-  for (const provider of order) {
-    try { return { provider, ...(await SMS_SENDERS[provider](to, text, reference)) }; }
+  // At night: BulkSMSNigeria's night route, or the next provider first (Console → Providers)
+  for (const { provider, gateway } of smsRoute(order, await smsNight(q), to)) {
+    try { return { provider, ...(await SMS_SENDERS[provider](to, text, reference, gateway)) }; }
     catch (e) {
       errors.push((e as Error).message);
       // Not known whether it went (no answer): don't send it again through another provider

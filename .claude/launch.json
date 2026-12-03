@@ -35,6 +35,15 @@
       "port": 3000
     },
     {
+      "name": "api-local",
+      "runtimeExecutable": "bash",
+      "runtimeArgs": [
+        "-c",
+        "cd apps/api && DATABASE_URL= DB_HOST=localhost DB_SSL=false SUPABASE_URL= SUPABASE_SERVICE_ROLE_KEY= DB_NAME=rumfa_dev DB_USER=$USER DB_PASSWORD= OTP_MODE=fixed FIXED_OTP=246810 STORAGE_DRIVER=local STORAGE_DIR=$TMPDIR/rumfa-dev-storage WEBHOOK_KEY=dev-webhook-key-long-enough-x CORS_ORIGINS=* env $(grep ^LIVEKIT_ .env | xargs) PORT=3001 node dist-local/main"
+      ],
+      "port": 3001
+    },
+    {
       "name": "dashboard-dev",
       "runtimeExecutable": "npm",
       "runtimeArgs": [

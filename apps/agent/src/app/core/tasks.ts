@@ -7,7 +7,7 @@ export type Outcome = 'sorted' | 'not_sorted' | 'false_alarm';
 type Person = { id: string; full_name: string; phone: string; role: string; area_code: string };
 
 export interface FieldTask {
-  id: string; kind: 'room' | 'not_checked_in' | 'team_report' | 'direct'; task_type: TaskType; title: string; body: string | null;
+  id: string; kind: 'room' | 'not_checked_in' | 'team_report' | 'direct' | 'group'; task_type: TaskType; title: string; body: string | null;
   priority: 'urgent' | 'high' | 'normal';
   status: TaskStatus; pu_code: string | null; pu_name: string | null; pu_lat: number | null; pu_lng: number | null;
   case_id: string | null; case_status: string | null; created_at: string; seen_at: string | null; started_at: string | null;

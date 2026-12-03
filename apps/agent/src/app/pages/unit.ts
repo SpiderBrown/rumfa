@@ -60,7 +60,7 @@ const ITEM = Object.fromEntries(UNIT_FIGURE_ITEMS.map((i) => [i.key, i]));
     @for (k of tasks.open(); track k.id) {
       <button class="card roomtask" (click)="openTask(k.id)">
         <span class="ico blue"><ion-icon [name]="taskIcon(k)" /></span>
-        <span class="rt"><small>{{ t(k.kind === 'direct' ? 'Task from your coordinator' : 'Task from the room') }}@if (!k.seen_at) { · <b class="new">{{ t('New') }}</b> }</small><b>{{ k.title }}</b></span>
+        <span class="rt"><small>{{ t(k.kind === 'direct' ? 'Task from your coordinator' : k.kind === 'group' ? 'Task for your team' : 'Task from the room') }}@if (!k.seen_at) { · <b class="new">{{ t('New') }}</b> }</small><b>{{ k.title }}</b></span>
         <ion-icon name="chevron-forward" />
       </button>
     }

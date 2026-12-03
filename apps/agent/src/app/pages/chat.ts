@@ -10,6 +10,12 @@ import { takePhoto } from '../core/photo';
 import { Ui } from '../core/ui';
 import { Calls, type Callee } from '../core/calls';
 
+interface PollCard { id: string; question: string; options: string[]; multi: boolean; closed: boolean; counts: number[]; voters: number; mine: number[];
+  answers?: { name: string; choices: number[] }[] }
+interface TaskCard { id: string; title: string; body: string | null; type: string; total: number; done: number; started: number; percent: number;
+  mine: { taskId: string; status: string; progress: number | null } | null;
+  people?: { name: string; status: string; progress: number | null; note: string | null }[] }
+const STEPS = [25, 50, 75, 100];
 interface LogEntry { icon: string; tone: string; text: string; sub: string | null; link: string[] | null }
 const REQ: Record<string, string> = { waiting: 'waiting', calling: 'being called', no_answer: 'no answer', escalated: 'passed up', done: 'done', cancelled: 'cancelled' };
 
@@ -31,9 +37,52 @@ const REQ: Record<string, string> = { waiting: 'waiting', calling: 'being called
     <!-- Messages, and in a direct chat the calls, call requests and reports (coordinators) in the same timeline -->
     @for (r of rows(); track r.key) {
       @if (r.m; as m) {
-        <div class="msg" [class.mine]="m.sender_id === me">
+        <div class="msg" [class.mine]="m.sender_id === me" [class.card]="(m.kind === 'poll' && polls()[m.id]) || (m.kind === 'task' && tasks()[m.id])">
           @if (m.sender_id !== me) { <div class="who">{{ names()[m.sender_id] ?? '' }}</div> }
-          @if (m.media_path && m.kind === 'voice') {
+          @if (m.kind === 'poll' && polls()[m.id]; as p) {
+            <!-- A poll from whoever leads the team: tap an answer (tap again to change it) -->
+            <div class="card-h"><ion-icon name="stats-chart" /> {{ t('Poll') }}@if (p.closed) { · {{ t('closed') }} }</div>
+            <b class="q">{{ p.question }}</b>
+            @if (p.multi && !p.closed) { <small class="hint">{{ t('You can choose more than one') }}</small> }
+            @for (o of p.options; track $index; let i = $index) {
+              <button class="opt" [class.chosen]="p.mine.includes(i)" [disabled]="p.closed || busy()" (click)="vote(p, i)">
+                <span class="bar" [style.width.%]="p.voters ? (p.counts[i] * 100 / p.voters) : 0"></span>
+                <span class="ol">@if (p.mine.includes(i)) { <ion-icon name="checkmark-circle" /> } {{ o }}</span><span class="oc">{{ p.counts[i] }}</span>
+              </button>
+            }
+            <small class="hint">{{ p.voters }} {{ t(p.voters === 1 ? 'answer' : 'answers') }}</small>
+            @if (p.answers) {
+              <div class="lead-row">
+                <button class="lnk" (click)="toggle(p.id)">{{ t(open()[p.id] ? 'Hide who answered' : 'See who answered') }}</button>
+                @if (!p.closed) { <button class="lnk" (click)="closePoll(p)">{{ t('Close poll') }}</button> }
+              </div>
+              @if (open()[p.id]) { @for (a of p.answers; track a.name) { <small class="who-line">{{ a.name }}: {{ answerText(p, a.choices) }}</small> } }
+            }
+          } @else if (m.kind === 'task' && tasks()[m.id]; as k) {
+            <!-- A task for the whole team: everyone says how far they are -->
+            <div class="card-h"><ion-icon name="clipboard" /> {{ t('Team task') }}</div>
+            <b class="q">{{ k.title }}</b>
+            @if (k.body) { <div class="tb">{{ k.body }}</div> }
+            <div class="prog"><span [style.width.%]="k.percent"></span></div>
+            <small class="hint">{{ k.percent }}% · {{ k.done }} {{ t('of') }} {{ k.total }} {{ t('done') }}@if (k.started) { · {{ k.started }} {{ t('started') }} }</small>
+            @if (k.mine; as my) {
+              <div class="steps">
+                <span class="sl">{{ t('Me') }}:</span>
+                @for (s of steps; track s) {
+                  <button [class.on]="(my.progress ?? 0) >= s" [disabled]="busy()" (click)="setProgress(k, s)">{{ s === 100 ? t('Done') : s + '%' }}</button>
+                }
+              </div>
+              <button class="lnk" (click)="openTask(my.taskId)">{{ t('Open the task') }}</button>
+            }
+            @if (k.people) {
+              <button class="lnk" (click)="toggle(k.id)">{{ t(open()[k.id] ? 'Hide the team' : 'See each person') }}</button>
+              @if (open()[k.id]) {
+                @for (x of k.people; track x.name) {
+                  <small class="who-line">{{ x.name }}: {{ x.status === 'done' ? t('Done') : x.progress ? x.progress + '%' : t('Not started') }}@if (x.note) { · “{{ x.note }}” }</small>
+                }
+              }
+            }
+          } @else if (m.media_path && m.kind === 'voice') {
             <!-- A voice note (e.g. a voice message from the coordinator or the room): tap to play -->
             <button class="media voice" (click)="play(m)" [attr.aria-label]="t('Play voice message')">
               <ion-icon [name]="playing() === m.id ? 'stop-circle' : 'play-circle'" /><span>{{ m.body || t('Voice message') }}</span></button>
@@ -54,8 +103,36 @@ const REQ: Record<string, string> = { waiting: 'waiting', calling: 'being called
       <div class="msg mine queued">{{ q.payload['body'] }}<div class="when">{{ q.status === 'sending' ? t('sending…') : q.status === 'sent' ? t('sent') : t('waiting to send') }}</div></div>
     }
   </ion-content>
-  <ion-footer><ion-toolbar>
-    <ion-buttons slot="start"><ion-button (click)="photo()"><ion-icon slot="icon-only" name="camera" /></ion-button></ion-buttons>
+  <ion-footer>
+    @if (composing(); as c) {
+      <!-- The team's leader: ask a poll or give everyone a task -->
+      <div class="compose">
+        <div class="tabs">
+          <button [class.on]="c === 'poll'" (click)="composing.set('poll')"><ion-icon name="stats-chart" /> {{ t('Poll') }}</button>
+          <button [class.on]="c === 'task'" (click)="composing.set('task')"><ion-icon name="clipboard" /> {{ t('Team task') }}</button>
+          <span class="sp"></span><button class="x" (click)="composing.set(null)" [attr.aria-label]="t('Cancel')"><ion-icon name="close" /></button>
+        </div>
+        @if (c === 'poll') {
+          <input [(ngModel)]="pq" [placeholder]="t('Question')" maxlength="300" />
+          @for (o of po; track $index; let i = $index) {
+            <div class="orow"><input [(ngModel)]="po[i]" [placeholder]="t('Answer') + ' ' + (i + 1)" maxlength="100" />
+              @if (po.length > 2) { <button class="x" (click)="po.splice(i, 1)" [attr.aria-label]="t('Remove')"><ion-icon name="close" /></button> }</div>
+          }
+          @if (po.length < 8) { <button class="lnk" (click)="po.push('')">+ {{ t('Add an answer') }}</button> }
+          <label class="chk"><input type="checkbox" [(ngModel)]="pm" /> {{ t('Allow more than one answer') }}</label>
+          <button class="go" [disabled]="busy()" (click)="sendPoll()">{{ t('Ask the team') }}</button>
+        } @else {
+          <input [(ngModel)]="kt" [placeholder]="t('What should everyone do?')" maxlength="120" />
+          <textarea [(ngModel)]="kb" [placeholder]="t('Details (optional)')" rows="2" maxlength="1000"></textarea>
+          <small class="hint">{{ t('Everyone in the team below you gets it on their Tasks tab and says how far they are.') }}</small>
+          <button class="go" [disabled]="busy()" (click)="sendTask()">{{ t('Give the team this task') }}</button>
+        }
+      </div>
+    }
+    <ion-toolbar>
+    <ion-buttons slot="start">
+      @if (lead()) { <ion-button (click)="composing.set(composing() ? null : 'poll')" [attr.aria-label]="t('Poll or team task')"><ion-icon slot="icon-only" name="add-circle" /></ion-button> }
+      <ion-button (click)="photo()"><ion-icon slot="icon-only" name="camera" /></ion-button></ion-buttons>
     <ion-input [(ngModel)]="draft" placeholder="Message" (keyup.enter)="send()" aria-label="Message" />
     <ion-buttons slot="end"><ion-button (click)="send()" [disabled]="!draft.trim()"><ion-icon slot="icon-only" name="send" /></ion-button></ion-buttons>
   </ion-toolbar></ion-footer>`,
@@ -73,6 +150,33 @@ const REQ: Record<string, string> = { waiting: 'waiting', calling: 'being called
     .log > ion-icon { font-size: 20px; flex: none; } .log span { flex: 1; min-width: 0; } .log b { display: block; font-size: 14px; }
     .log small { display: block; color: var(--r-muted); font-size: 12px; } .log .lt { flex: none; } .log .go { font-size: 16px; color: var(--r-muted); }
     .log.green > ion-icon { color: #16a34a; } .log.red > ion-icon { color: var(--r-urgent); } .log.blue > ion-icon { color: var(--r-blue); }
+    .msg.card { max-width: 92%; width: 92%; background: #fff; color: var(--r-ink); border-color: var(--r-line); }
+    .msg.card .when { color: var(--ion-color-medium); }
+    .card-h { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 700; color: var(--r-muted); text-transform: uppercase; letter-spacing: .03em; }
+    .q { display: block; margin: 4px 0 6px; font-size: 15.5px; } .tb { font-size: 14px; margin-bottom: 6px; white-space: pre-line; }
+    .hint { display: block; color: var(--r-muted); font-size: 12px; margin: 4px 0; }
+    .opt { position: relative; display: flex; align-items: center; width: 100%; margin: 5px 0; padding: 10px 12px; border: 1px solid var(--r-line);
+      border-radius: 12px; background: #fff; font: inherit; font-size: 14.5px; color: var(--r-ink); overflow: hidden; text-align: left; }
+    .opt.chosen { border-color: var(--r-accent); font-weight: 700; }
+    .opt .bar { position: absolute; left: 0; top: 0; bottom: 0; background: rgba(15, 118, 110, .12); }
+    .opt .ol { position: relative; flex: 1; display: flex; align-items: center; gap: 6px; } .opt .oc { position: relative; font-weight: 700; }
+    .opt ion-icon { color: var(--r-accent); font-size: 18px; }
+    .prog { height: 8px; border-radius: 99px; background: #eef1f4; overflow: hidden; margin: 6px 0 2px; }
+    .prog span { display: block; height: 100%; background: #16a34a; border-radius: 99px; }
+    .steps { display: flex; align-items: center; gap: 6px; margin: 8px 0 4px; flex-wrap: wrap; } .steps .sl { font-size: 13px; font-weight: 700; }
+    .steps button { border: 1px solid var(--r-line); background: #fff; border-radius: 99px; padding: 6px 11px; font: inherit; font-size: 13px; font-weight: 700; color: var(--r-ink); }
+    .steps button.on { background: #16a34a; border-color: #16a34a; color: #fff; }
+    .lnk { border: 0; background: none; padding: 4px 0; font: inherit; font-size: 13px; font-weight: 700; color: var(--r-accent); margin-right: 14px; }
+    .lead-row { display: flex; flex-wrap: wrap; } .who-line { display: block; font-size: 13px; color: var(--r-ink-2); padding: 2px 0; }
+    .compose { padding: 10px 12px; border-top: 1px solid var(--r-line); background: #fff; display: flex; flex-direction: column; gap: 8px; }
+    .compose .tabs { display: flex; gap: 6px; align-items: center; } .compose .sp { flex: 1; }
+    .compose .tabs button { display: flex; align-items: center; gap: 5px; border: 1px solid var(--r-line); background: #fff; border-radius: 99px; padding: 6px 12px; font: inherit; font-size: 13px; font-weight: 700; color: var(--r-ink); }
+    .compose .tabs button.on { background: var(--r-accent); border-color: var(--r-accent); color: #fff; }
+    .compose input:not([type=checkbox]), .compose textarea { width: 100%; box-sizing: border-box; padding: 10px 12px; border: 1px solid var(--r-line); border-radius: 12px; font: inherit; font-size: 15px; }
+    .compose .orow { display: flex; gap: 6px; align-items: center; }
+    .compose .x { border: 0; background: none; font-size: 20px; color: var(--r-muted); display: grid; place-items: center; padding: 4px; }
+    .compose .chk { display: flex; align-items: center; gap: 8px; font-size: 14px; }
+    .compose .go { border: 0; border-radius: 14px; padding: 12px; background: var(--r-accent); color: #fff; font: inherit; font-weight: 800; font-size: 15px; }
     .log.orange > ion-icon { color: var(--r-high); } .log.red { border-color: #f5b5b0; background: #fff7f6; }`,
 })
 export default class ChatPage implements OnDestroy {
@@ -106,6 +210,15 @@ export default class ChatPage implements OnDestroy {
     ...this.logs().map((l, i) => ({ key: 'l' + i, at: l.at, m: null, e: l.e })),
   ].sort((a, b) => a.at.localeCompare(b.at)));
   draft = '';
+  /** Team chats: whether I lead it, and the poll and team task cards */
+  lead = signal(false);
+  polls = signal<Record<string, PollCard>>({});
+  tasks = signal<Record<string, TaskCard>>({});
+  open = signal<Record<string, boolean>>({});
+  busy = signal(false);
+  composing = signal<'poll' | 'task' | null>(null);
+  readonly steps = STEPS;
+  pq = ''; po: string[] = ['', '']; pm = false; kt = ''; kb = '';
   private stopLive: () => void = () => undefined;
   private sentTimer: any;
   private unfollow: () => void = () => undefined;
@@ -148,12 +261,16 @@ export default class ChatPage implements OnDestroy {
   }
 
   async load(id: string) {
-    const d = await this.api.get<{ channel: any; messages: any[]; person: any; calls: any[]; requests: any[] }>(`/channels/${id}`).catch(() => null);
+    const d = await this.api.get<{ channel: any; messages: any[]; person: any; calls: any[]; requests: any[]; lead?: boolean;
+      polls?: Record<string, PollCard>; tasks?: Record<string, TaskCard> }>(`/channels/${id}`).catch(() => null);
     if (!d) return;
     // Same naming as the conversation list: the place, problem or person first, code last
     this.name.set(channelTitle(d.channel, this.t));
     this.sub.set(channelSubtitle(d.channel, this.t));
     this.messages.set(d.messages);
+    this.lead.set(!!d.lead);
+    this.polls.set(d.polls ?? {});
+    this.tasks.set(d.tasks ?? {});
     if (d.channel.kind === 'direct') {
       const other: string | null = d.person?.id ?? null;
       if (other && this.api.isCoordinator()) this.other.set(other);
@@ -191,6 +308,54 @@ export default class ChatPage implements OnDestroy {
     }
     this.logs.set(out);
   }
+  toggle(id: string) { this.open.update((o) => ({ ...o, [id]: !o[id] })); }
+  answerText(p: PollCard, choices: number[]) { return choices.map((i) => p.options[i]).join(', '); }
+  openTask(id: string) { void this.router.navigate(['/task', id]); }
+
+  /** Answer a poll: one answer replaces the last; with several allowed, tapping adds or removes */
+  async vote(p: PollCard, i: number) {
+    const choices = p.multi ? (p.mine.includes(i) ? p.mine.filter((x) => x !== i) : [...p.mine, i]) : [i];
+    if (!choices.length) return;
+    await this.busyRun(async () => {
+      const card = await this.api.post<PollCard>(`/channels/${this.id()}/polls/${p.id}/vote`, { choices });
+      this.polls.update((all) => Object.fromEntries(Object.entries(all).map(([k, v]) => [k, v.id === p.id ? card : v])));
+    });
+  }
+  async closePoll(p: PollCard) {
+    if (!(await this.ui.confirm('Close poll?', 'No more answers after this.', 'Close'))) return;
+    await this.busyRun(async () => { await this.api.post(`/channels/${this.id()}/polls/${p.id}/close`, {}); await this.load(this.id()); });
+  }
+  async setProgress(k: TaskCard, percent: number) {
+    const my = k.mine!;
+    // Tapping the step you are on goes one back (a mistaken tap is easy to undo)
+    const value = (my.progress ?? 0) === percent ? STEPS[STEPS.indexOf(percent) - 1] ?? 0 : percent;
+    await this.busyRun(async () => { await this.api.post(`/tasks/${my.taskId}/progress`, { percent: value }); await this.load(this.id()); });
+  }
+  async sendPoll() {
+    const question = this.pq.trim(), options = this.po.map((o) => o.trim()).filter(Boolean);
+    if (question.length < 2 || options.length < 2) { await this.ui.error('Write the question and at least two answers'); return; }
+    await this.busyRun(async () => {
+      await this.api.post(`/channels/${this.id()}/polls`, { question, options, multi: this.pm, clientId: crypto.randomUUID() });
+      this.pq = ''; this.po = ['', '']; this.pm = false; this.composing.set(null);
+      await this.load(this.id());
+    });
+  }
+  async sendTask() {
+    const title = this.kt.trim();
+    if (title.length < 2) { await this.ui.error('Write what everyone should do'); return; }
+    await this.busyRun(async () => {
+      await this.api.post(`/channels/${this.id()}/tasks`, { title, body: this.kb.trim() || undefined, clientId: crypto.randomUUID() });
+      this.kt = ''; this.kb = ''; this.composing.set(null);
+      await this.load(this.id());
+    });
+  }
+  /** Polls and team tasks need the internet (the answers are counted as they come) */
+  private async busyRun(fn: () => Promise<void>) {
+    if (!this.outbox.online()) { await this.ui.error('No internet. Try again when you have signal.'); return; }
+    this.busy.set(true);
+    try { await fn(); } catch (e) { await this.ui.error(e); } finally { this.busy.set(false); }
+  }
+
   openLog(link: string[] | null) { if (link) void this.router.navigate(link); }
   duration(s: number) { return s < 60 ? `${s}s` : `${Math.floor(s / 60)} min${s % 60 ? ` ${s % 60}s` : ''}`; }
 

@@ -10,6 +10,7 @@ import { CALL_MODES, type CallMode, requireCallMode } from '../common/tenant-set
 import { AppCallsService } from './app-calls.service';
 import { describeChannels } from './channel-labels';
 import { MessageAlerts } from './message-alerts';
+import { chatCards, leadsChannel } from './chat-tools';
 
 class MessageDto {
   @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(4000) body?: string;
@@ -84,7 +85,11 @@ export class MessagesController {
              from public.callback_requests r left join public.volunteers h on h.id = r.assigned_to
             where r.tenant_id = $1 and r.requester_id = $2 order by r.created_at desc limit 20`, [u.tid, other]);
       }
-      return { channel: { ...channel, ...(await describeChannels(this.db, u.mid, [id])).get(id) }, messages: messages.reverse(), person, calls, requests };
+      // Team chats: whether the caller leads it (may ask polls, give the team a task), and the cards for those messages
+      const lead = ['state', 'lga', 'ward'].includes(channel.kind) && await leadsChannel(this.db, id, u.mid);
+      const cards = await chatCards(this.db, u.mid, lead, messages.filter((m: any) => m.kind === 'poll' || m.kind === 'task').map((m: any) => m.id));
+      return { channel: { ...channel, ...(await describeChannels(this.db, u.mid, [id])).get(id) }, messages: messages.reverse(), person, calls, requests,
+        lead, polls: cards.polls, tasks: cards.tasks };
     });
   }
 

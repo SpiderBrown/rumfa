@@ -20,6 +20,7 @@ import { TeamController } from './team.controller';
 import { TasksController } from './tasks.controller';
 import { MediaController } from './media.controller';
 import { MessagesController } from './messages.controller';
+import { ChatToolsController } from './chat-tools';
 import { PeopleController } from './people.controller';
 import { ResultsController } from './results.controller';
 import { SettingsController } from './settings.controller';
@@ -28,7 +29,7 @@ import { WebhooksController } from '../webhooks/webhooks.controller';
 @Module({
   controllers: [AnnouncementsController, SearchController, GeotagsController, 
     ContextController, PeopleController, CasesController, FieldController, ResultsController, CallbacksController,
-    ContactsController, MessagesController, ShiftsController, TopupsController, VoiceController, MediaController,
+    ContactsController, MessagesController, ChatToolsController, ShiftsController, TopupsController, VoiceController, MediaController,
     LiveViewController, CallsController, SettingsController, MapController, TeamController, TasksController, LiveCountsController, CheckinsController, UnitFiguresController, WebhooksController,
   ],
   providers: [AppCallsService, MessageAlerts],

@@ -880,6 +880,85 @@ describe('API endpoints and webhooks (e2e)', () => {
     await ds.query(`update public.cases set status = 'closed', closed_at = now() where id = $1`, [id]);
     expect((await http.get(api('/channels/area')).set(as(AGENT3)).expect(200)).body.map((x: any) => x.kind).sort()).toEqual(['lga', 'state', 'ward']);
   });
+  it('team chats: coordinators above the ward make no short-coded chats, so agents see one chat per level', async () => {
+    const lga = (await http.get(api('/channels/area')).set(as(LGA)).expect(200)).body;
+    expect(lga.map((c: any) => `${c.kind} ${c.area_code}`).sort()).toEqual(['lga 19-28', 'state 19']);
+    // A state coordinator (area "19") makes no "LGA 19" or "Ward 19"
+    await ds.query(`update public.volunteers set level = 'state', area_code = '19' where id = $1`, [LGA]);
+    try {
+      expect((await http.get(api('/channels/area')).set(as(LGA)).expect(200)).body.map((c: any) => `${c.kind} ${c.area_code}`)).toEqual(['state 19']);
+    } finally {
+      await ds.query(`update public.volunteers set level = 'lga', area_code = '19-28' where id = $1`, [LGA]);
+    }
+    const agent = (await http.get(api('/channels/area')).set(as(AGENT3)).expect(200)).body;
+    expect(agent.map((c: any) => `${c.kind} ${c.area_code}`).sort()).toEqual(['lga 19-28', 'state 19', 'ward 19-28-02']);
+    await expect(ds.query(`insert into public.channels (tenant_id, kind, area_code, name) values ($1, 'ward', '19-28', 'Ward 19-28')`, [T_A]))
+      .rejects.toThrow(/channels_area_code_fits/);
+  });
+  it('team chats: the leader asks polls and gives the team a task; members answer and say how far they are', async () => {
+    const chats = (await http.get(api('/channels/area')).set(as(WARD)).expect(200)).body;
+    const ward = chats.find((c: any) => c.kind === 'ward').id, state = chats.find((c: any) => c.kind === 'state').id;
+    const poll = { question: 'Are your units open?', options: ['Yes', 'Not yet', 'No materials'] };
+
+    // Only whoever leads the chat: not an agent, not a ward coordinator in the state chat
+    await http.post(api(`/channels/${ward}/polls`)).set(as(AGENT3)).send({ ...poll, clientId: uuid() }).expect(403);
+    await http.post(api(`/channels/${state}/polls`)).set(as(WARD)).send({ ...poll, clientId: uuid() }).expect(403);
+    await http.post(api(`/channels/${ward}/polls`)).set(as(WARD)).send({ question: 'Same?', options: ['Yes', 'yes'], clientId: uuid() }).expect(400);
+    const clientId = uuid();
+    const m = (await http.post(api(`/channels/${ward}/polls`)).set(as(WARD)).send({ ...poll, clientId }).expect(201)).body;
+    expect(m).toMatchObject({ kind: 'poll', body: '📊 Are your units open?' });
+    expect((await http.post(api(`/channels/${ward}/polls`)).set(as(WARD)).send({ ...poll, clientId }).expect(201)).body.id).toBe(m.id); // resent: once
+
+    let view = (await http.get(api(`/channels/${ward}`)).set(as(AGENT3)).expect(200)).body;
+    expect(view.lead).toBe(false);
+    const pollId = view.polls[m.id].id;
+    await http.post(api(`/channels/${ward}/polls/${pollId}/vote`)).set(as(AGENT3)).send({ choices: [1] }).expect(200);
+    await http.post(api(`/channels/${ward}/polls/${pollId}/vote`)).set(as(AGENT4)).send({ choices: [0] }).expect(200);
+    await http.post(api(`/channels/${ward}/polls/${pollId}/vote`)).set(as(AGENT3)).send({ choices: [0, 1] }).expect(400); // one answer only
+    const card = (await http.post(api(`/channels/${ward}/polls/${pollId}/vote`)).set(as(AGENT3)).send({ choices: [0] }).expect(200)).body; // changed
+    expect(card).toMatchObject({ counts: [2, 0, 0], voters: 2, mine: [0] });
+    expect(card.answers).toBeUndefined(); // who answered what: the leader only
+    view = (await http.get(api(`/channels/${ward}`)).set(as(WARD)).expect(200)).body;
+    expect(view.lead).toBe(true);
+    expect(view.polls[m.id].answers.map((a: any) => a.name).sort()).toEqual(['Agent 003', 'Agent 004']);
+    await http.post(api(`/channels/${ward}/polls/${pollId}/close`)).set(as(AGENT3)).expect(403);
+    await http.post(api(`/channels/${ward}/polls/${pollId}/close`)).set(as(WARD)).expect(200);
+    await http.post(api(`/channels/${ward}/polls/${pollId}/vote`)).set(as(AGENT4)).send({ choices: [1] }).expect(400);
+    await http.post(api(`/channels/${ward}/polls/${pollId}/vote`)).set(as('adminB')).send({ choices: [1] }).expect(404); // another client
+
+    // A task for the whole ward: each agent gets their own, on their Tasks tab
+    const tm = (await http.post(api(`/channels/${ward}/tasks`)).set(as(WARD)).send({ title: 'Send a photo of the queue', clientId: uuid() }).expect(201)).body;
+    expect(tm.kind).toBe('task');
+    const mine = (await http.get(api('/tasks/mine')).set(as(AGENT3)).expect(200)).body.find((t: any) => t.title === 'Send a photo of the queue');
+    expect(mine).toMatchObject({ kind: 'group', task_type: 'simple', status: 'open' });
+    view = (await http.get(api(`/channels/${ward}`)).set(as(AGENT3)).expect(200)).body;
+    const total = view.tasks[tm.id].total;
+    expect(total).toBeGreaterThanOrEqual(2);
+    expect(view.tasks[tm.id]).toMatchObject({ done: 0, percent: 0, mine: { taskId: mine.id, status: 'open' } });
+    expect(view.tasks[tm.id].people).toBeUndefined();
+
+    await http.post(api(`/tasks/${mine.id}/progress`)).set(as(AGENT3)).send({ percent: 30 }).expect(400);
+    await http.post(api(`/tasks/${mine.id}/progress`)).set(as(AGENT4)).send({ percent: 50 }).expect(404); // not theirs
+    await http.post(api(`/tasks/${mine.id}/progress`)).set(as(AGENT3)).send({ percent: 50, note: 'Queue is long' }).expect(200);
+    view = (await http.get(api(`/channels/${ward}`)).set(as(WARD)).expect(200)).body;
+    expect(view.tasks[tm.id]).toMatchObject({ done: 0, started: 1, percent: Math.round(50 / total) });
+    expect(view.tasks[tm.id].people.find((p: any) => p.name === 'Agent 003')).toMatchObject({ status: 'started', progress: 50, note: 'Queue is long' });
+    const done = (await http.post(api(`/tasks/${mine.id}/progress`)).set(as(AGENT3)).send({ percent: 100 }).expect(200)).body;
+    expect(done).toMatchObject({ status: 'done', progress: 100 });
+    view = (await http.get(api(`/channels/${ward}`)).set(as(AGENT3)).expect(200)).body;
+    expect(view.tasks[tm.id]).toMatchObject({ done: 1, percent: Math.round(100 / total), mine: { status: 'done', progress: 100 } });
+
+    // Not in a case or direct chat
+    const direct = (await http.post(api('/channels/direct')).set(as(WARD)).send({ otherId: AGENT3 }).expect(201)).body.channelId;
+    await http.post(api(`/channels/${direct}/tasks`)).set(as(WARD)).send({ title: 'Something', clientId: uuid() }).expect(400);
+    // The LGA coordinator leads the LGA chat: its tasks go to the ward coordinators
+    const lgaChat = (await http.get(api('/channels/area')).set(as(LGA)).expect(200)).body.find((c: any) => c.kind === 'lga').id;
+    const lm = (await http.post(api(`/channels/${lgaChat}/tasks`)).set(as(LGA)).send({ title: 'Confirm your agents are in place', clientId: uuid() }).expect(201)).body;
+    const parts = (await http.get(api(`/channels/${lgaChat}`)).set(as(LGA)).expect(200)).body.tasks[lm.id].people.map((p: any) => p.name);
+    const [{ names }] = await ds.query(`select array_agg(full_name order by full_name) as names from public.volunteers
+      where tenant_id = $1 and role = 'coordinator' and level = 'ward' and area_code like '19-28%' and status = 'active'`, [T_A]);
+    expect(parts.sort()).toEqual(names);
+  });
   it('shifts and auto-assign are optional: without shifts a queue is everyone whose role fits; without auto-assign cases wait', async () => {
     const setStaffing = (v: object) => ds.query(`update public.tenants set settings = jsonb_set(settings, '{rules}', $2::jsonb) where id = $1`, [T_A, JSON.stringify({ staffing: v })]);
     await ds.query(`insert into public.staff_status (volunteer_id, tenant_id, status) values ($1, $3, 'available'), ($2, $3, 'available')

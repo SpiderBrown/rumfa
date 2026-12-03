@@ -14,6 +14,7 @@ export const TASK_KIND: Record<string, { label: string; icon: string; tone: stri
   not_checked_in: { label: 'Not checked in', icon: 'person-remove', tone: 'orange' },
   team_report: { label: 'Reported by the team', icon: 'warning', tone: 'red' },
   direct: { label: 'From your coordinator', icon: 'person', tone: 'blue' },
+  group: { label: 'For the whole team', icon: 'people', tone: 'blue' },
 };
 
 /**
@@ -113,8 +114,8 @@ export default class TasksPage {
   isCoordinator = this.api.isCoordinator();
   /** State, LGA and ward coordinators give tasks to the level just below them */
   canGive = this.isCoordinator && ['state', 'lga', 'ward'].includes(this.api.me()?.level ?? '');
-  custom = computed(() => this.tasks.open().filter((k) => k.kind === 'room' || k.kind === 'direct'));
-  auto = computed(() => this.tasks.open().filter((k) => k.kind !== 'room' && k.kind !== 'direct'));
+  custom = computed(() => this.tasks.open().filter((k) => k.kind === 'room' || k.kind === 'direct' || k.kind === 'group'));
+  auto = computed(() => this.tasks.open().filter((k) => k.kind !== 'room' && k.kind !== 'direct' && k.kind !== 'group'));
   sent = signal<FieldTask[]>([]);
   sentOpen = computed(() => this.sent().filter((k) => k.status !== 'done' && k.status !== 'cleared').length);
   private stop = this.api.onChange(() => { if (this.canGive) void this.loadSent(); }, ['field_tasks']);

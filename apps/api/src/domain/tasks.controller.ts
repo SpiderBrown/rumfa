@@ -13,6 +13,7 @@ import { elections } from '../common/fn';
 import { metres } from '../shared';
 import { ROOM } from './roles';
 import { TASK_TYPES } from '../common/rules';
+import { touchChannel } from './chat-tools';
 export { TASK_TYPES };
 
 const TYPE_TEXT: Record<string, string> = { go_there: 'Go there', phone_call: 'Phone call', check_report: 'Check and report', simple: 'Simple task' };
@@ -34,6 +35,10 @@ class StatusDto {
   @ApiPropertyOptional({ description: 'Where I am (when arriving)' }) @IsOptional() @IsNumber() @Min(-90) @Max(90) lat?: number;
   @ApiPropertyOptional() @IsOptional() @IsNumber() @Min(-180) @Max(180) lng?: number;
 }
+class ProgressDto {
+  @ApiProperty({ enum: [0, 25, 50, 75, 100], description: 'How far, in %: 100 is done' }) @IsIn([0, 25, 50, 75, 100]) percent: number;
+  @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(1000) note?: string;
+}
 class NoteDto { @ApiProperty() @IsString() @Length(1, 1000) body: string; }
 class TypeDto { @ApiProperty({ enum: TASK_TYPES }) @IsIn(TASK_TYPES as unknown as string[]) type: string; }
 class TryDto {
@@ -52,7 +57,8 @@ class NewTaskDto {
 
 const COLS = `t.id, t.kind, t.task_type, t.title, t.body, t.priority, t.status, t.pu_code, t.case_id, t.created_at, t.seen_at, t.started_at,
   t.on_way_at, t.arrived_at, t.done_at, t.cleared_at, t.cleared_reason, t.assignee_id, t.created_by, t.tries, t.missed, t.last_try_at,
-  t.arrived_distance_m, t.outcome,
+  t.arrived_distance_m, t.outcome, t.group_task_id, t.progress,
+  (select g.channel_id from public.group_tasks g where g.id = t.group_task_id) as group_channel_id,
   pu.name as pu_name, pu.lat as pu_lat, pu.lng as pu_lng,
   case when a.id is null then null else json_build_object('id', a.id, 'full_name', a.full_name, 'phone', a.phone, 'role', a.role, 'area_code', a.area_code) end as about,
   (select v.full_name from public.volunteers v where v.id = t.created_by) as created_by_name,
@@ -168,6 +174,7 @@ export class TasksController {
               started_at = case when $2 in ('on_way', 'arrived', 'done') then coalesce(started_at, now()) else started_at end,
               arrived_lat = coalesce($3, arrived_lat), arrived_lng = coalesce($4, arrived_lng), arrived_distance_m = coalesce($5, arrived_distance_m),
               outcome = case when $2 = 'done' then $6 when $2 = 'open' then null else outcome end,
+              progress = case when $2 = 'done' then 100 when $2 = 'open' then null when progress = 100 then null else progress end,
               cleared_at = null, cleared_reason = null where id = $1`,
       [id, d.status, here?.lat ?? null, here?.lng ?? null, dist, d.outcome ?? null]);
     const label = d.status === 'started' ? STARTED_TEXT[t.task_type] ?? 'Started'
@@ -176,6 +183,28 @@ export class TasksController {
     const text = `${label}${where}${d.outcome ? `: ${OUTCOME_TEXT[d.outcome]}` : ''}${d.note?.trim() ? `${d.outcome ? '. ' : ': '}${d.note.trim()}` : ''}`;
     await this.note(u, id, text, 'status');
     await this.toCase(u, t, `Task: ${text}`, { task_id: id, status: d.status, outcome: d.outcome ?? null, distance_m: dist });
+    if (t.group_channel_id) await touchChannel(this.db, u.tid, t.group_channel_id);
+    return this.one(u, id);
+  }
+
+  @Post(':id/progress') @HttpCode(200) @Roles('coordinator', 'agent', 'volunteer')
+  @ApiOperation({ summary: 'How far I am with it: 0, 25, 50, 75 or 100 % (100 is done). A team task shows everyone\'s progress in the chat' })
+  async progress(@CurrentUser() u: AuthUser, @Param('id', ParseUUIDPipe) id: string, @Body() d: ProgressDto) {
+    const t = await this.find(u, id);
+    if (t.assignee_id !== u.mid) throw new ForbiddenException('Not your task');
+    if (t.status === 'cleared') throw new BadRequestException('This task was taken back');
+    const done = d.percent === 100;
+    await this.db.system(
+      `update public.field_tasks set progress = $2, seen_at = coalesce(seen_at, now()),
+              status = case when $3 then 'done' when $2 = 0 then 'open' else 'started' end,
+              started_at = case when $2 > 0 then coalesce(started_at, now()) else started_at end,
+              done_at = case when $3 then coalesce(done_at, now()) else null end
+        where id = $1`, [id, d.percent, done]);
+    const text = `${done ? 'Done' : `${d.percent}% done`}${d.note?.trim() ? `: ${d.note.trim()}` : ''}`;
+    await this.note(u, id, text, 'status');
+    if (d.note?.trim()) await this.note(u, id, d.note.trim(), 'note');
+    await this.toCase(u, t, `Task: ${text}`, { task_id: id, progress: d.percent });
+    if (t.group_channel_id) await touchChannel(this.db, u.tid, t.group_channel_id);
     return this.one(u, id);
   }
 

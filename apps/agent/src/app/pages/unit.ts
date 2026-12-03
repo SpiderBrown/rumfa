@@ -133,18 +133,12 @@ const ITEM = Object.fromEntries(UNIT_FIGURE_ITEMS.map((i) => [i.key, i]));
                   @case ('accreditation') {
                     <div class="task" [class.ok]="figs.accreditationUpdates().length">
                       <span class="lbl"><span class="item">{{ t('Item') }} 2</span> {{ t('Accredited so far') }}</span>
-                      <!-- Type the number, or nudge it with the buttons -->
-                      <div class="stepper">
-                        <button (click)="step(-10)" [attr.aria-label]="t('Minus 10')">−10</button>
-                        <button (click)="step(-1)" [attr.aria-label]="t('Minus 1')"><ion-icon name="remove" /></button>
-                        <input type="number" inputmode="numeric" min="0" [ngModel]="draft['acc']" (ngModelChange)="setDraft('acc', $event)"
-                          [placeholder]="placeholder('accredited') || '0'" [attr.aria-label]="t('Accredited so far')" />
-                        <button (click)="step(1)" [attr.aria-label]="t('Plus 1')"><ion-icon name="add" /></button>
-                        <button (click)="step(10)" [attr.aria-label]="t('Plus 10')">+10</button>
-                      </div>
-                      @if (latest().registered) { <div class="sub center">{{ t('of') }} {{ latest().registered }} {{ t('on register') }} · {{ pct((draft['acc'] ?? latest().accredited ?? 0) / latest().registered!) }}</div> }
-                      @for (w of draftWarnings('accreditation', ['accredited']); track w.flag) { <p class="warn">⚠ {{ w.message }}</p> }
-                      <ion-button expand="block" (click)="sendFigures('accreditation', ['accredited'])" [disabled]="draft['acc'] == null">{{ t('Send update') }}</ion-button>
+                      <!-- Counting happens on its own screen (like the live count), so nothing else here can be pressed by mistake -->
+                      @if (latest().accredited != null) {
+                        <div class="acc-now"><b>{{ latest().accredited }}</b>
+                          @if (latest().registered) { <span>{{ t('of') }} {{ latest().registered }} {{ t('on register') }} · {{ pct(latest().accredited! / latest().registered!) }}</span> }</div>
+                      }
+                      <ion-button expand="block" routerLink="/accredited"><ion-icon slot="start" name="people" />{{ t('Count accredited voters') }}</ion-button>
                       <div class="sub">{{ t('Send as often as you can. The final number is sent at the close of poll.') }}</div>
                       @if (figs.accreditationUpdates().length) {
                         <div class="hist">
@@ -274,10 +268,7 @@ const ITEM = Object.fromEntries(UNIT_FIGURE_ITEMS.map((i) => [i.key, i]));
     .field input { width: 100%; font-size: 22px; padding: 12px 14px; border: 1.5px solid #d5dae1; border-radius: 14px; background: #fff; }
     input:focus { outline: none; border-color: var(--r-accent); box-shadow: 0 0 0 3px rgba(15,118,110,.15); }
     .warn { color: #b45309; font-size: 14px; margin: 6px 0; } .hint { color: var(--ion-color-medium); font-size: 13px; margin: 0 0 6px; }
-    .stepper { display: grid; grid-template-columns: 52px 52px 1fr 52px 52px; gap: 6px; margin: 8px 0; }
-    .stepper button { height: 58px; border-radius: 14px; border: 1.5px solid #d5dae1; background: #fff; font: inherit; font-size: 16px; font-weight: 800; color: var(--r-accent); }
-    .stepper button ion-icon { font-size: 24px; } .stepper button:active { background: var(--r-accent-soft); }
-    .stepper input { min-width: 0; height: 58px; box-sizing: border-box; text-align: center; font-size: 28px; font-weight: 800; border: 2px solid var(--r-accent); border-radius: 14px; background: #fff; }
+    .acc-now { display: flex; align-items: baseline; gap: 8px; margin: 6px 0 8px; } .acc-now b { font-size: 30px; } .acc-now span { color: var(--r-muted); font-size: 13px; }
     .center { text-align: center; }
     .hist { margin-top: 10px; font-size: 14px; } .hist div { display: flex; gap: 10px; align-items: baseline; padding: 4px 0; border-bottom: 1px solid #e5e7eb; }
     .hist b { min-width: 48px; } .foot { margin: 16px 16px 96px; }
@@ -436,8 +427,6 @@ export default class UnitPage {
     this.rev.update((x) => x + 1);
     await this.ui.toast(this.outbox.online() ? 'Sent to the situation room' : 'Saved on phone. It will send when there is signal.');
   }
-  /** The +/- buttons start from the last number sent, so the agent only nudges it */
-  step(by: number) { const cur = this.draft['acc'] ?? this.latest().accredited ?? 0; this.setDraft('acc', Math.max(0, cur + by)); }
   accreditationLog() { return [...this.figs.accreditationUpdates()].reverse(); }
 
   // ---- summaries on the stage headers ----

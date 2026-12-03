@@ -48,6 +48,7 @@ export const routes: Routes = [
   { path: 'result', canActivate: [ready, checkedIn], loadComponent: () => import('./pages/result').then((m) => m.default) },
   { path: 'irev-check', canActivate: [ready], loadComponent: () => import('./pages/irev-check').then((m) => m.default) },
   { path: 'count', canActivate: [ready, checkedIn], loadComponent: () => import('./pages/count').then((m) => m.default) },
+  { path: 'accredited', canActivate: [ready, checkedIn], loadComponent: () => import('./pages/accredited').then((m) => m.default) },
   { path: 'callback', canActivate: [ready], loadComponent: () => import('./pages/callback').then((m) => m.default) },
   { path: 'chat/:id', canActivate: [ready], loadComponent: () => import('./pages/chat').then((m) => m.default) },
   { path: 'coord/team', canActivate: [ready], loadComponent: () => import('./pages/coord-team').then((m) => m.default) },

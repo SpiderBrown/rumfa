@@ -46,6 +46,8 @@ export function tipFor(a: MapArea, layer: MapLayer): string {
   return `<b>${esc(a.name)}</b><br>${esc(line)}` + (a.approx ? '<br><i>Rough place: no outline or location yet</i>' : '');
 }
 
+const NAMES_KEY = 'rumfa.map.names';
+
 export class AreaMap {
   private map: L.Map;
   private layer = L.layerGroup();
@@ -61,9 +63,36 @@ export class AreaMap {
     this.map.attributionControl.addAttribution('Boundaries: OCHA (CC BY-IGO), GRID3');
     this.map.fitBounds(NIGERIA);
     this.layer.addTo(this.map);
-    this.labels.addTo(this.map);
+    if (this.showNames) this.labels.addTo(this.map);
     this.map.on('zoomend', () => this.drawLabels());
+    this.addNamesButton();
     addLabelStyle();
+  }
+
+  /** Names on or off (a button on the map; the choice is remembered for every map) */
+  private showNames = (() => { try { return localStorage.getItem(NAMES_KEY) !== 'off'; } catch { return true; } })();
+  private addNamesButton() {
+    const Btn = L.Control.extend({
+      onAdd: () => {
+        const b = L.DomUtil.create('button', 'rumfa-names-btn');
+        b.type = 'button';
+        const paint = () => {
+          b.textContent = this.showNames ? 'Hide names' : 'Show names';
+          b.setAttribute('aria-pressed', String(this.showNames));
+          b.title = this.showNames ? 'Hide the names of states, LGAs, wards and units' : 'Show the names of states, LGAs, wards and units';
+        };
+        paint();
+        L.DomEvent.disableClickPropagation(b);
+        L.DomEvent.on(b, 'click', () => {
+          this.showNames = !this.showNames;
+          try { localStorage.setItem(NAMES_KEY, this.showNames ? 'on' : 'off'); } catch { /* private mode */ }
+          if (this.showNames) { this.labels.addTo(this.map); this.drawLabels(); } else this.labels.remove();
+          paint();
+        });
+        return b;
+      },
+    });
+    new Btn({ position: 'topright' }).addTo(this.map);
   }
 
   private drawLabels() {
@@ -142,7 +171,10 @@ function addLabelStyle() {
   st.textContent = `.rumfa-label { pointer-events: none; }
     .rumfa-label span { position: absolute; transform: translate(-50%, -50%); white-space: nowrap; font: 700 12px/1.2 system-ui, sans-serif;
       color: #111827; text-shadow: 0 0 3px #fff, 0 0 3px #fff, 0 0 3px #fff, 0 0 2px #fff; letter-spacing: .01em; }
-    .rumfa-label.unit span { font-weight: 600; font-size: 11px; transform: translate(-50%, 9px); color: #1f2937; }`;
+    .rumfa-label.unit span { font-weight: 600; font-size: 11px; transform: translate(-50%, 9px); color: #1f2937; }
+    .rumfa-names-btn { background: #fff; border: 2px solid rgba(0,0,0,.2); border-radius: 6px; padding: 5px 10px; font: 600 12px system-ui, sans-serif;
+      color: #1f2937; cursor: pointer; background-clip: padding-box; }
+    .rumfa-names-btn:hover { background: #f4f4f5; } .rumfa-names-btn:focus-visible { outline: 2px solid #0f766e; }`;
   document.head.appendChild(st);
 }
 

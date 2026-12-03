@@ -758,7 +758,7 @@ describe('API endpoints and webhooks (e2e)', () => {
     const vb = (await http.post(api('/incidents')).set(as(AGENT3)).send({ pu: '19-28-02-003', category: 'vote_buying', clientId: uuid() }).expect(200)).body.case_id;
     const [c1] = await ds.query(`select c.severity, q.kind, round(extract(epoch from c.due_at - c.created_at) / 60) as resolve
       from public.cases c join public.queues q on q.id = c.queue_id where c.id = $1`, [vb]);
-    expect(c1).toEqual({ severity: 'high', kind: 'state', resolve: '17' });
+    expect(c1).toEqual({ severity: 'high', kind: 'national', resolve: '17' }); // the client's general desk (it covers the country)
 
     // Medium with "stay": past its deadline it stays put, supervisors are told once
     const ml = (await http.post(api('/incidents')).set(as(AGENT4)).send({ pu: '19-28-02-004', category: 'materials_late', clientId: uuid() }).expect(200)).body.case_id;
@@ -850,6 +850,7 @@ describe('API endpoints and webhooks (e2e)', () => {
 
   it('the seat caps the hierarchy: a governor\'s cases move up only to the state room; an LGA chairman has no state chat', async () => {
     await ds.query(`update public.tenants set seat = 'governorship', seat_area = '19' where id = $1`, [T_A]);
+    await ds.query(`select app.fold_room_desks($1)`, [T_A]); // its desk follows the seat, as a seat change does
     const [lvl] = await ds.query(`select app.seat_level($1) as level, (select kind from public.queues where id = app.top_queue($1, '19-28-02-003')) as top`, [T_A]);
     expect(lvl).toEqual({ level: 'state', top: 'state' });
     expect((await http.get(api('/settings')).set(as(ADMIN)).expect(200)).body.hierarchy).toMatchObject({ level: 'state', seat: 'governorship', topRoom: expect.any(String) });
@@ -873,10 +874,12 @@ describe('API endpoints and webhooks (e2e)', () => {
 
     // LGA chairman: team chats stop at the LGA
     await ds.query(`update public.tenants set seat = 'chairman', seat_area = '19-28' where id = $1`, [T_A]);
+    await ds.query(`select app.fold_room_desks($1)`, [T_A]); // its desk follows the seat, as a seat change does
     const kinds = (await http.get(api('/channels/area')).set(as(AGENT3)).expect(200)).body.map((x: any) => x.kind).sort();
     expect(kinds).toEqual(['lga', 'ward']);
 
     await ds.query(`update public.tenants set seat = null, seat_area = null where id = $1`, [T_A]);
+    await ds.query(`select app.fold_room_desks($1)`, [T_A]); // its desk follows the seat, as a seat change does
     await ds.query(`update public.cases set status = 'closed', closed_at = now() where id = $1`, [id]);
     expect((await http.get(api('/channels/area')).set(as(AGENT3)).expect(200)).body.map((x: any) => x.kind).sort()).toEqual(['lga', 'state', 'ward']);
   });
@@ -959,22 +962,87 @@ describe('API endpoints and webhooks (e2e)', () => {
       where tenant_id = $1 and role = 'coordinator' and level = 'ward' and area_code like '19-28%' and status = 'active'`, [T_A]);
     expect(parts.sort()).toEqual(names);
   });
+  it('rooms by level: an LGA room answers first when it is signed in; the state sees it as local, takes it or gets it when sent up', async () => {
+    const LGA_OP = 'd0000000-0000-4000-8000-000000000001', OTHER_LGA_OP = 'd0000000-0000-4000-8000-000000000002';
+    await ds.query(`update public.tenants set seat = 'governorship', seat_area = '19', settings = jsonb_set(settings, '{rules}', '{"staffing":{"useShifts":false,"autoAssign":false}}') where id = $1`, [T_A]);
+    await ds.query(`select app.fold_room_desks($1)`, [T_A]); // its desk follows the seat, as a seat change does
+    await ds.query(`insert into public.volunteers (id, tenant_id, full_name, phone, role, level, area_code, status) values
+      ($2, $1, 'LGA Room Op', '+2348000000801', 'operator', 'lga', '19-28', 'active'),
+      ($3, $1, 'Other LGA Op', '+2348000000802', 'operator', 'lga', '19-29', 'active')`, [T_A, LGA_OP, OTHER_LGA_OP]);
+    await ds.query(`insert into public.staff_status (volunteer_id, tenant_id, status) values ($2, $1, 'available'), ($3, $1, 'available')
+      on conflict (volunteer_id) do update set status = 'available'`, [T_A, LGA_OP, OTHER_LGA_OP]);
+    tok[LGA_OP] = await sessionFor(app, LGA_OP);
+    tok[OTHER_LGA_OP] = await sessionFor(app, OTHER_LGA_OP);
+    const report = async (category: string) => (await http.post(api('/incidents')).set(as(AGENT3)).send({ pu: '19-28-02-003', category, clientId: uuid() }).expect(200)).body.case_id;
+    const scopeFor = async (who: string, id: string) => (await http.get(api('/cases')).set(as(who)).expect(200)).body.find((c: any) => c.id === id)?.scope ?? null;
+    const level = async (id: string) => (await ds.query(`select room_level from public.cases where id = $1`, [id]))[0].room_level;
+    const ids: string[] = [];
+    // (start clean: earlier tests leave cases at this unit that new reports would join or reopen)
+    await ds.query(`update public.cases set status = case when status = 'merged' then status else 'closed' end, closed_at = now() - interval '1 day',
+      resolved_at = case when resolved_at is null then null else now() - interval '1 day' end where tenant_id = $1 and area_code = '19-28-02-003'`, [T_A]);
+    try {
+      // The LGA room is signed in: it answers first; the state sees it as being handled locally; other LGAs don't see it
+      const a = await report('bvas_failure'); ids.push(a);
+      expect(await level(a)).toBe('lga');
+      expect(await scopeFor(LGA_OP, a)).toBe('ours');
+      expect(await scopeFor(OP_HA, a)).toBe('local');
+      expect(await scopeFor(OTHER_LGA_OP, a)).toBeNull();
+      const waiting = async (who: string) => (await http.get(api('/queues/counts')).set(as(who)).expect(200)).body.reduce((n: number, q: any) => n + q.waiting, 0);
+      expect(await waiting(LGA_OP)).toBeGreaterThanOrEqual(1);
+      await http.post(api(`/cases/${a}/escalate`)).set(as(OTHER_LGA_OP)).send({ text: 'Not mine' }).expect(400);
+      // Auto-assign picks someone in the LGA room first
+      const [{ q }] = await ds.query(`select queue_id as q from public.cases where id = $1`, [a]);
+      await ds.query(`update public.tenants set settings = jsonb_set(settings, '{rules}', '{"staffing":{"useShifts":false}}') where id = $1`, [T_A]);
+      expect((await ds.query(`select app.pick_operator($1, '{}', '19-28-02-003', 'lga') as id`, [q]))[0].id).toBe(LGA_OP);
+      await ds.query(`update public.tenants set settings = jsonb_set(settings, '{rules}', '{"staffing":{"useShifts":false,"autoAssign":false}}') where id = $1`, [T_A]);
+
+      // Sent up by hand: the state's now; the LGA room still sees it, as sent up
+      await http.post(api(`/cases/${a}/escalate`)).set(as(LGA_OP)).send({ text: 'Needs the state' }).expect(204);
+      expect(await level(a)).toBe('state');
+      expect(await scopeFor(LGA_OP, a)).toBe('up');
+      expect(await scopeFor(OP_HA, a)).toBe('ours');
+
+      // Out of time: up to the state by itself
+      const b = await report('materials_late'); ids.push(b);
+      expect(await level(b)).toBe('lga');
+      await ds.query(`update public.cases set due_at = now() - interval '1 minute' where id = $1`, [b]);
+      await ds.query(`select app.tick_cases()`);
+      expect(await level(b)).toBe('state');
+
+      // Taken by someone in the state room: theirs
+      const c = await report('voters_turned_away'); ids.push(c);
+      await ds.query(`select app.assign_case($1, $2, $2, 'Taking it')`, [c, OP_HA]);
+      expect(await level(c)).toBe('state');
+
+      // The LGA room signed out: new cases go straight to the state, no waiting
+      await ds.query(`update public.staff_status set status = 'offline' where volunteer_id = $1`, [LGA_OP]);
+      const d = await report('other'); ids.push(d);
+      expect(await level(d)).toBe('state');
+    } finally {
+      // (closed long enough ago that the next tests' reports open new cases, not reopen these)
+      await ds.query(`update public.cases set status = 'closed', closed_at = now() - interval '1 day', resolved_at = null where id = any($1)`, [ids]);
+      await ds.query(`update public.staff_status set status = 'offline' where volunteer_id in ($1, $2)`, [LGA_OP, OTHER_LGA_OP]);
+      await ds.query(`update public.volunteers set status = 'removed' where id in ($1, $2)`, [LGA_OP, OTHER_LGA_OP]);
+      await ds.query(`update public.tenants set seat = null, seat_area = null, settings = settings - 'rules' where id = $1`, [T_A]);
+      await ds.query(`select app.fold_room_desks($1)`, [T_A]); // its desk follows the seat, as a seat change does
+    }
+  });
   it('shifts and auto-assign are optional: without shifts a queue is everyone whose role fits; without auto-assign cases wait', async () => {
     const setStaffing = (v: object) => ds.query(`update public.tenants set settings = jsonb_set(settings, '{rules}', $2::jsonb) where id = $1`, [T_A, JSON.stringify({ staffing: v })]);
     await ds.query(`insert into public.staff_status (volunteer_id, tenant_id, status) values ($1, $3, 'available'), ($2, $3, 'available')
                     on conflict (volunteer_id) do update set status = 'available'`, [OP_EN, OP_HA, T_A]);
     await ds.query(`update public.shifts set ends_at = starts_at + interval '1 second' where tenant_id = $1 and now() between starts_at and ends_at`, [T_A]);
 
-    // No shifts: an operator covering Kano gets a Kano room case (both speak the reporter's English)
+    // No shifts: an operator covering Kano gets a Kano case (both speak the reporter's English)
     await setStaffing({ useShifts: false, autoAssign: true });
     const a = (await http.post(api('/incidents')).set(as(AGENT4)).send({ pu: '19-28-02-004', category: 'bvas_failure', clientId: uuid() }).expect(200)).body.case_id;
     const [ca] = await ds.query(`select assigned_to, q.kind from public.cases c join public.queues q on q.id = c.queue_id where c.id = $1`, [a]);
-    expect(ca.kind).toBe('state');
+    expect(ca.kind).toBe('national'); // the client's general desk
     expect([OP_EN, OP_HA]).toContain(ca.assigned_to);
     const staff = (await http.get(api('/people/room-staff')).set(as(SUP)).expect(200)).body;
     const en = staff.find((x: any) => x.id === OP_EN);
     expect(en.on_shift).toBe(false);
-    expect(en.queues.length).toBeGreaterThan(0);          // the Kano room and the helpdesk, by role
+    expect(en.queues.length).toBeGreaterThan(0);          // the general desk and the helpdesk, by role
 
     // No auto-assign: the case waits; the operator takes it with Take next (no queue: across their own queues)
     await setStaffing({ useShifts: false, autoAssign: false });

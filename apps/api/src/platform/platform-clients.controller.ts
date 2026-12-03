@@ -200,7 +200,7 @@ export class PlatformClientsController {
       }
 
       // Situation room desks: one room for the area, plus security, legal and the agents' helpdesk
-      await this.roomDesk(q, tid, seat.area, d.seatArea);
+      await this.roomDesk(q, tid);
       await q(`insert into public.queues (tenant_id, kind, state_code, name) values
                  ($1, 'security', null, 'Security desk'), ($1, 'legal', null, 'Legal desk'), ($1, 'helpdesk', null, 'Agent helpdesk')`, [tid]);
 
@@ -268,7 +268,7 @@ export class PlatformClientsController {
 
   @Post(':id/seat')
   @Platform('owner', 'staff')
-  @ApiOperation({ summary: 'Change the seat: the client\'s area follows, admins move to it, a room desk is added. Without confirm, only shows what would change' })
+  @ApiOperation({ summary: 'Change the seat: the client\'s area follows, admins move to it, its room desk follows. Without confirm, only shows what would change' })
   async changeSeat(@CurrentStaff() s: PlatformUser, @Param('id', ParseUUIDPipe) id: string, @Body() d: SeatDto) {
     const seat = seatInfo(d.seat)!;
     if (!seat.ready) throw new BadRequestException(`${seat.label} needs constituencies, which are not loaded yet`);
@@ -300,7 +300,7 @@ export class PlatformClientsController {
       await q(`update public.tenants set seat = $2, seat_area = $3 where id = $1`, [id, d.seat, d.seatArea]);
       await q(`delete from public.tenant_coverage where tenant_id = $1`, [id]);
       for (const [level, code] of cover) await q(`insert into public.tenant_coverage values ($1, $2, $3)`, [id, level, code]);
-      await this.roomDesk(q, id, seat.area, d.seatArea);
+      await this.roomDesk(q, id);
       if (admins.length) {
         await q(`update public.volunteers set level = $2, area_code = $3 where id = any($1)`, [admins.map((a) => a.id), where.level, where.area]);
       }
@@ -377,16 +377,12 @@ export class PlatformClientsController {
     return { cover, districtLgas };
   }
 
-  /** The seat's situation room desk (the national room, or the state's room), if the client has none yet. */
-  private async roomDesk(q: Q, tid: string, areaKind: string, area: string) {
-    if (areaKind === 'national') {
-      // (no state code, so the unique key does not catch a second one: check first)
-      await q(`insert into public.queues (tenant_id, kind, state_code, name) select $1, 'national', null, 'National room'
-                where not exists (select 1 from public.queues where tenant_id = $1 and kind = 'national')`, [tid]);
-      return;
-    }
-    const [st] = await q(`select name from public.states where code = $1`, [area.slice(0, 2)]);
-    await q(`insert into public.queues (tenant_id, kind, state_code, name) values ($1, 'state', $2, $3) on conflict do nothing`, [tid, area.slice(0, 2), `${st.name} room`]);
+  /**
+   * The client's one general desk, named after the seat (National room, Kano room, Kano South room …). On a seat
+   * change the old desk becomes the new one (its cases and shifts go with it): no second desk (see app.fold_room_desks).
+   */
+  private async roomDesk(q: Q, tid: string) {
+    await q(`select app.fold_room_desks($1)`, [tid]);
   }
 
   private async addAdmin(q: Q, tid: string, fullName: string, email: string, rawPhone: string, where: { level: string; area: string }) {

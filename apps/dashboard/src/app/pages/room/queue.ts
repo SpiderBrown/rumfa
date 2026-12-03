@@ -17,6 +17,8 @@ export interface CaseRow {
   report_count: number; reporter_count: number; alert_count?: number; assigned_to: string | null; queue_id: string; created_at: string;
   ack_due_at: string | null; due_at: string | null; escalation_level: number; incident_group_id: string | null; updated_at?: string;
   reporter?: { name: string; role: string } | null; photos?: number; thumb?: Record<string, unknown> | null;
+  /** Which room answers for it now, and for me: ours, a room below has it (local), or sent to a room above (up) */
+  room_level?: 'lga' | 'state' | 'national' | null; scope?: Scope | null;
 }
 interface QueueCount { queue_id: string; name: string; kind: string; waiting: number; assigned: number; overdue: number; critical: number }
 
@@ -26,6 +28,8 @@ const KIND = QUEUE_KIND;
 const OTHER = OTHER_QUEUE;
 const CLOSED = ['resolved', 'closed', 'merged'];
 type View = 'open' | 'urgent' | 'mine' | 'untaken' | 'resolved';
+type Scope = 'ours' | 'local' | 'up';
+const ROOM_NAME: Record<string, string> = { lga: 'LGA room', state: 'state room', national: 'National room' };
 
 /**
  * The situation room: queues by kind of case across the top, the cases grouped by queue on the left (or on a
@@ -81,6 +85,34 @@ type View = 'open' | 'urgent' | 'mine' | 'untaken' | 'resolved';
     <div class="body" [class.none]="!id()">
       <!-- Left: the cases -->
       <section class="list" aria-label="Cases">
+        @if (scopeTabs().length > 1 || openCases().length || areaFixed().state) {
+          <!-- Rooms at more than one level: what is ours to do, what a room below is handling (we can still take it),
+               and what we sent up. One list, filtered by place: no extra queues. A room's own state (and LGA) is
+               already chosen and can't be changed -->
+          <div class="levels">
+            @if (scopeTabs().length > 1) {
+              <div class="r-seg" role="tablist" aria-label="Which room">
+                @for (s of scopeTabs(); track s.id) {
+                  <button role="tab" [class.on]="scope() === s.id" [attr.aria-selected]="scope() === s.id" (click)="scope.set(s.id)" [matTooltip]="s.hint">
+                    {{ s.label }} <b>{{ s.n }}</b></button>
+                }
+              </div>
+            }
+            <select class="place" [disabled]="!!areaFixed().state" (change)="pickState($any($event.target).value)" aria-label="State">
+              @if (!areaFixed().state) { <option value="">All states</option> }
+              @for (o of stateOptions(); track o.code) { <option [value]="o.code" [selected]="o.code === selState()">{{ o.name }}@if (o.n) { ({{ o.n }}) }</option> }
+            </select>
+            <select class="place" [disabled]="!!areaFixed().lga" (change)="pickLga($any($event.target).value)" aria-label="LGA">
+              @if (!areaFixed().lga) { <option value="">All LGAs</option> }
+              @for (o of lgaOptions(); track o.code) { <option [value]="o.code" [selected]="o.code === selLga()">{{ o.name }}@if (o.n) { ({{ o.n }}) }</option> }
+            </select>
+            <select class="place" [disabled]="!!areaFixed().ward || !selLga()" (change)="fWard.set($any($event.target).value || null)"
+              aria-label="Ward" [matTooltip]="selLga() ? '' : 'Choose an LGA first'">
+              @if (!areaFixed().ward) { <option value="" [selected]="!selWard()">All wards</option> }
+              @for (o of wardOptions(); track o.code) { <option [value]="o.code" [selected]="o.code === selWard()">{{ o.name }}@if (o.n) { ({{ o.n }}) }</option> }
+            </select>
+          </div>
+        }
         <div class="tools">
           <div class="filters" role="tablist" aria-label="Which cases">
             @for (t of tabs; track t.id) {
@@ -124,6 +156,8 @@ type View = 'open' | 'urgent' | 'mine' | 'untaken' | 'resolved';
                   <span class="c-foot sm">
                     <span class="due" [class]="dueClass(c)"><mat-icon aria-hidden="true">timer</mat-icon>{{ dueText(c) }}</span>
                     <span class="c-owner">{{ owner(c) }}</span>
+                    @if (c.scope === 'local') { <span class="lvl" matTooltip="A room below is handling it; you can still take it">With {{ roomName(c.room_level) }}</span> }
+                    @if (c.scope === 'up') { <span class="lvl up" matTooltip="Sent up: the room above answers for it now">Sent to {{ roomName(c.room_level) }}</span> }
                     @if (c.photos) { <span class="muted ph"><mat-icon aria-hidden="true">photo_camera</mat-icon>{{ c.photos }}</span> }
                     <span class="muted ago">{{ c.created_at | ago }}</span>
                   </span>
@@ -155,6 +189,12 @@ type View = 'open' | 'urgent' | 'mine' | 'untaken' | 'resolved';
     .room { display: flex; flex-direction: column; gap: 16px; max-width: 1600px; }
     .head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 12px; }
     h1 { margin: 0; font-size: 26px; font-weight: 800; letter-spacing: -.01em; }
+    .levels { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
+    .levels .r-seg button b { margin-left: 4px; }
+    select.place { padding: 7px 9px; border: 1px solid var(--r-line); border-radius: 8px; font: inherit; font-size: 13.5px; background: #fff; max-width: 220px; }
+    select.place:disabled { background: #f3f4f6; color: var(--r-ink-2); }
+    .lvl { font-size: 11.5px; font-weight: 700; padding: 1px 7px; border-radius: 99px; background: #eef2ff; color: #3730a3; white-space: nowrap; }
+    .lvl.up { background: #fff4e5; color: #8a4b00; }
     .eyebrow { margin: 0 0 4px; font-size: 13px; font-weight: 600; color: var(--r-muted); }
     .filters { display: flex; flex-wrap: wrap; gap: 6px; }
     .fchip { border: 1px solid var(--r-line); background: #fff; border-radius: 999px; padding: 5px 11px; font: inherit; font-size: 12.5px; font-weight: 600; color: var(--r-ink-2); cursor: pointer; }
@@ -240,20 +280,75 @@ export class QueuePage implements OnDestroy {
   resolvedCases = signal<CaseRow[]>([]);
   roomStaff = signal<{ id: string; full_name: string; status: string; on_shift: boolean; queues?: string[] }[]>([]);
   queueFilter = signal<string | null>(null);
+  /** Rooms at more than one level: ours / handled locally / sent up, and an LGA filter for the rooms above */
+  scope = signal<Scope>('ours');
+  /** Place filters: state, LGA, ward. The room's own area is fixed (a state room: its state; an LGA room: its LGA too) */
+  fState = signal<string | null>(null);
+  fLga = signal<string | null>(null);
+  fWard = signal<string | null>(null);
+  areaFixed = computed(() => {
+    const a = this.api.me()?.area_code ?? 'NG';
+    const part = (n: number) => (a !== 'NG' && a.length >= n ? a.slice(0, n) : null);
+    return { state: part(2), lga: part(5), ward: part(8) };
+  });
+  selState = computed(() => this.areaFixed().state ?? this.fState());
+  selLga = computed(() => this.areaFixed().lga ?? this.fLga());
+  selWard = computed(() => this.areaFixed().ward ?? this.fWard());
+  pickState(v: string) { this.fState.set(v || null); this.fLga.set(null); this.fWard.set(null); }
+  pickLga(v: string) { this.fLga.set(v || null); this.fWard.set(null); }
+  private inArea = (c: CaseRow) => {
+    const pick = this.selWard() ?? this.selLga() ?? this.selState();
+    return !pick || (c.pu_code ?? c.area_code).startsWith(pick);
+  };
+  /** Names for the codes in the filters (fetched once each) */
+  private names = signal<Record<string, string>>({});
+  private options(len: number, within: string | null) {
+    const by = new Map<string, number>();
+    for (const c of this.openCases()) {
+      const code = (c.pu_code ?? c.area_code);
+      if (code.length < len || (within && !code.startsWith(within))) continue;
+      by.set(code.slice(0, len), (by.get(code.slice(0, len)) ?? 0) + 1);
+    }
+    const fixed = len === 2 ? this.areaFixed().state : len === 5 ? this.areaFixed().lga : this.areaFixed().ward;
+    if (fixed && !by.has(fixed)) by.set(fixed, 0);
+    const names = this.names();
+    return [...by.entries()].map(([code, n]) => ({ code, n, name: names[code] ? names[code] + (len === 5 ? ' LGA' : '') : code }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }
+  stateOptions = computed(() => this.options(2, null));
+  lgaOptions = computed(() => this.options(5, this.selState()));
+  wardOptions = computed(() => this.selLga() ? this.options(8, this.selLga()) : []);
+  private scoped = computed(() => this.openCases().filter((c) => (c.scope ?? 'ours') === this.scope() && this.inArea(c)));
+  scopeTabs = computed(() => {
+    const n = (s: Scope) => this.openCases().filter((c) => (c.scope ?? 'ours') === s && this.inArea(c)).length;
+    const tabs = [
+      { id: 'ours' as Scope, label: 'Needs us', hint: 'Cases our room answers for', n: n('ours') },
+      { id: 'local' as Scope, label: 'Handled locally', hint: 'A room below has these. Take one if they need help', n: n('local') },
+      { id: 'up' as Scope, label: 'Sent up', hint: 'Cases from our area that a room above answers for now', n: n('up') },
+    ];
+    return tabs.filter((t) => t.id === 'ours' || t.n > 0 || t.id === this.scope());
+  });
+  /** "the LGA room", or the client's top room by its desk's name ("National room", "Kano room", "Kano South room") */
+  private desk = computed(() => this.queues().find((q) => q.kind === 'national' || q.kind === 'state') ?? null);
+  roomName(l: string | null | undefined) {
+    const d = this.desk();
+    if (d && l && l !== 'lga' && (d.kind === 'state' || l === 'national')) return d.name;
+    return 'the ' + (ROOM_NAME[l ?? ''] ?? 'room');
+  }
   cases = computed(() => {
     const me = this.api.me()?.id, v = this.view();
-    if (v === 'resolved') return this.resolvedCases();
-    return this.openCases().filter((c) => v === 'open' || (v === 'urgent' && c.severity === 'critical') || (v === 'mine' && c.assigned_to === me)
+    if (v === 'resolved') return this.resolvedCases().filter(this.inArea);
+    return this.scoped().filter((c) => v === 'open' || (v === 'urgent' && c.severity === 'critical') || (v === 'mine' && c.assigned_to === me)
       || (v === 'untaken' && !c.assigned_to));
   });
   countOf(v: View) {
-    const me = this.api.me()?.id, all = this.openCases();
+    const me = this.api.me()?.id, all = this.scoped();
     switch (v) {
       case 'open': return all.length;
       case 'urgent': return all.filter((c) => c.severity === 'critical').length;
       case 'mine': return all.filter((c) => c.assigned_to === me).length;
       case 'untaken': return all.filter((c) => !c.assigned_to).length;
-      default: return this.resolvedCases().length;
+      default: return this.resolvedCases().filter(this.inArea).length;
     }
   }
   onShiftLine = computed(() => {
@@ -317,6 +412,17 @@ export class QueuePage implements OnDestroy {
   constructor() {
     void this.load();
     void this.loadCounts();
+    // Names for the place filters: the codes of open cases and the room's own area, fetched once each
+    effect(() => {
+      const f = this.areaFixed(), have = this.names();
+      const codes = new Set<string>([f.state, f.lga, f.ward].filter((x): x is string => !!x));
+      for (const c of this.openCases()) { const k = c.pu_code ?? c.area_code; for (const n of [2, 5, 8]) if (k.length >= n) codes.add(k.slice(0, n)); }
+      const missing = [...codes].filter((k) => !(k in have));
+      if (!missing.length) return;
+      void this.api.get<Record<string, string>>('/map/names', { codes: missing.join(',') }).then((r) => {
+        this.names.update((n) => ({ ...n, ...Object.fromEntries(missing.map((k) => [k, r[k] ?? ''])) }));
+      }).catch(() => undefined);
+    });
     void this.api.get<any[]>('/people/room-staff').then((s) => {
       this.roomStaff.set(s);
       this.staff.set(Object.fromEntries(s.map((x) => [x.id, x.full_name])));

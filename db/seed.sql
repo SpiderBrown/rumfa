@@ -1,14 +1,17 @@
 -- Development seed: one tenant, a small piece of Kano geography, room queues,
 -- and a set of people for each role. Never run in production.
 
-insert into public.lgas (code, state_code, name) values ('19-28','19','Dev LGA A'), ('19-29','19','Dev LGA B') on conflict do nothing;
+-- Real names (from IReV), so screens read as they will on the day; a real geography import (Console → Places, or
+-- npm run import:geography) fills in the rest and these rows stay as they are.
+insert into public.lgas (code, state_code, name) values ('19-28','19','Madobi'), ('19-29','19','Makoda') on conflict do nothing;
 insert into public.wards (code, lga_code, name) values
-  ('19-28-01','19-28','Dev Ward 1'), ('19-28-02','19-28','Dev Ward 2'), ('19-29-01','19-29','Dev Ward 3')
+  ('19-28-01','19-28','Burji'), ('19-28-02','19-28','Cinkoso'), ('19-29-01','19-29','Babbar Riga')
 on conflict do nothing;
+-- Six units in each of those three wards for the tests (only where the import hasn't put real ones)
 insert into public.polling_units (code, ward_code, name, registered_voters)
 select w.code || '-' || lpad(n::text, 3, '0'), w.code, 'Unit ' || n, 400 + n * 23
   from public.wards w, generate_series(1, 6) n
- where w.code like '19-%'
+ where w.code in ('19-28-01', '19-28-02', '19-29-01')
 on conflict do nothing;
 
 -- Map outlines for the dev areas: made-up boxes near Kano (real outlines come from import:boundaries)
@@ -47,9 +50,10 @@ insert into public.queues (tenant_id, kind, state_code, name) values
   ('a1a1a1a1-0000-4000-8000-000000000001','national',null,'National room'),
   ('a1a1a1a1-0000-4000-8000-000000000001','security',null,'Security desk'),
   ('a1a1a1a1-0000-4000-8000-000000000001','legal',null,'Legal desk'),
-  ('a1a1a1a1-0000-4000-8000-000000000001','helpdesk',null,'Agent helpdesk'),
-  ('a1a1a1a1-0000-4000-8000-000000000001','state','19','Kano room')
+  ('a1a1a1a1-0000-4000-8000-000000000001','helpdesk',null,'Agent helpdesk')
 on conflict do nothing;
+-- (one general desk per client, named after its seat: this client covers the country, so the National room. State,
+-- LGA and district rooms are room staff with that level and area, not desks)
 
 -- People (phones are fictitious test numbers)
 insert into public.volunteers (id, tenant_id, full_name, phone, role, level, area_code, agent_code, languages, network, status, onboarded_at) values
@@ -75,7 +79,7 @@ insert into public.shifts (tenant_id, volunteer_id, queue_id, starts_at, ends_at
 select v.tenant_id, v.id, q.id, now() - interval '1 hour', now() + interval '23 hours',
        case v.role when 'supervisor' then 'supervisor' else 'operator' end
   from public.volunteers v
-  join public.queues q on q.tenant_id = v.tenant_id and q.kind = 'state' and q.state_code = '19'
+  join public.queues q on q.tenant_id = v.tenant_id and q.kind = 'national'
  where v.role in ('operator','supervisor');
 insert into public.staff_status (volunteer_id, tenant_id, status)
 select id, tenant_id, 'available' from public.volunteers where role in ('operator','supervisor')

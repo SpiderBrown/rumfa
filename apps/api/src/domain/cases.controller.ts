@@ -43,7 +43,8 @@ export class CasesController {
     return withCasePlaces(this.db, await this.db.asUser(user, (q) => q(
       // alert_count: reports from automatic checks (no person), so "reports from people" can be told apart
       // reporter: who reported it first; photos: how many photos and videos came with the reports; thumb: the first photo
-      `select c.*, (select count(*) from public.alerts a where a.case_id = c.id)::int as alert_count,
+      // scope, for room staff: ours (our room's level), local (a room below has it) or up (sent to a room above)
+      `select c.*, app.case_scope(c.room_level) as scope, (select count(*) from public.alerts a where a.case_id = c.id)::int as alert_count,
               (select json_build_object('name', v.full_name, 'role', v.role) from public.incidents i join public.volunteers v on v.id = i.volunteer_id
                 where i.case_id = c.id order by i.reported_at limit 1) as reporter,
               (select coalesce(sum(coalesce(array_length(i.media_paths, 1), 0)), 0)::int from public.incidents i where i.case_id = c.id) as photos,
@@ -75,7 +76,7 @@ export class CasesController {
   @ApiOperation({ summary: 'Case with its reports, alerts, timeline, people to call and contacts' })
   detail(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
     return this.db.asUser(user, async (q) => {
-      const [c] = await q(`select * from public.cases where id = $1 and tenant_id = $2`, [id, user.tid]);
+      const [c] = await q(`select *, app.case_scope(room_level) as scope from public.cases where id = $1 and tenant_id = $2`, [id, user.tid]);
       if (!c) throw new NotFoundException('Case not found');
       // One connection per transaction: queries run one after another
       const incidents = await q(
@@ -113,9 +114,14 @@ export class CasesController {
       // Where it moves up to when time runs out (never past the client's seat), its queue, and the unit's voters
       const [more] = await q(
         `select (select name from public.queues where id = $1) as queue_name, (select kind from public.queues where id = $1) as queue_kind,
-                (select name from public.queues where id = app.top_queue($2, $3)) as top_room, app.top_queue($2, $3) = $1 as at_top,
+                -- an LGA room's case goes to the next room up first; at the top level, to the client's top desk
+                -- (the client's top room by its desk's name: "Kano South room"; a state room under a national client: "the state room")
+                case when app.next_room_level($2, $3, $5) is distinct from $5 and app.next_room_level($2, $3, $5) <> app.top_room_level($2)
+                     then 'the ' || app.next_room_level($2, $3, $5) || ' room'
+                     else (select name from public.queues where id = app.top_queue($2, $3)) end as top_room,
+                app.top_queue($2, $3) = $1 and app.next_room_level($2, $3, $5) is not distinct from $5 as at_top,
                 (select registered_voters from public.polling_units where code = $4) as registered`,
-        [c.queue_id, user.tid, c.pu_code ?? c.area_code, c.pu_code]);
+        [c.queue_id, user.tid, c.pu_code ?? c.area_code, c.pu_code, c.room_level]);
       return { case: { ...placed, ...more }, incidents, alerts, events, suggestions, channelId: channel?.id ?? null, messages, liveView: liveView ?? null,
                latestResult: result ?? null, people, contacts, mergeTargets: await withCasePlaces(this.db, mergeTargets) };
     });

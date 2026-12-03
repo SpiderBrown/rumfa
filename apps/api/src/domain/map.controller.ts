@@ -76,6 +76,19 @@ export function childLength(parent: string): number | null {
 export class MapController {
   constructor(private readonly db: Db) {}
 
+  @Get('names')
+  @ApiOperation({ summary: 'Names of states, LGAs and wards by code (e.g. ?codes=19,19-28), for filters and headings' })
+  async names(@Query('codes') codes?: string) {
+    const list = [...new Set((codes ?? '').split(',').map((c) => c.trim()).filter((c) => /^\d{2}(-\d{2}){0,2}$/.test(c)))].slice(0, 200);
+    if (!list.length) return {};
+    const rows = await this.db.system<{ code: string; name: string }>(
+      `select x.code, coalesce(s.name, l.name, w.name) as name from unnest($1::text[]) x(code)
+         left join public.states s on length(x.code) = 2 and s.code = x.code
+         left join public.lgas l on length(x.code) = 5 and l.code = x.code
+         left join public.wards w on length(x.code) = 8 and w.code = x.code`, [list]);
+    return Object.fromEntries(rows.filter((r) => r.name).map((r) => [r.code, r.name]));
+  }
+
   @Get()
   @ApiOperation({ summary: 'Sub-areas of an area with votes, reporting and open issues (defaults to your own area)' })
   async map(@CurrentUser() u: AuthUser, @Query('parent') parentQ?: string, @Query('election') electionQ?: string,

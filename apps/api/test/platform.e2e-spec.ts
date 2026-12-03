@@ -265,11 +265,15 @@ describe('Rumfa Console (e2e)', () => {
     expect(d).toMatchObject({ seat: 'senate', seatArea: '19-SD1' });
     expect(d.coverage.map((c: any) => c.area_code)).toEqual(['19-28']);
     expect(d.people.find((p: any) => p.role === 'coordinator')).toMatchObject({ area_code: '19-29' }); // left where they were
-    // Back to President: a national room is added once, admins move to Nigeria
+    // One general desk, named after the district
+    const desks = () => ds.query(`select id, kind, state_code, name from public.queues where tenant_id = $1 and kind in ('national', 'state') order by kind`, [id]);
+    const [district] = await ds.query(`select name from public.senatorial_districts where code = '19-SD1'`);
+    const [senate] = await desks();
+    expect(await desks()).toEqual([{ id: senate.id, kind: 'state', state_code: '19', name: `${district.name} room` }]);
+    // Back to President: the same desk becomes the National room (its cases and shifts stay with it), admins move to Nigeria
     await http.post(api(`/platform/clients/${id}/seat`)).set(as(owner)).send({ seat: 'presidential', seatArea: 'NG', confirm: true }).expect(201);
     await http.post(api(`/platform/clients/${id}/seat`)).set(as(owner)).send({ seat: 'presidential', seatArea: 'NG', confirm: true }).expect(201);
-    const queues = await ds.query(`select kind from public.queues where tenant_id = $1 and kind in ('national', 'state') order by kind`, [id]);
-    expect(queues.map((q: any) => q.kind)).toEqual(['national', 'state']);
+    expect(await desks()).toEqual([{ id: senate.id, kind: 'national', state_code: null, name: 'National room' }]);
     const [admin] = await ds.query(`select level, area_code from public.volunteers where tenant_id = $1 and role = 'admin'`, [id]);
     expect(admin).toEqual({ level: 'national', area_code: 'NG' });
     const log = (await http.get(api('/platform/audit')).set(as(owner)).query({ client: id }).expect(200)).body.map((a: any) => a.action);

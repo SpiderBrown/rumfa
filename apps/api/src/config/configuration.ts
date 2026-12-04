@@ -53,6 +53,8 @@ export default function configuration() {
       fixedOtp: process.env.FIXED_OTP ?? '123456',
       otpTtlMinutes: 10,
       activationCodeTtlHours: 48,
+      /** Where field people get the Rumfa Agent app (Play Store or APK link), sent with activation codes */
+      agentAppUrl: (process.env.AGENT_APP_URL ?? '').trim(),
       pinLength: 6,
       maxPinFails: 5,
       totpIssuer: process.env.TOTP_ISSUER ?? 'Rumfa',

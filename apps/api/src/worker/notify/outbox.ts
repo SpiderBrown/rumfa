@@ -39,6 +39,8 @@ export function render(t: string, d: Record<string, any>, brand = DEFAULT_BRAND)
     case 'callback_missed': return { title: b, body: `${b}: we could not reach you. Please request a call again in the app or call your coordinator.` };
     case 'callback_missed_retry': return { title: b, body: `${b}: your coordinator tried to call you. They will try again in ${d.minutes ?? 5} minutes.` };
     case 'full_photo_request': return { title: 'Your sheet photo is needed', body: 'The situation room needs the full photo of your result sheet. Open the app on Wi-Fi or data to send it.' };
+    case 'activation_code': return { title: b, body: d.text ?? '' };
+    case 'result_processed': return { title: d.review ? 'Your result needs a check' : 'Your result is in', body: d.outcome ?? '' };
     case 'irev_check': return { title: d.replaced ? 'IReV sheet replaced' : 'Your result is on IReV', body: `${d.replaced ? 'INEC changed the sheet for' : 'INEC uploaded the sheet for'} your polling unit. Check it against the sheet you signed.` };
     case 'app_call': return { title: 'Incoming call', body: `${d.name || 'Someone'} is calling you in the app. Open it to answer.` };
     case 'live_view_request': return { title: 'Live view request', body: 'The situation room asks to see your unit. Open the app to accept.' };
@@ -170,6 +172,8 @@ export async function drainOutbox(batch = 50, send: Senders = realSenders): Prom
       await q(`update public.outbox set attempts = attempts + 1, last_error = $2, status = case when attempts + 1 >= 5 then 'failed' else 'queued' end where id = $1`,
         [r.id, (e as Error).message]);
     }
+    // An activation code is a secret: not kept once it went (or gave up)
+    if (r.template === 'activation_code') await q(`update public.outbox set data = '{}'::jsonb where id = $1 and status <> 'queued'`, [r.id]);
   }
   if (sent) log('outbox', `sent ${sent}`);
   return sent;

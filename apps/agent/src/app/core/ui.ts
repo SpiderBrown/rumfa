@@ -23,6 +23,17 @@ export class Ui {
     });
   }
 
+  /** Pick one of a few options (buttons under each other); null when cancelled. */
+  async choose<T extends string>(header: string, message: string, options: { text: string; value: T }[]): Promise<T | null> {
+    const a = await this.alertCtl.create({
+      header: this.i18n.t(header), message: this.i18n.t(message), cssClass: 'stacked-buttons',
+      buttons: [...options.map((o) => ({ text: this.i18n.t(o.text), role: o.value })), { text: this.i18n.t('Cancel'), role: 'cancel' }],
+    });
+    await a.present();
+    const r = await a.onDidDismiss();
+    return options.some((o) => o.value === r.role) ? (r.role as T) : null;
+  }
+
   /** A message with one OK button. */
   async alert(header: string, message: string): Promise<void> {
     const a = await this.alertCtl.create({ header: this.i18n.t(header), message: this.i18n.t(message), buttons: [this.i18n.t('OK')] });

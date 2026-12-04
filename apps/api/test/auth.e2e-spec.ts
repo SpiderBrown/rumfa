@@ -119,6 +119,14 @@ describe('Sign-in and tenant isolation (e2e)', () => {
     expect(issued.body.code).toMatch(/^[2-9A-Z]{4}-[2-9A-Z]{4}$/);
     await http.post(api('/auth/activate/verify')).send({ phone: agent4.phone, activationCode: issued.body.code.toLowerCase(), pin: '903172', platform: 'android' }).expect(200);
     await http.post(api('/auth/activate/verify')).send({ phone: agent4.phone, activationCode: issued.body.code, pin: '903172', platform: 'android' }).expect(401);
+    // Comes with the message to give them (where to get the app, the code); sent by SMS on request, not kept after sending
+    expect(issued.body.message).toContain(issued.body.code);
+    const bySms = (await http.post(api(`/people/${agent4.id}/activation-code`)).set('Authorization', `Bearer ${coord.accessToken}`).send({ send: 'sms' }).expect(201)).body;
+    expect(bySms).toMatchObject({ sent: true, phone: agent4.phone });
+    const [queued] = await ds.query(`select channel, data from public.outbox where template = 'activation_code' and to_volunteer = $1`, [agent4.id]);
+    expect(queued).toMatchObject({ channel: 'sms', data: { text: bySms.message } });
+    await http.post(api(`/people/${agent4.id}/activation-code`)).set('Authorization', `Bearer ${coord.accessToken}`).send({ send: 'email' }).expect(400);
+    await ds.query(`delete from public.outbox where template = 'activation_code'`);
     // Agents cannot issue codes; coordinators cannot reach people outside their ward
     const agent = (await http.post(api('/auth/pin')).send({ phone: agentPhone, pin: '482916', ...device, tenantId: TENANT_A })).body.session;
     await http.post(api(`/people/${agent4.id}/activation-code`)).set('Authorization', `Bearer ${agent.accessToken}`).expect(403);

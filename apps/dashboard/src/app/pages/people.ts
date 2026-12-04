@@ -308,10 +308,25 @@ export class PeoplePage {
     if (ok) await this.load();
   }
 
-  /** One-time code a field user types instead of an SMS code (valid 48 hours). */
+  /**
+   * One-time activation code for a field person (valid 48 hours), given with where to get the app: sent by SMS
+   * (through Rumfa's SMS providers), from your own WhatsApp, or shown here to read out.
+   */
   async activationCode(p: Person) {
-    const r = await this.ui.run(() => this.api.post<{ code: string; expiresAt: string }>(`/people/${p.id}/activation-code`));
-    if (r) await this.ui.confirm(`Activation code for ${p.full_name}`, `${r.code} — valid until ${new Date(r.expiresAt).toLocaleString()}. Give it to them in person or by phone.`, 'Done');
+    const how = await this.ui.choose(`Activation code for ${p.full_name}`, 'It comes with the link to the app. How do you want to give it?', [
+      { label: 'Send by SMS', hint: `Rumfa texts it to ${p.phone ?? 'their phone'}`, value: 'sms' as const },
+      { label: 'Send on WhatsApp', hint: 'Opens WhatsApp with the message ready; you press Send', value: 'whatsapp' as const },
+      { label: 'Show the code', hint: 'Read it out in person or on a call', value: 'show' as const },
+    ]);
+    if (!how) return;
+    // Opened before the request so the browser doesn't block it as a pop-up
+    const wa = how === 'whatsapp' ? window.open('', '_blank') : null;
+    const r = await this.ui.run(() => this.api.post<{ code: string; expiresAt: string; message: string; phone: string | null; sent: boolean }>(
+      `/people/${p.id}/activation-code`, how === 'sms' ? { send: 'sms' } : {}));
+    if (!r) { wa?.close(); return; }
+    if (wa) wa.location.href = `https://wa.me/${(r.phone ?? '').replace(/\D/g, '')}?text=${encodeURIComponent(r.message)}`;
+    const said = how === 'sms' ? 'Sent by SMS. ' : how === 'whatsapp' ? 'WhatsApp opened with the message. ' : '';
+    await this.ui.confirm(`Activation code for ${p.full_name}`, `${said}${r.code}, valid until ${new Date(r.expiresAt).toLocaleString()}.`, 'Done');
   }
 
   /** Invite link for dashboard staff to set their password (valid 7 days). */

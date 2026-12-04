@@ -90,10 +90,17 @@ export default class CoordTeamPage {
     await this.load();
   }
 
-  /** One-time code the person types instead of an SMS code (valid 48 hours). */
+  /** One-time code the person types instead of an SMS code (valid 48 hours), given with the link to the app */
   async code(p: any) {
+    const how = await this.ui.choose(`Activation code for ${p.full_name}`, 'It comes with the link to the app.', [
+      { text: 'Send by SMS', value: 'sms' }, { text: 'Send on WhatsApp', value: 'whatsapp' }, { text: 'Show the code', value: 'show' }]);
+    if (!how) return;
     try {
-      const r = await this.api.post<{ code: string; expiresAt: string }>(`/people/${p.id}/activation-code`);
+      const r = await this.api.post<{ code: string; expiresAt: string; message: string; phone: string | null }>(
+        `/people/${p.id}/activation-code`, how === 'sms' ? { send: 'sms' } : {});
+      // WhatsApp from the coordinator's own phone, with the message ready
+      if (how === 'whatsapp') window.open(`https://wa.me/${(r.phone ?? '').replace(/\D/g, '')}?text=${encodeURIComponent(r.message)}`, '_system');
+      if (how === 'sms') await this.ui.toast('Sent by SMS');
       await this.ui.confirm(`Activation code for ${p.full_name}`, `${r.code}\nValid until ${new Date(r.expiresAt).toLocaleString()}.`, 'Done');
     } catch (e) { await this.ui.error(e); }
   }

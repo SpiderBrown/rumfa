@@ -283,16 +283,31 @@ export class AuthService {
     await this.db.system(`update public.identities set pin_hash = $2 where id = $1`, [user.sub, await bcrypt.hash(pin, 10)]);
   }
 
-  async issueActivationCode(user: AuthUser, volunteerId: string) {
+  /**
+   * One-time activation code for a field person (valid 48 hours), with the message to give them: the code and where to
+   * get the app. send 'sms' queues that message to their phone (through the SMS providers set in Rumfa Console, with
+   * failover); WhatsApp is sent from the coordinator's own WhatsApp (the app opens it with the message ready).
+   */
+  async issueActivationCode(user: AuthUser, volunteerId: string, send?: 'sms') {
     const v = await this.manageable(user, volunteerId);
     if (!FIELD_ROLES.includes(v.role)) throw new BadRequestException('Dashboard staff sign in with email and password');
-    const code = activationCode(8);
+    if (send === 'sms' && !v.phone) throw new BadRequestException('This person has no phone number');
+    const raw = activationCode(8);
+    const code = `${raw.slice(0, 4)}-${raw.slice(4)}`;
     const [row] = await this.db.system(
       `insert into public.activation_codes (tenant_id, volunteer_id, code_hash, expires_at, created_by)
        values ($1, $2, $3, now() + make_interval(hours => $4), $5) returning expires_at`,
-      [v.tenant_id, v.id, keyedHash(this.cfg.jwtSecret, `act:${code}`), this.cfg.activationCodeTtlHours, user.mid],
+      [v.tenant_id, v.id, keyedHash(this.cfg.jwtSecret, `act:${raw}`), this.cfg.activationCodeTtlHours, user.mid],
     );
-    return { code: `${code.slice(0, 4)}-${code.slice(4)}`, expiresAt: row.expires_at };
+    const [t] = await this.db.system(`select coalesce(nullif(settings->>'brand', ''), name) as brand from public.tenants where id = $1`, [v.tenant_id]);
+    const message = activationMessage(t?.brand ?? 'Rumfa', code, this.cfg.agentAppUrl, v.phone);
+    if (send === 'sms') {
+      // The code is removed from the outbox record once sent (see worker/notify/outbox)
+      await this.db.system(
+        `insert into public.outbox (tenant_id, channel, to_volunteer, template, data) values ($1, 'sms', $2, 'activation_code', $3)`,
+        [v.tenant_id, v.id, JSON.stringify({ text: message })]);
+    }
+    return { code, expiresAt: row.expires_at, phone: v.phone ?? null, appUrl: this.cfg.agentAppUrl || null, message, sent: send === 'sms' };
   }
 
   async inviteStaff(user: AuthUser, volunteerId: string) {
@@ -327,4 +342,10 @@ export class AuthService {
 function strip<T extends Membership>(m: T): Membership {
   const { mid, tid, brand, name, role, level, area } = m;
   return { mid, tid, brand, name, role, level, area };
+}
+
+/** What a new field person is sent: where to get the app and the code to activate it */
+export function activationMessage(brand: string, code: string, appUrl: string, phone: string | null): string {
+  return [`${brand}: welcome.`, appUrl ? `Get the Rumfa Agent app: ${appUrl}` : 'Open the Rumfa Agent app.',
+    `Sign in with ${phone ?? 'your phone number'} and the activation code ${code} (valid 48 hours). Do not share it.`].join(' ');
 }

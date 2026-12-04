@@ -1,5 +1,6 @@
 import { Body, Controller, Get, HttpCode, Ip, Param, ParseUUIDPipe, Post } from '@nestjs/common';
-import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { ApiBearerAuth, ApiOperation, ApiPropertyOptional, ApiTags } from '@nestjs/swagger';
+import { IsIn, IsOptional } from 'class-validator';
 import { Throttle } from '@nestjs/throttler';
 import { AuthService } from './auth.service';
 import { CurrentUser, Public, Roles } from './decorators';
@@ -87,6 +88,10 @@ export class AuthController {
   }
 }
 
+class ActivationCodeDto {
+  @ApiPropertyOptional({ enum: ['sms'], description: 'Also send it (with the app link) by SMS' }) @IsOptional() @IsIn(['sms']) send?: 'sms';
+}
+
 @ApiTags('People access')
 @ApiBearerAuth()
 @Controller('people/:id')
@@ -95,8 +100,8 @@ export class AccessController {
 
   @Post('activation-code') @Roles('coordinator', 'admin')
   @ApiOperation({ summary: 'One-time activation code for a field user (valid 48 hours)' })
-  code(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
-    return this.auth.issueActivationCode(user, id);
+  code(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string, @Body() d: ActivationCodeDto) {
+    return this.auth.issueActivationCode(user, id, d?.send);
   }
 
   @Post('invite') @Roles('admin')

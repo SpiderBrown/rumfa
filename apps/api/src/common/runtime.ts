@@ -7,7 +7,7 @@ import { Db } from '../database/db.service';
 import { metrics } from './load';
 
 export interface RuntimeSettings {
-  /** Phones send live count totals at most this often (seconds) */
+  /** Phones send live count totals at most this often (seconds; 0 = at once, on every tap) */
   liveCountEverySeconds: number;
   /** The server works out watched summaries (live count, results by area) and pushes them this often (seconds) */
   summaryPushSeconds: number;
@@ -35,10 +35,12 @@ export interface RuntimeSettings {
   appCalls: boolean;
 }
 
+const envSeconds = (k: string, d: number) => { const n = Number(process.env[k] ?? d); return Number.isFinite(n) && n >= 0 ? n : d; };
+
 /** The defaults (two of them from the server's environment, read when first needed) */
 export const runtimeDefaults = (): RuntimeSettings => ({
-  liveCountEverySeconds: Number(process.env.LIVE_COUNT_EVERY_SECONDS ?? 5) || 5,
-  summaryPushSeconds: 3,
+  liveCountEverySeconds: envSeconds('LIVE_COUNT_EVERY_SECONDS', 0),
+  summaryPushSeconds: 1,
   summaryCacheSeconds: Number(process.env.SUMMARY_CACHE_SECONDS ?? 5),
   screenSafetyRefreshSeconds: 60,
   roomFullReloadMinutes: 5,
@@ -54,7 +56,7 @@ export const runtimeDefaults = (): RuntimeSettings => ({
 
 /** The allowed range of each number (the Console's sliders use the same) */
 export const RUNTIME_RANGES: Record<string, [number, number]> = {
-  liveCountEverySeconds: [2, 120],
+  liveCountEverySeconds: [0, 120],
   summaryPushSeconds: [1, 60],
   summaryCacheSeconds: [0, 120],
   screenSafetyRefreshSeconds: [15, 600],

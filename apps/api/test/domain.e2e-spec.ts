@@ -1601,7 +1601,7 @@ describe('API endpoints and webhooks (e2e)', () => {
   });
 
   it('switches: chat photos and app calls can be paused; the apps read the timings and switches', async () => {
-    expect((await http.get(api('/runtime')).set(as(AGENT3)).expect(200)).body).toMatchObject({ liveCountEverySeconds: 5, chatMedia: true, appCalls: true });
+    expect((await http.get(api('/runtime')).set(as(AGENT3)).expect(200)).body).toMatchObject({ liveCountEverySeconds: 0, chatMedia: true, appCalls: true });
     await setRuntime({ chatMedia: false, appCalls: false, liveCountEverySeconds: 15 });
     try {
       expect((await http.get(api('/runtime')).set(as(AGENT3)).expect(200)).body).toMatchObject({ liveCountEverySeconds: 15, chatMedia: false, appCalls: false });

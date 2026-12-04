@@ -696,13 +696,13 @@ describe('Rumfa Console (e2e)', () => {
     const st = await signUp('load-staff@rumfa.test', 'staff');
     const sup = await signUp('load-support@rumfa.test', 'support');
     let r = (await http.get(api('/platform/runtime')).set(as(st.access)).expect(200)).body;
-    expect(r.settings).toMatchObject({ liveCountEverySeconds: 5, urgentOnly: false, chatMedia: true });
-    expect(r.ranges.liveCountEverySeconds).toEqual([2, 120]);
+    expect(r.settings).toMatchObject({ liveCountEverySeconds: 0, urgentOnly: false, chatMedia: true });
+    expect(r.ranges.liveCountEverySeconds).toEqual([0, 120]);
     await http.put(api('/platform/runtime')).set(as(st.access)).send({ liveCountEverySeconds: 500 }).expect(400);
     await http.put(api('/platform/runtime')).set(as(st.access)).send({ nonsense: 1 }).expect(400);
     await http.put(api('/platform/runtime')).set(as(sup.access)).send({ liveCountEverySeconds: 10 }).expect(403);   // support can look, not change
     r = (await http.put(api('/platform/runtime')).set(as(st.access)).send({ liveCountEverySeconds: 10, chatMedia: false }).expect(200)).body;
-    expect(r.settings).toMatchObject({ liveCountEverySeconds: 10, chatMedia: false, summaryPushSeconds: 3 });
+    expect(r.settings).toMatchObject({ liveCountEverySeconds: 10, chatMedia: false, summaryPushSeconds: 1 });
     expect(r.updatedBy).toBeTruthy();
     r = (await http.post(api('/platform/runtime/reset')).set(as(st.access)).expect(200)).body;
     expect(r.settings).toEqual(r.defaults);

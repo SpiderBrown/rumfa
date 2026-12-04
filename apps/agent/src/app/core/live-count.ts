@@ -6,9 +6,11 @@ import { Api, ApiError, spread } from './api';
  * Live count during ballot sorting. Each tap adds one to a party (or invalid) on the phone at once;
  * the running totals go to the API in the background, as one small message with a sequence number,
  * so a lost, repeated or late message can never count twice. Only totals travel, never single taps:
- * at most one message every few seconds (the server says how often, so it can slow phones down on a
- * busy day), and further apart while there is no signal. The count is kept on the phone (per person
- * and unit), so closing the app or losing signal loses nothing. With no internet for a while (or at
+ * each tap goes at once over the app's open live connection (HTTP when it isn't connected), so the room
+ * sees the count as it happens; taps made while one is on its way go together right after it. The server
+ * can still space them out on a busy day (Rumfa Console → Load and health), and they go further apart
+ * while there is no signal. The count is kept on the phone (per person and unit), so closing the app or
+ * losing signal loses nothing. With no internet for a while (or at
  * Finish), the app offers to send the totals by SMS; the newest count wins whichever way it arrives.
  */
 export interface CountState {
@@ -31,9 +33,10 @@ export interface CountState {
 }
 
 export const INVALID = 'INVALID';
-const SEND_DELAY_MS = 1200;
-/** Default gap between sends while counting; the server's answer can change it (LIVE_COUNT_EVERY_SECONDS) */
-const EVERY_MS = 5000;
+/** Each tap goes at once; taps made while one is on its way go together right after it */
+const SEND_DELAY_MS = 0;
+/** Least gap between sends while counting: none (instant); the server's answer can change it (LIVE_COUNT_EVERY_SECONDS) */
+const EVERY_MS = 0;
 const RETRY_MS = 4000;
 const MAX_RETRY_MS = 60_000;
 /** No internet this long with changes waiting: offer the totals by SMS (then again after SMS_AGAIN_MS if it changed) */
@@ -55,13 +58,15 @@ export class LiveCount {
   private everyMs = EVERY_MS;
   private lastTry = 0;
   private failures = 0;
+  /** Until then counts go by HTTP (the live connection didn't answer) */
+  private wsOffUntil = 0;
   /** Ticks so the SMS offer appears on time */
   private readonly now = signal(Date.now());
   private clock = setInterval(() => this.now.set(Date.now()), 15_000);
   /** Signal back: send the waiting totals now, not at the next (backed-off) try */
   private onOnline = window.addEventListener('online', () => {
     this.failures = 0;
-    if ((this.state()?.seq ?? 0) > (this.state()?.sentSeq ?? 0)) { clearTimeout(this.timer); this.timer = null; this.schedule(0); }
+    if ((this.state()?.seq ?? 0) > (this.state()?.sentSeq ?? 0)) { clearTimeout(this.timer); this.timer = null; this.schedule(0, true); }
   });
 
   /** Time to offer the totals by SMS: no internet for a while with changes waiting, or finished without internet */
@@ -104,7 +109,7 @@ export class LiveCount {
     }
     this.state.set(s);
     this.save();
-    if (s.seq > s.sentSeq) this.schedule(0);
+    if (s.seq > s.sentSeq) this.schedule(0, true);
   }
 
   tap(party: string) { this.change((s) => { this.bump(s, party, +1); s.history = [...s.history.slice(-199), party]; }); }
@@ -121,15 +126,15 @@ export class LiveCount {
     this.change((s) => { if (party === INVALID) s.invalid = v; else if (v) s.counts[party] = v; else delete s.counts[party]; });
   }
 
-  finish() { this.change((s) => { s.done = true; }, 0); }
-  reopen() { this.change((s) => { s.done = false; }, 0); }
+  finish() { this.change((s) => { s.done = true; }, true); }
+  reopen() { this.change((s) => { s.done = false; }, true); }
 
   private bump(s: CountState, party: string, by: number) {
     if (party === INVALID) s.invalid = Math.max(0, s.invalid + by);
     else { const n = Math.max(0, (s.counts[party] ?? 0) + by); if (n) s.counts[party] = n; else delete s.counts[party]; }
   }
 
-  private change(fn: (s: CountState) => void, delay = SEND_DELAY_MS) {
+  private change(fn: (s: CountState) => void, urgent = false) {
     const cur = this.state();
     if (!cur) return;
     const s: CountState = { ...cur, counts: { ...cur.counts }, history: [...cur.history] };
@@ -138,7 +143,7 @@ export class LiveCount {
     s.unsentSince ??= Date.now();
     this.state.set(s);
     this.save();
-    this.schedule(delay);
+    this.schedule(SEND_DELAY_MS, urgent);
   }
 
   private save() {
@@ -147,11 +152,12 @@ export class LiveCount {
     try { localStorage.setItem(k, JSON.stringify(s)); } catch { /* storage full or blocked: still sent */ }
   }
 
-  private schedule(delay: number) {
-    if (this.timer && delay > 0) return; // a send is already due soon; it will carry this change
+  /** urgent (Finish, reopening, signal back, opening the page): at once, whatever the server's spacing */
+  private schedule(delay: number, urgent = false) {
+    if (this.timer && !urgent) return; // a send is already due; it will carry this change
     clearTimeout(this.timer);
-    // Not more often than the server asks (Finish and reopening go at once)
-    if (delay > 0) delay = Math.max(delay, this.everyMs - (Date.now() - this.lastTry));
+    // Not more often than the server asks (0, the default: every tap at once)
+    if (!urgent) delay = Math.max(delay, this.everyMs - (Date.now() - this.lastTry));
     this.timer = setTimeout(() => { this.timer = null; void this.flush(); }, delay);
   }
 
@@ -159,15 +165,22 @@ export class LiveCount {
   private async flush() {
     const s = this.state();
     if (!s || s.seq <= s.sentSeq) { this.link.set('sent'); return; }
-    if (this.sending) { this.schedule(SEND_DELAY_MS); return; }
+    if (this.sending) return; // the send on its way sends the newer totals right after it (end of flush)
     this.sending = true;
     this.link.set('sending');
     const seq = s.seq;
     this.lastTry = Date.now();
     let busyFor = 0;
     try {
-      const r = await this.api.post<{ seq: number; everyMs?: number }>('/live-counts', { pu: s.pu, seq, counts: s.counts, invalid: s.invalid, done: s.done });
-      if (r.everyMs && r.everyMs >= 1000) this.everyMs = Math.min(r.everyMs, 120_000);
+      const body = { pu: s.pu, seq, counts: s.counts, invalid: s.invalid, done: s.done };
+      // Over the open live connection first (instant, no new request per tap); HTTP when it isn't connected, or
+      // for a while when the server didn't answer there (an older API, before the update), without waiting each time
+      const tryWs = this.api.live() && Date.now() >= this.wsOffUntil;
+      const viaSocket = tryWs ? await this.api.emitLive<{ ok: boolean; seq: number; everyMs?: number; status?: number; error?: string }>('live-count', body, 3000) : null;
+      if (tryWs && !viaSocket) this.wsOffUntil = Date.now() + 2 * 60_000;
+      if (viaSocket && !viaSocket.ok) throw new ApiError(viaSocket.status ?? 400, viaSocket.error ?? 'Not accepted');
+      const r = viaSocket ?? await this.api.post<{ seq: number; everyMs?: number }>('/live-counts', body);
+      if (typeof r.everyMs === 'number' && r.everyMs >= 0) this.everyMs = Math.min(r.everyMs, 120_000);
       const now = this.state();
       if (now) {
         const sentSeq = Math.max(now.sentSeq, seq, r.seq ?? 0);

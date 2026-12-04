@@ -245,6 +245,15 @@ export class Api {
     this.listeners.add(l);
     return () => this.listeners.delete(l);
   }
+  /**
+   * Sends on the open live connection and waits for the server's answer (null when not connected or no answer in
+   * time, so the caller can use HTTP instead). Used for live count taps: no new request per tap.
+   */
+  async emitLive<T>(event: string, body: unknown, timeoutMs = 5000): Promise<T | null> {
+    const s = this.socket;
+    if (!s?.connected) return null;
+    try { return (await s.timeout(timeoutMs).emitWithAck(event, body)) as T; } catch { return null; }
+  }
   follow(target: { case?: string; channel?: string }): () => void {
     const key = JSON.stringify(target);
     this.follows.add(key);

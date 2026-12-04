@@ -96,4 +96,32 @@ describe('Live updates (e2e)', () => {
       await ds.query(`delete from public.live_counts where seq = 800001`);
     }
   });
+
+  it('live count over the open connection: each tap is saved and the watching screen gets it at once', async () => {
+    const sup = await connect(tok[SUP]);
+    const agent = await connect(tok[AGENT3]);
+    const other = await connect(tok[AGENT4]);
+    const got: any[] = [];
+    sup.on('summary', (x) => got.push(x));
+    try {
+      expect(await sup.emitWithAck('subscribe', { summary: 'live-count', area: '19-28-02' })).toEqual({ ok: true });
+      // only at their own unit; not from the room
+      expect(await other.emitWithAck('live-count', { pu: '19-28-02-003', seq: 900001, counts: { APC: 1 }, invalid: 0 })).toMatchObject({ ok: false, status: 403 });
+      expect(await sup.emitWithAck('live-count', { pu: '19-28-02-003', seq: 900001, counts: { APC: 1 }, invalid: 0 })).toMatchObject({ ok: false, status: 403 });
+      expect(await agent.emitWithAck('live-count', { pu: '19-28-02-003', seq: 900001, counts: { XYZ: 1 }, invalid: 0 })).toMatchObject({ ok: false, status: 400 });
+      const t0 = Date.now();
+      expect(await agent.emitWithAck('live-count', { pu: '19-28-02-003', seq: 900001, counts: { APC: 1 }, invalid: 0 })).toMatchObject({ ok: true, seq: 900001, status: 'counting', everyMs: 0 });
+      expect(await agent.emitWithAck('live-count', { pu: '19-28-02-003', seq: 900002, counts: { APC: 2 }, invalid: 0 })).toMatchObject({ ok: true, seq: 900002 });
+      // an older one arriving late changes nothing
+      expect(await agent.emitWithAck('live-count', { pu: '19-28-02-003', seq: 900001, counts: { APC: 1 }, invalid: 0 })).toMatchObject({ ok: true, seq: 900002, stale: true });
+      for (let i = 0; i < 40 && !got.some((x) => x.data?.ballots === 2); i++) await new Promise((r) => setTimeout(r, 50));
+      expect(got.find((x) => x.data?.ballots === 2)).toMatchObject({ summary: 'live-count', area: '19-28-02' });
+      expect(Date.now() - t0).toBeLessThan(1500);   // pushed right away, not at the next round
+      const [row] = await ds.query(`select counts, seq from public.live_counts where pu_code = '19-28-02-003' and seq = 900002`);
+      expect(row.counts).toEqual({ APC: 2 });
+    } finally {
+      [sup, agent, other].forEach((s) => s.disconnect());
+      await ds.query(`delete from public.live_counts where seq between 900001 and 900002`);
+    }
+  });
 });

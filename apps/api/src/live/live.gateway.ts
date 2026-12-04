@@ -14,7 +14,7 @@ import { runtime } from '../common/runtime';
 import { refreshShared } from '../common/shared-cache';
 import { selectFn, elections } from '../common/fn';
 import { inScope, mapScope } from '../domain/map.controller';
-import { liveSummary } from '../domain/live-counts.controller';
+import { liveCountEveryMs, liveSummary, saveLiveCount } from '../domain/live-counts.controller';
 import { RESULTS_ROLES } from '../domain/results.controller';
 
 /** What a change event may tell a client: ids and status only. */
@@ -92,6 +92,37 @@ export class LiveGateway implements OnGatewayConnection, OnApplicationBootstrap,
     return { ok: true };
   }
 
+  // ---- Live count over the open connection -----------------------------------------------------------------------
+  // The agent's phone sends the running totals here on every tap (no new HTTP request each time); the answer comes
+  // back on the same connection. Same rules as POST /live-counts: only at their own unit, newest count number wins.
+  private liveElections = new Map<string, { id: string | null; at: number }>();
+  private async liveElectionOf(user: AuthUser): Promise<string | null> {
+    const hit = this.liveElections.get(user.tid);
+    if (hit && Date.now() - hit.at < 30_000) return hit.id;
+    const { live } = await this.db.asUser(user, (q) => elections(q, user.tid));
+    this.liveElections.set(user.tid, { id: live, at: Date.now() });
+    return live;
+  }
+
+  @SubscribeMessage('live-count')
+  async liveCount(@ConnectedSocket() socket: Socket, @MessageBody() b: { pu?: string; seq?: number; counts?: Record<string, number>; invalid?: number; done?: boolean }) {
+    const user: AuthUser = socket.data.user;
+    if (!user) return { ok: false, status: 401, error: 'Sign in again' };
+    if (user.role !== 'agent' || user.level !== 'pu' || user.area !== b?.pu) return { ok: false, status: 403, error: 'You can only count at your own polling unit' };
+    if (!Number.isInteger(b.seq) || (b.seq as number) < 1 || typeof b.counts !== 'object' || b.counts === null) return { ok: false, status: 400, error: 'Not a live count' };
+    try {
+      const election = await this.liveElectionOf(user);
+      if (!election) return { ok: false, status: 400, error: 'No election is set up yet' };
+      const r = await saveLiveCount(this.db, { tenantId: user.tid, electionId: election, pu: b.pu, volunteerId: user.mid, counts: b.counts,
+        invalid: Number(b.invalid ?? 0), seq: b.seq as number, done: !!b.done, source: 'app' });
+      return { ok: true, ...r, everyMs: liveCountEveryMs() };
+    } catch (e) {
+      const status = (e as any)?.getStatus?.() ?? 500;
+      if (status >= 500) this.log.warn(`Live count: ${(e as Error).message}`);
+      return { ok: false, status, error: status >= 500 ? 'Could not save the count' : (e as Error).message };
+    }
+  }
+
   /** The two people of a direct chat (none for other chats); a chat's members never change, so they are kept */
   private members = new Map<string, string[]>();
   private async directMembers(channelId: string): Promise<string[]> {
@@ -136,6 +167,7 @@ export class LiveGateway implements OnGatewayConnection, OnApplicationBootstrap,
         if (e.case_id) to.add(rooms.case(e.case_id));
         break;
       case 'live_counts': case 'checkins': case 'unit_figure_updates':
+        if (e.t === 'live_counts') this.pushSoon();
         to.add(rooms.staff(tid));
         for (const code of chainOf(e.pu_code ?? '')) to.add(rooms.area(tid, code));
         break;
@@ -198,7 +230,26 @@ export class LiveGateway implements OnGatewayConnection, OnApplicationBootstrap,
     this.pushTimer.unref?.();
   }
 
+  /** A live count changed: the watching screens get the new totals now, not at the next round (counts a moment
+   *  apart, from many units, share one round) */
+  private soonTimer: ReturnType<typeof setTimeout> | null = null;
+  private pushSoon() {
+    if (this.soonTimer || !this.watches.size) return;
+    this.soonTimer = setTimeout(() => { this.soonTimer = null; void this.pushSummaries(); }, 150);
+    this.soonTimer.unref?.();
+  }
+
+  private pushing = false;
+  private pushAgain = false;
   private async pushSummaries() {
+    // one round at a time on this copy; a change during a round gets another round right after
+    if (this.pushing) { this.pushAgain = true; return; }
+    this.pushing = true;
+    try { await this.pushRound(); } finally { this.pushing = false; }
+    if (this.pushAgain) { this.pushAgain = false; await this.pushSummaries(); }
+  }
+
+  private async pushRound() {
     for (const [key, w] of this.watches) {
       if (!this.server.sockets.adapter.rooms.get(key)?.size) { this.watches.delete(key); continue; }
       try {

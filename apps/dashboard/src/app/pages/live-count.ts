@@ -99,7 +99,7 @@ export class LiveCountPage implements OnDestroy {
   private ui = inject(Ui);
   s = signal<Summary | null>(null);
   private area: string | null = null;
-  /** The server pushes the area's totals when they change (every few seconds at most); a slow full reload in case one was missed */
+  /** The server pushes the area's totals when they change (within a second); a slow full reload in case one was missed */
   private rt = inject(RuntimeSettings);
   private timer: ReturnType<typeof setInterval> | null = null;
   private unfollow: () => void = () => undefined;

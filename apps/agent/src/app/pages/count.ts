@@ -11,7 +11,7 @@ import { Clock } from '../core/clock';
 
 /**
  * Live count while ballots are sorted: the INEC official calls each ballot ("APC!", "Invalid!") and the
- * agent taps that button. Totals go to the situation room every few seconds.
+ * agent taps that button. Totals go to the situation room at once.
  */
 @Component({
   selector: 'page-count',

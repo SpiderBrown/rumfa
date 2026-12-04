@@ -70,3 +70,22 @@ export class HttpThrottlerGuard extends ThrottlerGuard {
     return ctx.getType() !== 'http' ? true : super.canActivate(ctx);
   }
 }
+
+/**
+ * Who a request counts against for the per-person limit: the member in the access token (read, not checked: a
+ * made-up token is refused by sign-in checks anyway, and the per-address ceiling still applies), else the address.
+ */
+export function personOrAddress(req: any): string {
+  const h = String(req.headers?.authorization ?? '');
+  const tok = h.startsWith('Bearer ') ? h.slice(7) : '';
+  const part = tok.split('.')[1];
+  if (part) {
+    try {
+      const p = JSON.parse(Buffer.from(part.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8'));
+      const id = p.mid ?? p.sid ?? p.sub;
+      if (typeof id === 'string' && id.length <= 64) return `p:${id}`;
+    } catch { /* not a token: count by address */ }
+  }
+  return `a:${String(req.ip ?? 'unknown')}`;
+}
+

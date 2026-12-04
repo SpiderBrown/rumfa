@@ -1,9 +1,13 @@
-import { BadRequestException, ConflictException, Body, Controller, Get, HttpCode, Param, ParseUUIDPipe, Patch, Post, Query } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, ConflictException, Body, Controller, Get, HttpCode, Param, ParseUUIDPipe, Patch, Post, Query } from '@nestjs/common';
 import { ApiBearerAuth, ApiProperty, ApiPropertyOptional, ApiTags } from '@nestjs/swagger';
 import { IsBoolean, IsIn, IsInt, IsObject, IsOptional, IsString, IsUUID, Matches, Max, MaxLength, Min } from 'class-validator';
 import { CurrentUser, Roles } from '../auth/decorators';
 import type { AuthUser } from '../auth/auth.types';
 import { Db } from '../database/db.service';
+import { shared } from '../common/shared-cache';
+
+/** Who may see results by area (as in public.results_by_area) */
+export const RESULTS_ROLES = ['analyst', 'supervisor', 'admin', 'legal', 'operator'];
 import { callFn, selectFn } from '../common/fn';
 import { ROOM } from './roles';
 
@@ -60,7 +64,9 @@ export class ResultsController {
     // NG, a state, LGA or ward; a zone (Z-NC) or a senatorial district (19-SD1). group: zone (the country) or senatorial (a state)
     const a = area && /^(NG|\d{2}(-\d{2}){0,2}|Z-(NC|NE|NW|SE|SS|SW)|\d{2}-SD\d)$/.test(area) ? area : 'NG';
     const g = group === 'zone' || group === 'senatorial' ? group : null;
-    return this.db.asUser(u, (q) => selectFn(q, 'results_by_area', { p_election: e, p_area: a, p_group: g }));
+    // (the same roles as the database function, checked here because the answer is shared between viewers)
+    if (!RESULTS_ROLES.includes(u.role)) throw new ForbiddenException('Not allowed');
+    return shared(`rba:${u.tid}:${e}:${a}:${g}`, () => this.db.asUser(u, (q) => selectFn(q, 'results_by_area', { p_election: e, p_area: a, p_group: g })));
   }
 
   /** Ask the agent's app to upload the full-resolution original of a sheet photo */

@@ -9,7 +9,9 @@ import { DataSource } from 'typeorm';
 export async function createTestApp(): Promise<{ app: INestApplication; ds: DataSource }> {
   const db = process.env.DB_NAME ?? 'rumfa_e2e';
   Object.assign(process.env, {
-    NODE_ENV: 'test', DB_NAME: db, DB_RUN_MIGRATIONS: 'true', OTP_MODE: 'fixed', FIXED_OTP: '246810',
+    NODE_ENV: 'test', DB_NAME: db,
+    // Tests change data and read it straight back: no shared summaries (the load tests turn it on themselves)
+    SUMMARY_CACHE_SECONDS: '0', DB_RUN_MIGRATIONS: 'true', OTP_MODE: 'fixed', FIXED_OTP: '246810',
     JWT_SECRET: 'e2e-secret-that-is-long-enough-for-tests', DB_USER: process.env.DB_USER ?? process.env.USER,
     DB_PASSWORD: process.env.DB_PASSWORD ?? '',
     // Always the local throwaway database and local files, never a hosted one from the shell or .env

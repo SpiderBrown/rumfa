@@ -9,6 +9,7 @@ import { Api } from '../../core/api';
 import { AgoPipe, Ui, label, minutesText as fmtMin, placeLine, reportsLine, type CasePlace } from '../../core/ui';
 import { AreaMap, type MapArea, type MapData } from '../../core/area-map';
 import { CaseDetailPage } from './case-detail';
+import { RuntimeSettings } from '../../core/runtime';
 import { RefImg } from '../../core/media';
 import { OTHER_QUEUE, QUEUE_KIND } from '../../core/queues';
 
@@ -120,6 +121,9 @@ const ROOM_NAME: Record<string, string> = { lga: 'LGA room', state: 'state room'
                 {{ t.label }} <b>{{ countOf(t.id) }}</b></button>
             }
           </div>
+          <span class="loaded muted" [matTooltip]="'Changes arrive as they happen; the whole list also reloads every ' + rt.value().roomFullReloadMinutes + ' min'">
+            @if (loadedAt(); as at) { Full list {{ at.getHours().toString().padStart(2, '0') }}:{{ at.getMinutes().toString().padStart(2, '0') }} }
+            <button class="relo r-focus" (click)="reloadAll()" aria-label="Reload the whole list"><mat-icon>refresh</mat-icon></button></span>
           <div class="r-seg" role="tablist" aria-label="Show as">
             <button role="tab" [class.on]="!mapMode()" [attr.aria-selected]="!mapMode()" (click)="setMap(false)"><mat-icon class="i">view_list</mat-icon>List</button>
             <button role="tab" [class.on]="mapMode()" [attr.aria-selected]="mapMode()" (click)="setMap(true)"><mat-icon class="i">map</mat-icon>Map</button>
@@ -189,6 +193,9 @@ const ROOM_NAME: Record<string, string> = { lga: 'LGA room', state: 'state room'
     .room { display: flex; flex-direction: column; gap: 16px; max-width: 1600px; }
     .head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 12px; }
     h1 { margin: 0; font-size: 26px; font-weight: 800; letter-spacing: -.01em; }
+    .loaded { display: inline-flex; align-items: center; gap: 2px; font-size: 12px; margin-left: auto; }
+    .relo { border: 0; background: none; padding: 2px; cursor: pointer; color: var(--r-muted); display: inline-grid; place-items: center; }
+    .relo mat-icon { font-size: 18px; width: 18px; height: 18px; }
     .levels { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
     .levels .r-seg button b { margin-left: 4px; }
     select.place { padding: 7px 9px; border: 1px solid var(--r-line); border-radius: 8px; font: inherit; font-size: 13.5px; background: #fff; max-width: 220px; }
@@ -376,6 +383,10 @@ export class QueuePage implements OnDestroy {
   private stopLive: () => void;
   private timer = setInterval(() => { this.tick.update((n) => n + 1); }, 15_000);
   private countsTimer = setInterval(() => void this.loadCounts(), 30_000);
+  rt = inject(RuntimeSettings);
+  private fullTimer: ReturnType<typeof setInterval> | null = null;
+  /** When the whole list was last loaded (changed cases arrive one by one in between) */
+  loadedAt = signal<Date | null>(null);
 
   private kindOf = computed(() => Object.fromEntries(this.queues().map((q) => [q.queue_id, q])));
 
@@ -427,11 +438,23 @@ export class QueuePage implements OnDestroy {
       this.roomStaff.set(s);
       this.staff.set(Object.fromEntries(s.map((x) => [x.id, x.full_name])));
     }).catch(() => {});
-    // Live: any case change in my area reloads the list (a burst of changes reloads once)
+    // Live: only the cases that changed are fetched and put in place (a burst of changes goes in one go); the
+    // queue counts and the map follow a moment later. The whole list still reloads every few minutes (Rumfa
+    // Console sets how often), in case a change was missed.
+    const changed = new Set<string>();
     let pending: ReturnType<typeof setTimeout> | null = null;
-    this.stopLive = this.api.onChange(() => {
-      pending ??= setTimeout(() => { pending = null; void this.load(); void this.loadCounts(); if (this.mapMode()) void this.loadMap(); }, 400);
+    let countsPending: ReturnType<typeof setTimeout> | null = null;
+    this.stopLive = this.api.onChange((c) => {
+      if (c.id) changed.add(c.id);
+      pending ??= setTimeout(() => { pending = null; const ids = [...changed]; changed.clear(); void this.applyChanges(ids); }, 400);
+      countsPending ??= setTimeout(() => { countsPending = null; void this.loadCounts(); if (this.mapMode()) void this.loadMap(); }, 2000);
     }, ['cases']);
+    this.rt.start();
+    effect(() => {
+      const every = this.rt.value().roomFullReloadMinutes * 60_000;
+      if (this.fullTimer) clearInterval(this.fullTimer);
+      this.fullTimer = setInterval(() => void this.load(), every);
+    });
     try { this.mapMode.set(localStorage.getItem('rumfa.room.map') === '1'); } catch { /* private mode */ }
     // The map is drawn once its box is on the page
     effect(() => {
@@ -443,7 +466,7 @@ export class QueuePage implements OnDestroy {
     });
   }
 
-  ngOnDestroy() { clearInterval(this.timer); clearInterval(this.countsTimer); this.stopLive(); this.areaMap?.destroy(); }
+  ngOnDestroy() { clearInterval(this.timer); clearInterval(this.countsTimer); if (this.fullTimer) clearInterval(this.fullTimer); this.stopLive(); this.areaMap?.destroy(); }
 
   async load() {
     // Since midnight in Lagos, for Resolved today
@@ -455,8 +478,26 @@ export class QueuePage implements OnDestroy {
         this.api.get<CaseRow[]>('/cases', { status: 'resolved,closed,merged', sinceHours }),
       ]);
       this.openCases.set(open); this.resolvedCases.set(done);
+      this.loadedAt.set(new Date());
     } catch (e) { this.ui.error(e); }
   }
+
+  /** Put changed cases in place: fetch each one (many at once: reload the whole list instead) */
+  private async applyChanges(ids: string[]) {
+    if (!ids.length) return;
+    if (ids.length > 25) { await this.load(); return; }
+    const rows = await Promise.all(ids.map((id) => this.api.get<CaseRow[]>('/cases', { id }).then((r) => ({ id, row: r[0] ?? null }), () => null)));
+    for (const x of rows) {
+      if (!x) continue;
+      const drop = (l: CaseRow[]) => l.filter((c) => c.id !== x.id);
+      let open = drop(this.openCases()), done = drop(this.resolvedCases());
+      if (x.row) {
+        if (CLOSED.includes(x.row.status)) done = [x.row, ...done]; else open = [x.row, ...open];
+      }
+      this.openCases.set(open); this.resolvedCases.set(done);
+    }
+  }
+  reloadAll() { void this.load(); void this.loadCounts(); }
   async loadCounts() { this.queues.set(await this.api.get<QueueCount[]>('/queues/counts').catch(() => this.queues())); }
 
   setView(v: View) { this.view.set(v); }

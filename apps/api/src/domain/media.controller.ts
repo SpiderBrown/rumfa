@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, ForbiddenException, Get, HttpCode, NotFoundException, Param, Post, Put, Query, Req, Res } from '@nestjs/common';
+import { BadRequestException, Body, Controller, ForbiddenException, Get, HttpCode, NotFoundException, Param, Post, Put, Query, Req, Res, ServiceUnavailableException } from '@nestjs/common';
 import { ApiBearerAuth, ApiExcludeEndpoint, ApiOperation, ApiProperty, ApiPropertyOptional, ApiTags } from '@nestjs/swagger';
 import { IsBoolean, IsIn, IsInt, IsOptional, IsString, IsUUID, Matches, Min } from 'class-validator';
 import type { Request, Response } from 'express';
@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { CurrentUser, Public } from '../auth/decorators';
 import type { AuthUser } from '../auth/auth.types';
 import { Db } from '../database/db.service';
+import { runtime } from '../common/runtime';
 import { SkipThrottle } from '@nestjs/throttler';
 import { StorageService, type Bucket } from '../common/storage.service';
 import { ROOM } from './roles';
@@ -53,6 +54,7 @@ export class MediaController {
   @ApiOperation({ summary: 'Short-lived link to upload one photo, clip, voice note or document' })
   async upload(@CurrentUser() u: AuthUser, @Body() d: UploadDto) {
     const k = KINDS[d.kind];
+    if (d.kind === 'chat' && !runtime().chatMedia) throw new ServiceUnavailableException('Photos and voice notes in chats are paused for now. Send a text message.');
     if (k.roles && !k.roles.includes(u.role)) throw new ForbiddenException('Your role cannot upload this');
     if (!k.ext.includes(d.ext)) throw new BadRequestException(`Allowed file types: ${k.ext.join(', ')}`);
     const path = `${u.tid}/${d.kind}/${d.pu ?? u.mid}/${randomUUID()}.${d.ext}`;

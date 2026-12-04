@@ -75,6 +75,8 @@ export function startWorker(ds: DataSource): { stop: () => Promise<void> } {
 
   const timers = [
     every('tick', workerConfig.tickSeconds, () => q(`select public.svc_tick()`)),   // case and callback deadlines
+    // Saved results: compare with IReV, open a case when changed, tell the agent (the API only saves; see election_day_load)
+    every('results', 2, () => q(`select public.svc_process_result_jobs(100)`)),
     every('outbox', 5, () => drainOutbox()),
     every('topups', 15, () => processTopups()),
     every('ocr-agent', 30, () => ocrPendingAgentPhotos()),

@@ -19,9 +19,15 @@ interface Device { phone: string; deviceId: string; deviceSecret: string }
 export type SignIn = { done: true } | { done: false; selectToken: string; memberships: Membership[] };
 
 export class ApiError extends Error {
+  /** The server is busy (503) or this person sent too much (429): wait this long (seconds) before trying again */
+  retryAfter: number | null = null;
   constructor(public status: number, message: string) { super(message); }
-  get network() { return this.status === 0 || this.status >= 500; }
+  /** Worth trying again later: no connection, the server busy or failing, or too many requests */
+  get network() { return this.status === 0 || this.status >= 500 || this.status === 429; }
 }
+
+/** Wait the server's time plus a random spread (75–150 %), so phones told "busy" don't all come back in the same second */
+export function spread(seconds: number): number { return Math.round(seconds * 1000 * (0.75 + Math.random() * 0.75)); }
 
 const K = { device: 'rumfa.device', session: 'rumfa.session', context: 'rumfa.context' };
 const read = <T>(k: string): T | null => { try { return JSON.parse(localStorage.getItem(k) ?? 'null'); } catch { return null; } };
@@ -164,6 +170,9 @@ export class Api {
     localStorage.removeItem(K.device);
   }
 
+  /** Set by the outbox: how many things wait to be sent */
+  outboxWaiting: () => number = () => 0;
+
   // ---- HTTP -------------------------------------------------------------------------------------
   get<T = any>(path: string, query?: Record<string, unknown>) { return this.call<T>('GET', path + qs(query)); }
   post<T = any>(path: string, body?: unknown) { return this.call<T>('POST', path, body); }
@@ -174,6 +183,8 @@ export class Api {
     const headers: Record<string, string> = {};
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     if (auth && this.sess) headers['Authorization'] = `Bearer ${this.sess.accessToken}`;
+    // What this phone still has to send (the room's health screen adds them up)
+    if (auth && this.sess) { headers['X-Outbox-Waiting'] = String(this.outboxWaiting()); if (this.device) headers['X-Device-Id'] = this.device.deviceId; }
     let res: Response;
     try {
       res = await fetch(`${this.base}/api/v1${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
@@ -186,8 +197,14 @@ export class Api {
     }
     if (res.status === 204) return undefined as T;
     const text = await res.text();
-    const data = text ? JSON.parse(text) : null;
-    if (!res.ok) throw new ApiError(res.status, Array.isArray(data?.message) ? data.message.join('; ') : data?.message ?? `Request failed (${res.status})`);
+    // (a proxy in front of the API may answer with a page, not JSON, when it is overloaded)
+    let data: any = null;
+    try { data = text ? JSON.parse(text) : null; } catch { data = null; }
+    if (!res.ok) {
+      const err = new ApiError(res.status, Array.isArray(data?.message) ? data.message.join('; ') : data?.message ?? `Request failed (${res.status})`);
+      if (res.status === 503 || res.status === 429) err.retryAfter = Number(res.headers.get('Retry-After')) || Number(data?.retryAfter) || 30;
+      throw err;
+    }
     return data as T;
   }
 

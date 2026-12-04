@@ -3,6 +3,7 @@ import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { CurrentUser, Roles } from '../auth/decorators';
 import type { AuthUser } from '../auth/auth.types';
 import { Db } from '../database/db.service';
+import { shared } from '../common/shared-cache';
 import { elections } from '../common/fn';
 import { ROOM } from './roles';
 import { spreadAround, spreadInside, type Spot } from './approx-places';
@@ -93,6 +94,16 @@ export class MapController {
   @ApiOperation({ summary: 'Sub-areas of an area with votes, reporting and open issues (defaults to your own area)' })
   async map(@CurrentUser() u: AuthUser, @Query('parent') parentQ?: string, @Query('election') electionQ?: string,
             @Query('group') groupQ?: string) {
+    // One calculation for everyone in the client looking at the same area with the same view (common/shared-cache);
+    // the access checks run first, for each person
+    const scope = mapScope(u);
+    const parent = (parentQ || scope).trim();
+    if (!/^(NG|\d{2}(-\d{2}){0,2}|\d{2}-SD\d)$/.test(parent) && !isZone(parent)) throw new BadRequestException('Unknown area');
+    if (isZone(parent) ? scope !== 'NG' : !inScope(scope, /^\d{2}-SD\d$/.test(parent) ? parent.slice(0, 2) : parent)) throw new ForbiddenException('That area is outside yours');
+    return shared(`map:${u.tid}:${scope}:${parent}:${electionQ ?? ''}:${groupQ ?? ''}`, () => this.compute(u, parentQ, electionQ, groupQ));
+  }
+
+  private async compute(u: AuthUser, parentQ?: string, electionQ?: string, groupQ?: string) {
     const scope = mapScope(u);
     const parent = (parentQ || scope).trim();
     if (!/^(NG|\d{2}(-\d{2}){0,2}|\d{2}-SD\d)$/.test(parent) && !isZone(parent)) throw new BadRequestException('Unknown area');

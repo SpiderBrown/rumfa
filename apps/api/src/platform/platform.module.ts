@@ -2,6 +2,7 @@ import { PlatformContactsController } from './platform-contacts.controller';
 import { PlatformIrevController } from './platform-irev.controller';
 import { PlatformJobsController } from './platform-jobs.controller';
 import { PlatformProvidersController } from './platform-providers.controller';
+import { PlatformLoadController } from './platform-load.controller';
 import { PlatformTopupsController } from './platform-topups.controller';
 import { Module } from '@nestjs/common';
 import { AuthModule } from '../auth/auth.module';
@@ -13,7 +14,7 @@ import { PlatformJobs, PlatformPlacesController } from './platform-places.contro
 /** The Rumfa Console's API (/platform/...): Rumfa staff only, separate from every client's data access. */
 @Module({
   imports: [AuthModule],
-  controllers: [PlatformAuthController, PlatformClientsController, PlatformDataController, PartyLogoController, PlatformPlacesController, PlatformContactsController, PlatformIrevController, PlatformJobsController, PlatformProvidersController, PlatformTopupsController],
+  controllers: [PlatformAuthController, PlatformClientsController, PlatformDataController, PartyLogoController, PlatformPlacesController, PlatformContactsController, PlatformIrevController, PlatformJobsController, PlatformProvidersController, PlatformTopupsController, PlatformLoadController],
   providers: [PlatformJobs],
 })
 export class PlatformModule {}

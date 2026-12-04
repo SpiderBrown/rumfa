@@ -1,6 +1,7 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import type { AuthUser } from '../auth/auth.types';
 import { Db } from '../database/db.service';
+import { runtime } from '../common/runtime';
 import { ProvidersService } from '../common/providers.service';
 import { requireCallMode } from '../common/tenant-settings';
 import { publishChange } from '../live/live-bus';
@@ -29,6 +30,7 @@ export class AppCallsService {
 
   /** Starts ringing `calleeId`. The caller joins the call room at once and waits for an answer. */
   async start(u: AuthUser, calleeId: string, opts: { caseId?: string; reason?: string } = {}) {
+    if (!runtime().appCalls) throw new ServiceUnavailableException('Calls in the app are paused for now. Use a phone call.');
     await requireCallMode(this.db, u.tid, 'inapp');
     this.providers.livekitReady();
     if (calleeId === u.mid) throw new BadRequestException('You cannot call yourself');
@@ -123,6 +125,7 @@ export class AppCallsService {
 
   /** Rings everyone in the app into one room. The caller joins at once. */
   async startGroup(u: AuthUser, area: string, roles: string[], title: string) {
+    if (!runtime().appCalls) throw new ServiceUnavailableException('Calls in the app are paused for now. Use a phone call.');
     await requireCallMode(this.db, u.tid, 'inapp');
     this.providers.livekitReady();
     const a = await this.groupAudience(u, area, roles);

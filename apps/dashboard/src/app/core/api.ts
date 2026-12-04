@@ -11,6 +11,7 @@ export interface Me {
   id: string; tenant_id: string; full_name: string; phone: string; email: string | null; role: string; level: string;
   area_code: string; languages: string[]; brand: string;
 }
+export interface SummaryPush { summary: 'live-count' | 'results'; area: string; election: string; group: string | null; data: any }
 export interface Change { t: string; op: string; id?: string; case_id?: string; channel_id?: string; status?: string; pu_code?: string }
 interface Session { accessToken: string; refreshToken: string; expiresIn: number; membership: { mid: string; tid: string; brand: string; role: string } }
 
@@ -189,6 +190,7 @@ export class Api {
       auth: (cb) => cb({ token: this.session?.accessToken ?? '' }),
     });
     this.socket.on('change', (c: Change) => this.listeners.forEach((l) => l(c)));
+    this.socket.on('summary', (x: SummaryPush) => this.summaryListeners.forEach((l) => l(x)));
     this.socket.on('connect', () => this.live.set(true));
     this.socket.on('disconnect', () => this.live.set(false));
     this.socket.on('connect', () => this.subscriptions.forEach((s) => this.socket!.emit('subscribe', JSON.parse(s))));
@@ -205,8 +207,17 @@ export class Api {
     this.listeners.add(l);
     return () => this.listeners.delete(l);
   }
-  /** Receive a case's timeline or a conversation's messages (the server checks access). */
-  follow(target: { case?: string; channel?: string }): () => void {
+  /** Summaries the server pushes (live count, results by area) to screens that follow them */
+  private summaryListeners = new Set<(s: SummaryPush) => void>();
+  onSummary(fn: (s: SummaryPush) => void): () => void {
+    this.summaryListeners.add(fn);
+    return () => this.summaryListeners.delete(fn);
+  }
+  /**
+   * Receive a case's timeline or a conversation's messages, or have a summary pushed (live count, results by area)
+   * instead of asking for it again and again. The server checks access.
+   */
+  follow(target: { case?: string; channel?: string; summary?: 'live-count' | 'results'; area?: string; election?: string; group?: string }): () => void {
     const key = JSON.stringify(target);
     this.subscriptions.add(key);
     this.socket?.emit('subscribe', target);

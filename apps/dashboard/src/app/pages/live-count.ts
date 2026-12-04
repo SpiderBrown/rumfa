@@ -1,8 +1,9 @@
-import { Component, OnDestroy, computed, inject, signal } from '@angular/core';
+import { Component, effect, OnDestroy, computed, inject, signal } from '@angular/core';
 import { DecimalPipe, PercentPipe } from '@angular/common';
 import { MatIconModule } from '@angular/material/icon';
 import { partyColour } from '@rumfa/shared';
 import { Api } from '../core/api';
+import { RuntimeSettings } from '../core/runtime';
 import { Ui, AgoPipe } from '../core/ui';
 
 interface Agg { units: number; counting: number; done: number; ballots: number; invalid: number; votes: Record<string, number>; updatedAt: string | null }
@@ -98,21 +99,41 @@ export class LiveCountPage implements OnDestroy {
   private ui = inject(Ui);
   s = signal<Summary | null>(null);
   private area: string | null = null;
-  private timer = setInterval(() => void this.load(), 5000);
-  private stopLive = this.api.onChange(() => void this.load(), ['live_counts']);
+  /** The server pushes the area's totals when they change (every few seconds at most); a slow full reload in case one was missed */
+  private rt = inject(RuntimeSettings);
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private unfollow: () => void = () => undefined;
+  private stopPush = this.api.onSummary((x) => {
+    if (x.summary !== 'live-count' || x.area !== this.area) return;
+    this.s.update((cur) => cur ? { ...cur, ...x.data } : cur);
+  });
 
   rows = computed(() => [...(this.s()?.children ?? [])].sort((a, b) => b.ballots - a.ballots || a.name.localeCompare(b.name)));
 
-  constructor() { void this.load(); }
-  ngOnDestroy() { clearInterval(this.timer); this.stopLive(); }
+  constructor() {
+    this.rt.start();
+    void this.load();
+    effect(() => {
+      const every = this.rt.value().screenSafetyRefreshSeconds * 1000;
+      if (this.timer) clearInterval(this.timer);
+      this.timer = setInterval(() => void this.load(), every);
+    });
+  }
+  ngOnDestroy() { if (this.timer) clearInterval(this.timer); this.stopPush(); this.unfollow(); }
 
   async load() {
     try {
       const d = await this.api.get<Summary>('/live-counts/summary', { area: this.area ?? undefined });
       this.s.set(d);
       this.area = d.area;
-    } catch (e) { this.ui.error(e); clearInterval(this.timer); }
+      if (d.area !== this.followed) {
+        this.unfollow();
+        this.unfollow = this.api.follow({ summary: 'live-count', area: d.area });
+        this.followed = d.area;
+      }
+    } catch (e) { this.ui.error(e); }
   }
+  private followed: string | null = null;
 
   open(code: string) { this.area = code; void this.load(); }
   level(l: string) { return LEVEL_NAME[l] ?? l; }

@@ -572,6 +572,23 @@ describe('Rumfa Console (e2e)', () => {
     expect(g.updatedBy).toBe('Test Staff');
     expect((await ds.query(`select count(*)::int n from public.platform_audit where action = 'providers.order'`))[0].n).toBeGreaterThan(0);
     await http.post(api('/platform/providers/test-sms')).set(as(st.access)).send({ phone: 'not a phone' }).expect(400);
+    // The test message can be edited; empty sends the standard text; at most three SMS pages
+    {
+      const realFetch = global.fetch;
+      const sent: string[] = [];
+      global.fetch = (async (_url: any, init: any) => {
+        sent.push(JSON.parse(String(init?.body ?? '{}')).body ?? '');
+        return new Response(JSON.stringify({ status: 'success', data: { message_id: 'm1', cost: 5 } }));
+      }) as any;
+      try {
+        await http.post(api('/platform/providers/test-sms')).set(as(st.access)).send({ phone: '08031234567', provider: 'bulksmsnigeria', message: '  Hello agents, testing the new route  ' }).expect(200);
+        await http.post(api('/platform/providers/test-sms')).set(as(st.access)).send({ phone: '08031234567', provider: 'bulksmsnigeria', message: '' }).expect(200);
+        await http.post(api('/platform/providers/test-sms')).set(as(st.access)).send({ phone: '08031234567', provider: 'bulksmsnigeria', message: 'x'.repeat(460) }).expect(400);
+      } finally { global.fetch = realFetch; }
+      expect(sent).toEqual(['Hello agents, testing the new route', 'Rumfa: test SMS from the Rumfa Console. No reply needed.']);
+      const [a] = await ds.query(`select details as data from public.platform_audit where action = 'providers.test_sms' order by id desc limit 1`);
+      expect(a.data.message).toBe('Rumfa: test SMS from the Rumfa Console. No reply needed.');
+    }
     await http.post(api('/platform/providers/test-sms')).set(as(st.access)).send({ phone: '08031234567', provider: 'africastalking' }).expect(400);
     await http.get(api('/platform/providers')).set(as(clientAdmin)).expect(401);
     await ds.query(`delete from public.platform_settings where key = 'providers'`);
@@ -673,5 +690,28 @@ describe('Rumfa Console (e2e)', () => {
       await ds.query(`delete from public.platform_settings where key = 'providers'`); forgetProviderOrder();
       process.env.AIRTIMENIGERIA_TOKEN = ''; process.env.VTPASS_API_KEY = ''; process.env.VTPASS_SECRET_KEY = '';
     }
+  });
+
+  it('load and health: controls with ranges and defaults, saved and reset; the health numbers', async () => {
+    const st = await signUp('load-staff@rumfa.test', 'staff');
+    const sup = await signUp('load-support@rumfa.test', 'support');
+    let r = (await http.get(api('/platform/runtime')).set(as(st.access)).expect(200)).body;
+    expect(r.settings).toMatchObject({ liveCountEverySeconds: 5, urgentOnly: false, chatMedia: true });
+    expect(r.ranges.liveCountEverySeconds).toEqual([2, 120]);
+    await http.put(api('/platform/runtime')).set(as(st.access)).send({ liveCountEverySeconds: 500 }).expect(400);
+    await http.put(api('/platform/runtime')).set(as(st.access)).send({ nonsense: 1 }).expect(400);
+    await http.put(api('/platform/runtime')).set(as(sup.access)).send({ liveCountEverySeconds: 10 }).expect(403);   // support can look, not change
+    r = (await http.put(api('/platform/runtime')).set(as(st.access)).send({ liveCountEverySeconds: 10, chatMedia: false }).expect(200)).body;
+    expect(r.settings).toMatchObject({ liveCountEverySeconds: 10, chatMedia: false, summaryPushSeconds: 3 });
+    expect(r.updatedBy).toBeTruthy();
+    r = (await http.post(api('/platform/runtime/reset')).set(as(st.access)).expect(200)).body;
+    expect(r.settings).toEqual(r.defaults);
+    const log = (await ds.query(`select action from public.platform_audit where action like 'runtime.%' order by id`)).map((x: any) => x.action);
+    expect(log).toEqual(['runtime.change', 'runtime.reset']);
+
+    const h = (await http.get(api('/platform/health')).set(as(sup.access)).expect(200)).body;
+    expect(h).toMatchObject({ api: { copies: expect.any(Number) }, database: { connections: expect.any(Number), max_connections: expect.any(Number) },
+      queues: { results: expect.any(Number), notifications: expect.any(Number) }, flow: { live_counts_last_minute: expect.any(Number) } });
+    await http.get(api('/platform/health')).set(as(clientAdmin)).expect(401);
   });
 });

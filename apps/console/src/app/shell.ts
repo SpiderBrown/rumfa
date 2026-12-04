@@ -84,6 +84,7 @@ export class Shell {
       { path: '/data-plans', icon: 'signal_cellular_alt', label: 'Data plans' },
     ] },
     { title: 'Platform', links: [
+      { path: '/load', icon: 'monitor_heart', label: 'Load and health' },
       { path: '/staff', icon: 'badge', label: 'Staff' },
       { path: '/activity', icon: 'history', label: 'Activity' },
     ] },

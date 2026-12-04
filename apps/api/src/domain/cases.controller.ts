@@ -1,4 +1,4 @@
-import { Body, Controller, Get, HttpCode, NotFoundException, Param, ParseUUIDPipe, Post, Query } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, HttpCode, NotFoundException, Param, ParseUUIDPipe, Post, Query } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiProperty, ApiPropertyOptional, ApiTags } from '@nestjs/swagger';
 import { IsBoolean, IsIn, IsOptional, IsString, IsUUID, MaxLength, MinLength } from 'class-validator';
 import { Addon, CurrentUser, Roles } from '../auth/decorators';
@@ -39,7 +39,9 @@ export class CasesController {
   /** Cases the caller may see (the database decides by role and area). */
   @Get('cases')
   async list(@CurrentUser() user: AuthUser, @Query('status') status?: string, @Query('queue') queue?: string, @Query('mine') mine?: string,
-       @Query('sinceHours') sinceHours?: string) {
+       @Query('sinceHours') sinceHours?: string, @Query('id') id?: string) {
+    // id: just this case (the room fetches one changed case instead of reloading its whole list)
+    if (id !== undefined && !/^[0-9a-f-]{36}$/i.test(id)) throw new BadRequestException('Unknown case');
     return withCasePlaces(this.db, await this.db.asUser(user, (q) => q(
       // alert_count: reports from automatic checks (no person), so "reports from people" can be told apart
       // reporter: who reported it first; photos: how many photos and videos came with the reports; thumb: the first photo
@@ -57,8 +59,9 @@ export class CasesController {
           and ($3::uuid is null or queue_id = $3)
           and ($4::boolean is not true or assigned_to = $5)
           and ($6::int is null or updated_at >= now() - make_interval(hours => $6))
+          and ($7::uuid is null or c.id = $7)
         order by created_at desc limit 500`,
-      [user.tid, status || null, queue || null, mine === 'true', user.mid, sinceHours ? Number(sinceHours) : null])));
+      [user.tid, status || null, queue || null, mine === 'true', user.mid, sinceHours ? Number(sinceHours) : null, id ?? null])));
   }
 
   @Get('queues/counts') @Roles(...ROOM)

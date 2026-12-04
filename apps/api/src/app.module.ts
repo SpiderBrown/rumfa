@@ -3,6 +3,8 @@ import { ConfigModule } from '@nestjs/config';
 import { APP_GUARD } from '@nestjs/core';
 import { ApiTags } from '@nestjs/swagger';
 import { ThrottlerModule } from '@nestjs/throttler';
+import { runtime } from './common/runtime';
+import { personOrAddress } from './auth/guards';
 import { HttpThrottlerGuard } from './auth/guards';
 import { DataSource } from 'typeorm';
 import { AuthModule } from './auth/auth.module';
@@ -30,7 +32,13 @@ class HealthController {
   imports: [
     // Tests never read .env: it may point at a real database (see test/setup.ts)
     ConfigModule.forRoot({ isGlobal: true, load: [configuration], ignoreEnvFile: process.env.NODE_ENV === 'test' }),
-    ThrottlerModule.forRoot([{ ttl: 60_000, limit: 600 }]),
+    // Requests per minute per signed-in person (Nigerian networks put thousands of phones behind one internet
+    // address, so counting by address would block real agents), plus a much higher ceiling per address. Sign-in and
+    // other requests without a token count by address. Both are set in Rumfa Console → Load and health.
+    ThrottlerModule.forRoot([
+      { name: 'default', ttl: 60_000, limit: () => runtime().personPerMinute, getTracker: personOrAddress },
+      { name: 'address', ttl: 60_000, limit: () => runtime().addressPerMinute, getTracker: (req: any) => String(req.ip ?? 'unknown') },
+    ]),
     DatabaseModule,
     CommonModule,
     AuthModule,

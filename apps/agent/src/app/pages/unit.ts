@@ -15,6 +15,7 @@ import { DayJourney } from '../core/day';
 import { IrevChecks } from '../core/irev-checks';
 import { TASK_TYPES, Tasks, type FieldTask } from '../core/tasks';
 import { LiveCount } from '../core/live-count';
+import { ResultStatus } from '../core/result-status';
 import { type Stage, UnitFiguresService } from '../core/unit-figures';
 
 const ITEM = Object.fromEntries(UNIT_FIGURE_ITEMS.map((i) => [i.key, i]));
@@ -162,6 +163,13 @@ const ITEM = Object.fromEntries(UNIT_FIGURE_ITEMS.map((i) => [i.key, i]));
                     <div class="task" [class.ok]="resultSent()">
                       <div class="q">{{ t('The announced figures, the votes for each party and a photo of the signed sheet') }}</div>
                       <div class="sub">{{ resultSent() ? t('Result sent') : t('The figures you already sent are filled in for you.') }}</div>
+                      @if (resultStatus.latest(); as r) {
+                        <!-- What the server found when it checked the result (also sent as a notification) -->
+                        <div class="outcome" [class.review]="r.review_needed" [class.wait]="!r.processed_at">
+                          <ion-icon [name]="!r.processed_at ? 'time-outline' : r.review_needed ? 'alert-circle' : 'checkmark-circle'" />
+                          <span>{{ r.processed_at ? r.outcome : t('Saved. Checking it now…') }}</span>
+                        </div>
+                      }
                       <ion-button expand="block" [fill]="resultSent() ? 'outline' : 'solid'" routerLink="/result">
                         <ion-icon slot="start" name="document-text" />{{ resultSent() ? t('Correct the result') : t('Fill in the result sheet') }}</ion-button>
                     </div>
@@ -268,6 +276,9 @@ const ITEM = Object.fromEntries(UNIT_FIGURE_ITEMS.map((i) => [i.key, i]));
     .field input { width: 100%; font-size: 22px; padding: 12px 14px; border: 1.5px solid #d5dae1; border-radius: 14px; background: #fff; }
     input:focus { outline: none; border-color: var(--r-accent); box-shadow: 0 0 0 3px rgba(15,118,110,.15); }
     .warn { color: #b45309; font-size: 14px; margin: 6px 0; } .hint { color: var(--ion-color-medium); font-size: 13px; margin: 0 0 6px; }
+    .outcome { display: flex; gap: 8px; align-items: flex-start; margin: 6px 0 8px; padding: 8px 10px; border-radius: 12px; background: #ecfdf3; color: #14532d; font-size: 13.5px; }
+    .outcome ion-icon { font-size: 18px; flex: none; margin-top: 1px; }
+    .outcome.review { background: #fff7ed; color: #7c2d12; } .outcome.wait { background: #f1f5f9; color: var(--r-ink-2); }
     .acc-now { display: flex; align-items: baseline; gap: 8px; margin: 6px 0 8px; } .acc-now b { font-size: 30px; } .acc-now span { color: var(--r-muted); font-size: 13px; }
     .center { text-align: center; }
     .hist { margin-top: 10px; font-size: 14px; } .hist div { display: flex; gap: 10px; align-items: baseline; padding: 4px 0; border-bottom: 1px solid #e5e7eb; }
@@ -302,7 +313,8 @@ export default class UnitPage {
   tasks = inject(Tasks);
   taskIcon(k: FieldTask) { return (TASK_TYPES[k.task_type] ?? TASK_TYPES.go_there).icon; }
   openTask(id: string) { void this.router.navigate(['/task', id]); }
-  constructor() { this.tasks.start(); if (this.api.isAgent()) { void this.lc.open(); this.irev.watch(() => this.resultSent()); } }
+  resultStatus = inject(ResultStatus);
+  constructor() { this.tasks.start(); if (this.api.isAgent()) { void this.lc.open(); this.irev.watch(() => this.resultSent()); this.resultStatus.start(); } }
 
   /** The Report button shrinks to an icon while scrolling down, so it never covers what the agent is reading */
   compact = signal(false);

@@ -3,6 +3,7 @@ import request from 'supertest';
 import { io, type Socket } from 'socket.io-client';
 import { DataSource } from 'typeorm';
 import { createTestApp, sessionFor } from './setup';
+import { loadRuntime } from '../src/common/runtime';
 
 const P = (n: string) => `b0000000-0000-4000-8000-0000000000${n}`;
 const SUP = P('03'), AGENT3 = P('20'), AGENT4 = P('21');
@@ -66,5 +67,33 @@ describe('Live updates (e2e)', () => {
     await settle();
     expect(gotSup.some((e) => e.t === 'case_events' && e.case_id === caseId)).toBe(true);
     expect(gotB).toEqual([]);
+  });
+
+  it('summaries are pushed: a screen watching an area gets its live count once something changes there, not by asking', async () => {
+    await ds.query(`insert into public.platform_settings (key, value) values ('runtime', '{"summaryPushSeconds": 1}') on conflict (key) do update set value = excluded.value`);
+    await loadRuntime((sql, p) => ds.query(sql, p));
+    try {
+      const sup = await connect(tok[SUP]);
+      const agent = await connect(tok[AGENT3]);
+      const got: any[] = [];
+      sup.on('summary', (x) => got.push(x));
+      const ack = (s: Socket, body: object) => new Promise<any>((r) => s.emit('subscribe', body, r));
+      expect(await ack(sup, { summary: 'live-count', area: '19-28' })).toEqual({ ok: true });
+      expect(await ack(agent, { summary: 'live-count', area: '19-28' })).toEqual({ ok: false });   // agents don't watch areas
+      expect(await ack(sup, { summary: 'live-count', area: '20' })).toEqual({ ok: false });        // outside the supervisor's area
+      await request(app.getHttpServer()).post('/api/v1/live-counts').set('Authorization', `Bearer ${tok[AGENT3]}`)
+        .send({ pu: '19-28-02-003', seq: 800001, counts: { APC: 7, PDP: 3 }, invalid: 1 }).expect(200);
+      for (let i = 0; i < 30 && !got.some((x) => x.data?.ballots >= 11); i++) await new Promise((r) => setTimeout(r, 200));
+      const push = got.find((x) => x.data?.ballots >= 11);
+      expect(push).toMatchObject({ summary: 'live-count', area: '19-28', data: { area: '19-28', childLevel: 'ward' } });
+      // Nothing changed: no new push
+      const n = got.length;
+      await new Promise((r) => setTimeout(r, 1500));
+      expect(got.length).toBe(n);
+    } finally {
+      await ds.query(`delete from public.platform_settings where key = 'runtime'`);
+      await loadRuntime((sql, p) => ds.query(sql, p));
+      await ds.query(`delete from public.live_counts where seq = 800001`);
+    }
   });
 });

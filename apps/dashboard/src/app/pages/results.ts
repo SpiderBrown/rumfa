@@ -1,4 +1,4 @@
-import { Component, OnDestroy, computed, inject, signal } from '@angular/core';
+import { Component, effect, OnDestroy, computed, inject, signal } from '@angular/core';
 import { DecimalPipe } from '@angular/common';
 import { RouterLink } from '@angular/router';
 import { MatButtonModule } from '@angular/material/button';
@@ -6,6 +6,7 @@ import { MatIconModule } from '@angular/material/icon';
 import { MatTooltipModule } from '@angular/material/tooltip';
 import { partyColour } from '@rumfa/shared';
 import { Api } from '../core/api';
+import { RuntimeSettings } from '../core/runtime';
 import { Ui } from '../core/ui';
 import { UnitCompare } from '../core/unit-compare';
 
@@ -209,7 +210,16 @@ export class ResultsPage implements OnDestroy {
   source = signal<Source>('ours');
   loading = signal(true);
   updated = signal('');
-  private timer = setInterval(() => void this.load(), 60_000);
+  /** The server pushes this area's figures when they change; the full reload (with tallies and the estimate) stays as a slower check */
+  private rt = inject(RuntimeSettings);
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private unfollow: () => void = () => undefined;
+  private followed = '';
+  private stopPush = this.api.onSummary((x) => {
+    if (x.summary !== 'results' || x.area !== this.area() || (x.group ?? null) !== (this.group() ?? null)) return;
+    this.rows.set(x.data);
+    this.updated.set(new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }));
+  });
 
   /** Grouping, shared with Election day and the full map: Nigeria by zone, a state by senatorial district */
   zones = signal(read('rumfa.map.zones') === '1');
@@ -266,8 +276,16 @@ export class ResultsPage implements OnDestroy {
       margin: Math.round(e.margin * 1000) / 10, reported: e.units_reported, sample: e.units_in_sample }));
   });
 
-  constructor() { void this.load(); }
-  ngOnDestroy() { clearInterval(this.timer); }
+  constructor() {
+    this.rt.start();
+    void this.load();
+    effect(() => {
+      const every = Math.max(60, this.rt.value().screenSafetyRefreshSeconds) * 1000;
+      if (this.timer) clearInterval(this.timer);
+      this.timer = setInterval(() => void this.load(), every);
+    });
+  }
+  ngOnDestroy() { if (this.timer) clearInterval(this.timer); this.stopPush(); this.unfollow(); }
 
   async load() {
     const e = this.api.liveElectionId();
@@ -281,6 +299,12 @@ export class ResultsPage implements OnDestroy {
       ]);
       if (area !== this.area()) return;
       this.rows.set(rows); this.tallies.set(t); this.estimate.set(est);
+      const key = `${e}|${area}|${this.group() ?? ''}`;
+      if (key !== this.followed) {
+        this.unfollow();
+        this.unfollow = this.api.follow({ summary: 'results', area, election: e, group: this.group() ?? undefined });
+        this.followed = key;
+      }
       this.updated.set(new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }));
     } catch (err) { this.ui.error(err); }
     this.loading.set(false);

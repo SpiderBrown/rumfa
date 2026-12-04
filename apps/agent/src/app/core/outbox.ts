@@ -1,7 +1,7 @@
 import { Injectable, computed, inject, signal } from '@angular/core';
 import { Network } from '@capacitor/network';
 import { encodeCallbackSms, encodeIncidentSms, encodeResultSms, type Severity } from '@rumfa/shared';
-import { Api, ApiError } from './api';
+import { Api, ApiError, spread } from './api';
 import { Ui } from './ui';
 import { Originals } from './originals';
 import { currentFix, type GeoFix } from './geo';
@@ -37,7 +37,11 @@ const GEOTAGGED: ItemKind[] = ['incident', 'incident_details', 'result', 'figure
 
 const DB = 'rumfa-outbox';
 const STORE = 'items';
-const SMS_OFFER_AFTER_MS = 2 * 60_000;
+/**
+ * How long something waits to upload before the app offers SMS (offered at once when the phone has no internet):
+ * an SOS or danger report 20 s, a result 3 min, anything else 2 min. Live counts have their own (see LiveCount).
+ */
+export const SMS_AFTER_MS = { urgent: 20_000, result: 3 * 60_000, other: 2 * 60_000 };
 
 function idb(): Promise<IDBDatabase> {
   return new Promise((res, rej) => {
@@ -76,7 +80,15 @@ export class Outbox {
     await this.reload();
     const st = await Network.getStatus().catch(() => ({ connected: navigator.onLine }));
     this.online.set(st.connected);
-    void Network.addListener('networkStatusChange', (s) => { this.online.set(s.connected); if (s.connected) void this.sync(); });
+    this.api.outboxWaiting = () => this.pending().length;
+    // Signal back: urgent things go at once; the rest after a random few seconds, so the phones of a whole area
+    // that got their network back at the same moment don't all send in the same second
+    void Network.addListener('networkStatusChange', (s) => {
+      this.online.set(s.connected);
+      if (!s.connected) return;
+      const urgent = this.pending().some((i) => this.priority(i) === 0);
+      setTimeout(() => void this.sync(), urgent ? 0 : Math.random() * 8000);
+    });
     setInterval(() => void this.sync(), 30_000);
     void this.sync();
     // Full-resolution sheet photos the room asked for: when the app opens, on the push, and every 30 minutes
@@ -147,8 +159,13 @@ export class Outbox {
   readonly smsReady = /^\+?\d{4,15}$/.test(window.RUMFA_CONFIG.smsNumber ?? '') && !/^\+?2340+$/.test(window.RUMFA_CONFIG.smsNumber ?? '');
 
   smsOffer(i: OutItem): boolean {
-    return this.smsReady && ['result', 'incident', 'callback'].includes(i.kind) && i.status !== 'sent' && !i.smsSentAt
-      && (!this.online() || Date.now() - i.createdAt > SMS_OFFER_AFTER_MS);
+    // (a sheet photo following its figures can't go by SMS: the figures already went)
+    return this.smsReady && ['result', 'incident', 'callback'].includes(i.kind) && !i.payload['photoOnly'] && i.status !== 'sent' && !i.smsSentAt
+      && (!this.online() || Date.now() - i.createdAt > this.smsAfter(i));
+  }
+  smsAfter(i: OutItem): number {
+    if (i.kind === 'incident' && (i.payload['sos'] || i.payload['severity'] === 'critical')) return SMS_AFTER_MS.urgent;
+    return i.kind === 'result' ? SMS_AFTER_MS.result : SMS_AFTER_MS.other;
   }
 
   smsText(i: OutItem): string {
@@ -169,17 +186,24 @@ export class Outbox {
    * the SMS was sent (the agent may cancel), so when they come back it asks, and only a "yes" marks it as sent.
    */
   async sendBySms(i: OutItem) {
-    const body = encodeURIComponent(this.smsText(i));
-    const sep = /iPhone|iPad/.test(navigator.userAgent) ? '&' : '?';
-    const back = this.returnedToApp();
-    window.location.href = `sms:${window.RUMFA_CONFIG.smsNumber}${sep}body=${body}`;
-    await back;
-    if (!(await this.ui.confirm('Did the SMS go?', 'Only say yes if you pressed Send in your messages app.', 'Yes, sent', 'Not sent'))) return;
+    if (!(await this.openSms(this.smsText(i)))) return;
     i.smsSentAt = Date.now();
     // Results stay queued so the photo still uploads later (the server merges them);
     // incidents and callbacks without photos are done once the SMS is sent.
     if (i.kind === 'callback' || (i.kind === 'incident' && !i.photo && !i.photos?.length)) i.status = 'sent';
     await this.put(i);
+  }
+
+  /**
+   * Opens the phone's messages app with this text to the organisation's SMS number; true only when the person says
+   * they pressed Send (the app can't see it). Also used for live count totals.
+   */
+  async openSms(text: string): Promise<boolean> {
+    const sep = /iPhone|iPad/.test(navigator.userAgent) ? '&' : '?';
+    const back = this.returnedToApp();
+    window.location.href = `sms:${window.RUMFA_CONFIG.smsNumber}${sep}body=${encodeURIComponent(text)}`;
+    await back;
+    return this.ui.confirm('Did the SMS go?', 'Only say yes if you pressed Send in your messages app.', 'Yes, sent', 'Not sent');
   }
 
   /** Resolves when the person comes back from the SMS app (or after a moment, if the app never left the screen). */
@@ -206,12 +230,30 @@ export class Outbox {
   /** Items the signed-in person still has to send for this organisation. */
   waitingHere() { return this.pending(); }
 
+  /** A result reached the server (the Today card then shows what the check found) */
+  readonly resultSentAt = signal(0);
+  /** The server said "busy": nothing more is sent before this time */
+  private pausedUntil = 0;
+
+  /** What goes first when there is a queue: SOS and danger, then results and problem reports, then the rest */
+  priority(i: OutItem): number {
+    if (i.kind === 'incident' && (i.payload['sos'] || i.payload['severity'] === 'critical')) return 0;
+    // A sheet photo is big and its figures are already in: after everything else
+    if (i.kind === 'result' && i.payload['photoOnly']) return 3;
+    if (i.kind === 'result' || i.kind === 'incident' || i.kind === 'incident_details') return 1;
+    if (i.kind === 'figures' || i.kind === 'checkin' || i.kind === 'callback' || i.kind === 'quick') return 2;
+    return 3;
+  }
+
   async sync() {
-    if (this.syncing || !this.api.session() || !this.api.me()) return;
+    if (this.syncing || !this.api.session() || !this.api.me() || Date.now() < this.pausedUntil) return;
     this.syncing = true;
     try {
-      // Only the signed-in person's items for this organisation; other people's wait until they sign in again
-      for (const i of this.items().filter((x) => x.status === 'waiting' || x.status === 'sending').reverse()) {
+      // Only the signed-in person's items for this organisation; other people's wait until they sign in again.
+      // The most urgent first, oldest first within each.
+      const queue = this.items().filter((x) => x.status === 'waiting' || x.status === 'sending')
+        .sort((a, b) => this.priority(a) - this.priority(b) || a.createdAt - b.createdAt);
+      for (const i of queue) {
         try {
           i.status = 'sending'; await this.put(i);
           const stored = this.all().find((x) => x.id === i.id);
@@ -221,13 +263,22 @@ export class Outbox {
           if (after?.geo && !i.geo) i.geo = after.geo;
           if (i.geo && GEOTAGGED.includes(i.kind)) await this.sendGeo(i, i.geo);
           i.status = 'sent'; i.error = undefined; i.photo = null; i.photos = [];
+          if (i.kind === 'result') this.resultSentAt.set(Date.now());
           this.online.set(true);
         } catch (e: any) {
           // Business errors (e.g. wrong unit) will not fix themselves; connection and server errors retry
           const retry = !(e instanceof ApiError) || e.network || e.status === 401;
           i.status = retry ? 'waiting' : 'failed';
           i.error = retry ? undefined : e.message;
-          if (retry) { if (e instanceof ApiError && e.status === 0) this.online.set(false); await this.put(i); break; }
+          if (retry) {
+            if (e instanceof ApiError && e.status === 0) this.online.set(false);
+            // Busy: wait what the server asked (with a random spread), then carry on from here
+            if (e instanceof ApiError && e.retryAfter) {
+              this.pausedUntil = Date.now() + spread(e.retryAfter);
+              setTimeout(() => void this.sync(), this.pausedUntil - Date.now() + 50);
+            }
+            await this.put(i); break;
+          }
         }
         await this.put(i);
       }
@@ -254,9 +305,17 @@ export class Outbox {
         return;
       }
       case 'result': {
+        // Figures first (no photo); the sheet photo follows as its own item with the same figures and version, and
+        // the server adds it to that result. Older items may carry both.
         const photoPath = i.photo ? await this.uploadPhoto(i, 'ec8a', i.photo, 0, p['pu']) : undefined;
-        await this.api.post('/results', { pu: p['pu'], registered: p['registered'], accredited: p['accredited'], rejected: p['rejected'],
-          totalValid: p['total_valid'], votes: p['votes'], photoPath, clientId });
+        const body = { pu: p['pu'], registered: p['registered'], accredited: p['accredited'], rejected: p['rejected'],
+          totalValid: p['total_valid'], votes: p['votes'], photoPath, clientId, version: p['version'] ?? undefined };
+        try { await this.api.post('/results', body); }
+        catch (e) {
+          // A server from before result versions refuses the field: send without it rather than lose the result
+          if (!(e instanceof ApiError && e.status === 400 && /property version should not exist/.test(e.message))) throw e;
+          await this.api.post('/results', { ...body, version: undefined });
+        }
         return;
       }
       case 'callback':

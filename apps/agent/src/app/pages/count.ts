@@ -6,6 +6,7 @@ import { Api } from '../core/api';
 import { I18n } from '../core/i18n';
 import { INVALID, LiveCount } from '../core/live-count';
 import { Ui } from '../core/ui';
+import { Outbox } from '../core/outbox';
 import { Clock } from '../core/clock';
 
 /**
@@ -54,6 +55,15 @@ import { Clock } from '../core/clock';
           <ion-item><ion-input type="number" inputmode="numeric" min="0" [label]="t('Invalid')" [ngModel]="s.invalid" (ngModelChange)="lc.setCount(invalid, $event)" /></ion-item>
         </ion-list>
       }
+      @if (lc.smsDue() && outbox.smsReady) {
+        <!-- No internet for a while (or finished without it): the totals by SMS, so the room still sees them.
+             Below the buttons, so they never move under the agent's thumb -->
+        <div class="smsbox">
+          <b>{{ s.done ? t('Finished, but no internet') : t('No internet for 10 minutes') }}</b>
+          <span>{{ t('Send the totals by SMS so the situation room sees them. They are also sent by internet when it comes back; nothing is counted twice.') }}</span>
+          <ion-button expand="block" color="warning" (click)="sms()"><ion-icon slot="start" name="chatbubbles" />{{ t('Send totals by SMS') }}</ion-button>
+        </div>
+      }
     } @else { <p>{{ t('Loading…') }}</p> }
   </ion-content>
 
@@ -76,6 +86,8 @@ import { Clock } from '../core/clock';
     .total { font-size: 16px; margin-bottom: 6px; } .total b { font-size: 34px; }
     .hint { color: var(--ion-color-medium); font-size: 13px; margin: 4px 0 10px; min-height: 3.2em; }
     .err { color: var(--ion-color-danger); font-weight: 600; }
+    .smsbox { background: #fff7e6; border: 1px solid #f5c26b; border-radius: 14px; padding: 10px 12px; margin: 8px 0 10px; display: flex; flex-direction: column; gap: 4px; }
+    .smsbox span { font-size: 13px; color: var(--r-ink-2); }
     .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; padding-bottom: 8px; }
     .party { position: relative; min-height: 112px; border: 0; border-radius: 16px; color: #fff; display: grid; justify-items: center;
       align-content: center; gap: 2px; padding: 8px; touch-action: manipulation; user-select: none; -webkit-tap-highlight-color: transparent;
@@ -98,6 +110,7 @@ import { Clock } from '../core/clock';
 })
 export default class CountPage {
   lc = inject(LiveCount);
+  outbox = inject(Outbox);
   private api = inject(Api);
   private ui = inject(Ui);
   t = inject(I18n).t;
@@ -135,6 +148,15 @@ export default class CountPage {
     if (last) navigator.vibrate?.([8, 40, 8]);
   }
 
+  /** The totals by SMS (the agent presses Send in their messages app) */
+  async sms() {
+    const code = this.api.me()?.agent_code;
+    if (!code) { await this.ui.error('Your agent code is missing. Call your coordinator.'); return; }
+    if (await this.outbox.openSms(this.lc.smsText(code))) {
+      this.lc.markSmsSent();
+      await this.ui.toast('Totals sent by SMS');
+    }
+  }
   async finish() {
     const s = this.lc.state();
     if (!s) return;

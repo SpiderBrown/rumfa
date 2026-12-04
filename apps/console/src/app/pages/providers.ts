@@ -128,13 +128,19 @@ function localNumber(raw: string): string | null {
       @if (api.canEdit) {
         <div class="card">
           <h2>Send a test SMS</h2>
-          <p class="hint">Sends one SMS through the provider you choose (it costs one SMS).</p>
+          <p class="hint">Sends one SMS through the provider you choose. Each SMS page is charged; the count is under the message.</p>
           <div class="test">
             <input [(ngModel)]="testPhone" placeholder="0803 123 4567" aria-label="Phone number" />
             <select [(ngModel)]="testProvider" aria-label="Provider">
               @for (p of options('sms'); track p.id) { <option [value]="p.id" [disabled]="!p.configured">{{ p.name }}</option> }
             </select>
-            <button mat-stroked-button (click)="testSms()" [disabled]="!testPhone.trim() || testing()"><mat-icon>sms</mat-icon> Send test</button>
+            <button mat-stroked-button (click)="testSms()" [disabled]="!testPhone.trim() || !testText.trim() || testing()"><mat-icon>sms</mat-icon> Send test</button>
+          </div>
+          <label class="msg"><span>Message</span>
+            <textarea [(ngModel)]="testText" rows="3" maxlength="459" aria-label="Test message"></textarea></label>
+          <div class="msg-foot">
+            <span class="hint">{{ testText.length }} characters · {{ smsPages(testText) }} SMS {{ smsPages(testText) === 1 ? 'page' : 'pages' }}@if (hasUnicode(testText)) { (special characters: 70 a page) }</span>
+            @if (testText !== defaultTestText) { <button mat-button (click)="testText = defaultTestText">Use the standard text</button> }
           </div>
           @if (testResult()) { <p class="hint">{{ testResult() }}</p> }
         </div>
@@ -217,7 +223,10 @@ function localNumber(raw: string): string | null {
     .gw { margin-top: 6px; width: 220px; }
     .hours { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; font-size: 13px; }
     .hours label { display: inline-flex; gap: 6px; align-items: center; } .chk { font-weight: 400; }
-    .test { flex-direction: row; align-items: center; gap: 8px; } .test input { width: 180px; }
+    .test { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 8px; } .test input { width: 180px; }
+    .msg { display: flex; flex-direction: column; gap: 4px; font-size: 13px; font-weight: 600; margin-top: 10px; max-width: 560px; }
+    .msg textarea { padding: 8px 10px; border: 1px solid var(--r-line); border-radius: 8px; font: inherit; font-size: 13.5px; font-weight: 400; resize: vertical; }
+    .msg-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; max-width: 560px; }
     .banner { display: flex; gap: 10px; align-items: flex-start; padding: 12px 14px; border-radius: 10px; margin-bottom: 16px; font-size: 14px; }
     .banner.warn { background: #fdf3d8; color: #6b4a00; }
     .bad-text { display: flex; gap: 6px; align-items: center; color: #7a1d16; font-size: 13px; margin: 10px 0 0; }
@@ -248,6 +257,15 @@ export class ProvidersPage {
   testing = signal(false);
   testResult = signal('');
   testPhone = '';
+  readonly defaultTestText = 'Rumfa: test SMS from the Rumfa Console. No reply needed.';
+  testText = this.defaultTestText;
+  /** Characters outside the basic SMS alphabet (₦, emoji, curly quotes …) make every page shorter */
+  hasUnicode(t: string) { return /[^\n\r -~£¥èéùìòÇØøÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ¡ÄÖÑÜ§¿äöñüà]/.test(t); }
+  smsPages(t: string) {
+    const n = t.length, u = this.hasUnicode(t);
+    if (!n) return 1;
+    return u ? (n <= 70 ? 1 : Math.ceil(n / 67)) : (n <= 160 ? 1 : Math.ceil(n / 153));
+  }
   testProvider = 'bulksmsnigeria';
   night = signal<Night>({ mode: 'next', gateway: '', from: '19:45', to: '08:00', mtnOnly: false });
   changed = computed(() => JSON.stringify(this.draft()) !== JSON.stringify(this.s()?.order ?? null)
@@ -356,7 +374,7 @@ export class ProvidersPage {
   async testSms() {
     this.testing.set(true); this.testResult.set('');
     const r = await this.ui.run(() => this.api.post<{ provider: string; ref: string | null; cost: number | null; gateway: string | null }>('/platform/providers/test-sms',
-      { phone: this.testPhone, provider: this.testProvider }));
+      { phone: this.testPhone, provider: this.testProvider, message: this.testText.trim() }));
     if (r) this.testResult.set(`Sent through ${r.provider}${r.gateway ? ` (night route ${r.gateway})` : ''}${r.cost != null ? ` · cost ₦${r.cost}` : ''}${r.ref ? ` · ref ${r.ref}` : ''}.`);
     this.testing.set(false);
   }

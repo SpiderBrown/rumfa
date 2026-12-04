@@ -1,11 +1,15 @@
 import { Injectable, computed, inject, signal } from '@angular/core';
-import { Api, ApiError } from './api';
+import { encodeLiveCountSms } from '@rumfa/shared';
+import { Api, ApiError, spread } from './api';
 
 /**
  * Live count during ballot sorting. Each tap adds one to a party (or invalid) on the phone at once;
- * the running totals go to the API a moment later, in the background, as one small message with a
- * sequence number, so a lost, repeated or late message can never count twice. The count is kept on
- * the phone (per person and unit), so closing the app or losing signal loses nothing.
+ * the running totals go to the API in the background, as one small message with a sequence number,
+ * so a lost, repeated or late message can never count twice. Only totals travel, never single taps:
+ * at most one message every few seconds (the server says how often, so it can slow phones down on a
+ * busy day), and further apart while there is no signal. The count is kept on the phone (per person
+ * and unit), so closing the app or losing signal loses nothing. With no internet for a while (or at
+ * Finish), the app offers to send the totals by SMS; the newest count wins whichever way it arrives.
  */
 export interface CountState {
   pu: string;
@@ -19,11 +23,22 @@ export interface CountState {
   /** Recent taps, newest last, for undo */
   history: string[];
   startedAt: number;
+  /** Since when changes have been waiting to reach the server (none waiting: null) */
+  unsentSince?: number | null;
+  /** The count number last sent by SMS, and when */
+  smsSeq?: number;
+  smsAt?: number | null;
 }
 
 export const INVALID = 'INVALID';
 const SEND_DELAY_MS = 1200;
+/** Default gap between sends while counting; the server's answer can change it (LIVE_COUNT_EVERY_SECONDS) */
+const EVERY_MS = 5000;
 const RETRY_MS = 4000;
+const MAX_RETRY_MS = 60_000;
+/** No internet this long with changes waiting: offer the totals by SMS (then again after SMS_AGAIN_MS if it changed) */
+export const LIVE_SMS_AFTER_MS = 10 * 60_000;
+const SMS_AGAIN_MS = 15 * 60_000;
 
 @Injectable({ providedIn: 'root' })
 export class LiveCount {
@@ -37,6 +52,37 @@ export class LiveCount {
   readonly total = computed(() => { const s = this.state(); return s ? Object.values(s.counts).reduce((a, b) => a + b, 0) + s.invalid : 0; });
   private timer: any = null;
   private sending = false;
+  private everyMs = EVERY_MS;
+  private lastTry = 0;
+  private failures = 0;
+  /** Ticks so the SMS offer appears on time */
+  private readonly now = signal(Date.now());
+  private clock = setInterval(() => this.now.set(Date.now()), 15_000);
+  /** Signal back: send the waiting totals now, not at the next (backed-off) try */
+  private onOnline = window.addEventListener('online', () => {
+    this.failures = 0;
+    if ((this.state()?.seq ?? 0) > (this.state()?.sentSeq ?? 0)) { clearTimeout(this.timer); this.timer = null; this.schedule(0); }
+  });
+
+  /** Time to offer the totals by SMS: no internet for a while with changes waiting, or finished without internet */
+  readonly smsDue = computed(() => {
+    const s = this.state(), now = this.now();
+    if (!s || s.seq <= Math.max(s.sentSeq, s.smsSeq ?? 0) || this.link() === 'sent') return false;
+    if (s.done) return true;
+    const waited = s.unsentSince != null && now - s.unsentSince >= LIVE_SMS_AFTER_MS;
+    return waited && (!s.smsAt || now - s.smsAt >= SMS_AGAIN_MS);
+  });
+  smsText(agentCode: string): string {
+    const s = this.state()!;
+    return encodeLiveCountSms({ puCode: s.pu, seq: s.seq, counts: s.counts, invalid: s.invalid, done: s.done, agentCode });
+  }
+  /** The agent said the SMS went: no offer again until the count changes and more time passes */
+  markSmsSent() {
+    const s = this.state();
+    if (!s) return;
+    this.state.set({ ...s, smsSeq: s.seq, smsAt: Date.now() });
+    this.save();
+  }
 
   private key(): string | null {
     const me = this.api.me();
@@ -89,6 +135,7 @@ export class LiveCount {
     const s: CountState = { ...cur, counts: { ...cur.counts }, history: [...cur.history] };
     fn(s);
     s.seq++;
+    s.unsentSince ??= Date.now();
     this.state.set(s);
     this.save();
     this.schedule(delay);
@@ -103,6 +150,8 @@ export class LiveCount {
   private schedule(delay: number) {
     if (this.timer && delay > 0) return; // a send is already due soon; it will carry this change
     clearTimeout(this.timer);
+    // Not more often than the server asks (Finish and reopening go at once)
+    if (delay > 0) delay = Math.max(delay, this.everyMs - (Date.now() - this.lastTry));
     this.timer = setTimeout(() => { this.timer = null; void this.flush(); }, delay);
   }
 
@@ -114,10 +163,18 @@ export class LiveCount {
     this.sending = true;
     this.link.set('sending');
     const seq = s.seq;
+    this.lastTry = Date.now();
+    let busyFor = 0;
     try {
-      const r = await this.api.post<{ seq: number }>('/live-counts', { pu: s.pu, seq, counts: s.counts, invalid: s.invalid, done: s.done });
+      const r = await this.api.post<{ seq: number; everyMs?: number }>('/live-counts', { pu: s.pu, seq, counts: s.counts, invalid: s.invalid, done: s.done });
+      if (r.everyMs && r.everyMs >= 1000) this.everyMs = Math.min(r.everyMs, 120_000);
       const now = this.state();
-      if (now) { this.state.set({ ...now, sentSeq: Math.max(now.sentSeq, seq, r.seq ?? 0) }); this.save(); }
+      if (now) {
+        const sentSeq = Math.max(now.sentSeq, seq, r.seq ?? 0);
+        this.state.set({ ...now, sentSeq, unsentSince: now.seq > sentSeq ? now.unsentSince : null });
+        this.save();
+      }
+      this.failures = 0;
       this.lastSentAt.set(Date.now());
       this.link.set(this.state()!.seq > this.state()!.sentSeq ? 'sending' : 'sent');
       this.error.set(null);
@@ -125,7 +182,12 @@ export class LiveCount {
       this.link.set('waiting');
       // A refused count (e.g. not this person's unit) will not fix itself: show it and stop; connection problems retry
       if (e instanceof ApiError && !e.network && e.status !== 401) { this.error.set(e.message); return; }
+      this.failures++;
+      busyFor = e instanceof ApiError && e.retryAfter ? spread(e.retryAfter) : 0;
     } finally { this.sending = false; }
-    if ((this.state()?.seq ?? 0) > (this.state()?.sentSeq ?? 0)) this.schedule(this.link() === 'waiting' ? RETRY_MS : SEND_DELAY_MS);
+    // No signal: try again further apart each time (4 s, 8 s … up to a minute), so the phone's battery lasts; the
+    // server busy: wait what it asked. Always with a random spread, so phones don't all come back together.
+    const retry = busyFor || Math.round(Math.min(MAX_RETRY_MS, RETRY_MS * 2 ** Math.max(0, this.failures - 1)) * (0.75 + Math.random() * 0.5));
+    if ((this.state()?.seq ?? 0) > (this.state()?.sentSeq ?? 0)) this.schedule(this.link() === 'waiting' ? retry : SEND_DELAY_MS);
   }
 }

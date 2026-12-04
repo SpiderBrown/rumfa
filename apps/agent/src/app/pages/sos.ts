@@ -4,7 +4,7 @@ import { Router, RouterLink } from '@angular/router';
 import { IonContent, IonIcon } from '@ionic/angular';
 import { INCIDENT_CATEGORIES } from '@rumfa/shared';
 import { Api } from '../core/api';
-import { Outbox } from '../core/outbox';
+import { Outbox, SMS_AFTER_MS } from '../core/outbox';
 import { I18n } from '../core/i18n';
 import { Ui } from '../core/ui';
 import { takePhoto } from '../core/photo';
@@ -143,6 +143,14 @@ export default class SosPage implements OnDestroy {
   accuracy = signal<number | null>(null);
   private poll = setInterval(() => void this.follow$(), 10_000);
 
+  /** Still not gone after 20 s: ask to send it by SMS (no question when it already went, or SMS isn't set up) */
+  private smsPrompt = setTimeout(() => void this.offerSms(), SMS_AFTER_MS.urgent);
+  private async offerSms() {
+    const i = this.item();
+    if (!i || this.sent() || i.smsSentAt || !this.outbox.smsReady || this.cancelled()) return;
+    if (await this.ui.confirm('SOS not sent yet', 'There is no internet. Send it by SMS now?', 'Send by SMS', 'Wait')) await this.outbox.sendBySms(i);
+  }
+
   constructor() {
     void this.follow$();
     navigator.geolocation?.getCurrentPosition((p) => this.accuracy.set(Math.round(p.coords.accuracy)), () => {}, { timeout: 10000, maximumAge: 60000 });
@@ -153,7 +161,7 @@ export default class SosPage implements OnDestroy {
     if (r) this.track.set(r);
   }
 
-  ngOnDestroy() { clearInterval(this.timer); clearInterval(this.poll); }
+  ngOnDestroy() { clearInterval(this.timer); clearInterval(this.poll); clearTimeout(this.smsPrompt); }
   time(at: string | number | undefined) { return at ? new Date(at).toLocaleTimeString('en-GB', { hour: 'numeric', minute: '2-digit', hour12: true }) : ''; }
 
   private follow(payload: Record<string, unknown>, label: string, photo?: Blob) {

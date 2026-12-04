@@ -1,6 +1,6 @@
 import { BadRequestException, Body, Controller, Get, HttpCode, Post, Put } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiProperty, ApiPropertyOptional, ApiTags } from '@nestjs/swagger';
-import { IsArray, IsIn, IsObject, IsOptional, IsString } from 'class-validator';
+import { IsArray, IsIn, IsObject, IsOptional, IsString, MaxLength } from 'class-validator';
 import { Db } from '../database/db.service';
 import { CurrentStaff, Platform } from '../auth/decorators';
 import type { PlatformUser } from '../auth/auth.types';
@@ -20,7 +20,10 @@ class OrderDto {
 class TestSmsDto {
   @ApiProperty() @IsString() phone: string;
   @ApiPropertyOptional({ enum: ['bulksmsnigeria', 'africastalking'] }) @IsOptional() @IsIn(['bulksmsnigeria', 'africastalking']) provider?: string;
+  @ApiPropertyOptional({ description: 'The text to send (up to 3 SMS pages); empty: the standard test text' }) @IsOptional() @IsString() @MaxLength(459) message?: string;
 }
+
+export const TEST_SMS_TEXT = 'Rumfa: test SMS from the Rumfa Console. No reply needed.';
 
 const BALANCE: Record<string, () => Promise<number | null>> = {
   bulksmsnigeria: bulkSmsNigeriaBalance, airtimenigeria: airtimeNigeriaBalance, africastalking: africasTalkingBalance,
@@ -86,12 +89,12 @@ export class PlatformProvidersController {
     if (!phone) throw new BadRequestException('Enter a Nigerian mobile number');
     const provider = d.provider ?? (await savedOrder(this.q)).sms.find(isConfigured);
     if (!provider || !isConfigured(provider)) throw new BadRequestException('That provider is not set up on the server');
-    const text = 'Rumfa: test SMS from the Rumfa Console. No reply needed.';
+    const text = d.message?.trim() || TEST_SMS_TEXT;
     try {
       // The route it would take now (BulkSMSNigeria's night route at night)
       const gateway = smsRoute([provider], await savedNight(this.q), phone).find((x) => x.provider === provider)?.gateway;
       const r = provider === 'bulksmsnigeria' ? await bulkSmsNigeriaSend(phone, text, `test-${Date.now()}`, gateway) : await africasTalkingSms(phone, text);
-      await audit(this.q, s, 'providers.test_sms', 'provider', null, { provider, phone });
+      await audit(this.q, s, 'providers.test_sms', 'provider', null, { provider, phone, message: text });
       return { ok: true, provider, ref: r.ref, cost: r.cost, gateway: gateway ?? null };
     } catch (e) {
       throw new BadRequestException((e as Error).message);

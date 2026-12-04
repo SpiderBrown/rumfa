@@ -12,6 +12,8 @@ import { ProvidersService } from '../common/providers.service';
 import { StorageService } from '../common/storage.service';
 import { groupRoom } from '../domain/app-calls.service';
 import { decodeSms, normaliseNgPhone, SmsDecodeError } from '../shared';
+import { saveLiveCount } from '../domain/live-counts.controller';
+import { elections } from '../common/fn';
 import { deliveryOutcome } from '../common/vendors';
 
 const xml = (body: string) => `<?xml version="1.0" encoding="UTF-8"?>\n<Response>${body}</Response>`;
@@ -94,9 +96,23 @@ export class WebhooksController {
       if (msg.kind === 'result') {
         const [{ r }] = await this.db.system(
           `select public.svc_ingest_result(p_volunteer => $1, p_pu => $2, p_registered => $3, p_accredited => $4, p_rejected => $5,
-                  p_total_valid => $6, p_votes => $7, p_source => 'sms', p_client_id => null) as r`,
-          [v.id, msg.puCode, msg.registered, msg.accredited, msg.rejected, msg.totalValid, JSON.stringify(msg.votes)]);
-        return finish(base, `Result for ${msg.puCode} received (ref ${String(r.submission_id).slice(0, 8)}).`);
+                  p_total_valid => $6, p_votes => $7, p_source => 'sms', p_client_id => null, p_version => $8) as r`,
+          [v.id, msg.puCode, msg.registered, msg.accredited, msg.rejected, msg.totalValid, JSON.stringify(msg.votes), msg.version]);
+        // An older copy than one already received (the app's correction got there first): kept on record, not used
+        if (r.stale) return finish(base, `Result for ${msg.puCode} version ${msg.version} not used: version ${r.latest_version} from your phone is already in.`);
+        return finish(base, `Result for ${msg.puCode} received (ref ${String(r.submission_id).slice(0, 8)}).${r.changed ? ' It differs from what you sent before; the room will check it.' : ''}`);
+      }
+      if (msg.kind === 'live_count') {
+        const [me] = await this.db.system(`select role, area_code from public.volunteers where id = $1`, [v.id]);
+        if (me?.role !== 'agent' || me.area_code !== msg.puCode) throw new Error('Only the agent of this unit can send its count');
+        const { live } = await elections((sql, p) => this.db.system(sql, p), v.tenant_id);
+        if (!live) throw new Error('No election is set up yet');
+        const r = await saveLiveCount(this.db, { tenantId: v.tenant_id, electionId: live, pu: msg.puCode, volunteerId: v.id, counts: msg.counts,
+          invalid: msg.invalid, seq: msg.seq, done: msg.done, source: 'sms' });
+        // No reply for an older count (a newer one came by data): nothing for the agent to do, and no SMS to pay for
+        if ('stale' in r && r.stale) return finish(base);
+        const ballots = Object.values(msg.counts).reduce((a, b) => a + b, 0) + msg.invalid;
+        return finish(base, `Live count for ${msg.puCode} received: ${ballots} ballots${msg.done ? ', finished' : ''}.`);
       }
       if (msg.kind === 'incident') {
         await this.db.system(

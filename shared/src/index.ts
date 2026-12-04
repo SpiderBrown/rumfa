@@ -181,6 +181,9 @@ export function diffResults(a: ResultFigures, b: ResultFigures): string[] {
 //   K agent code; C checksum (2 digits).
 // Incident: I1 19-28-02-003 TBF SH K7F3 C17         (T category, S severity letter)
 // Callback: B1 RU K7F3 C55                           (R reason letter)
+// Live count (running totals while ballots are sorted, sent when there is no data):
+//           L1 19-28-02-003 N57 APC83 NNPP149 PDP32 IV4 K7F3 C42      (N count number: newer wins; IV invalid)
+//           L1 19-28-02-003 N212 APC201 NNPP388 PDP97 IV11 END K7F3 C08  (END: sorting finished)
 
 const SEV_LETTER: Record<Severity, string> = { critical: 'C', high: 'H', medium: 'M', low: 'L' };
 const LETTER_SEV: Record<string, Severity> = { C: 'critical', H: 'high', M: 'medium', L: 'low' };
@@ -200,7 +203,8 @@ function seal(body: string): string {
 export interface ResultSms extends ResultFigures { kind: 'result'; puCode: string; version: number; agentCode: string }
 export interface IncidentSms { kind: 'incident'; puCode: string; category: string; severity: Severity; agentCode: string }
 export interface CallbackSms { kind: 'callback'; reason: string; agentCode: string }
-export type DecodedSms = ResultSms | IncidentSms | CallbackSms;
+export interface LiveCountSms { kind: 'live_count'; puCode: string; seq: number; counts: Record<string, number>; invalid: number; done: boolean; agentCode: string }
+export type DecodedSms = ResultSms | IncidentSms | CallbackSms | LiveCountSms;
 
 const RESERVED = new Set(['RG', 'AC', 'RJ', 'TV']);
 
@@ -227,6 +231,23 @@ export function encodeCallbackSms(c: Omit<CallbackSms, 'kind'>): string {
   const r = CALLBACK_REASONS.find((x) => x.code === c.reason);
   if (!r) throw new Error(`Unknown reason ${c.reason}`);
   return seal(`B1 R${r.sms} K${c.agentCode}`);
+}
+
+const LIVE_RESERVED = new Set(['N', 'IV', 'END', 'K', 'C']);
+
+/** Running totals of a live count; parties at 0 are left out (the server reads them as 0) */
+export function encodeLiveCountSms(l: Omit<LiveCountSms, 'kind'>): string {
+  const parts = [`L1 ${l.puCode} N${l.seq}`];
+  for (const [party, v] of Object.entries(l.counts)) {
+    if (!Number(v)) continue;
+    const p = party.toUpperCase().replace(/[^A-Z]/g, '');
+    if (!p || LIVE_RESERVED.has(p)) throw new Error(`Party code not allowed in SMS: ${party}`);
+    parts.push(`${p}${v}`);
+  }
+  parts.push(`IV${l.invalid}`);
+  if (l.done) parts.push('END');
+  parts.push(`K${l.agentCode}`);
+  return seal(parts.join(' '));
 }
 
 export class SmsDecodeError extends Error {}
@@ -272,6 +293,22 @@ export function decodeSms(text: string): DecodedSms {
     const sev = sevTok.startsWith('S') ? LETTER_SEV[sevTok.slice(1)] : undefined;
     if (!cat || !sev) throw new SmsDecodeError('Bad category or severity');
     return { kind: 'incident', puCode, category: cat.code, severity: sev, agentCode };
+  }
+  if (head === 'L1') {
+    const puCode = tok.shift() ?? '';
+    if (!parsePuCode(puCode)) throw new SmsDecodeError('Bad polling unit code');
+    const n = tok.shift() ?? '';
+    if (!/^N\d+$/.test(n)) throw new SmsDecodeError('Missing count number');
+    const out: LiveCountSms = { kind: 'live_count', puCode, seq: Number(n.slice(1)), counts: {}, invalid: NaN, done: false, agentCode };
+    for (const x of tok) {
+      if (x === 'END') { out.done = true; continue; }
+      const mm = /^([A-Z]+)(\d+)$/.exec(x);
+      if (!mm) throw new SmsDecodeError(`Bad field ${x}`);
+      if (mm[1] === 'IV') out.invalid = Number(mm[2]);
+      else out.counts[mm[1]] = Number(mm[2]);
+    }
+    if (Number.isNaN(out.invalid)) throw new SmsDecodeError('Missing invalid ballots');
+    return out;
   }
   if (head === 'B1') {
     const rTok = tok.shift() ?? '';

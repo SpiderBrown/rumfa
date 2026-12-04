@@ -28,6 +28,8 @@ const NAV: NavGroup[] = [
   // One page for the day; its detailed views (check-ins, figures, live count, results, full map) open from it
   { title: 'Election day', items: [
     { path: '/election-day', icon: 'how_to_vote', text: 'Election day', roles: WATCH },
+    { path: '/checkins', icon: 'where_to_vote', text: 'Check-ins', roles: WATCH },
+    { path: '/live-count', icon: 'speed', text: 'Live count', roles: WATCH },
     { path: '/results', icon: 'bar_chart', text: 'Results', roles: ['analyst', 'supervisor', 'admin', 'legal', 'operator'] },
   ] },
   { title: 'Results data', items: [

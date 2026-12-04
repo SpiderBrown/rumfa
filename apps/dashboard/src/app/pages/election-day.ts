@@ -120,7 +120,7 @@ const SEV_ORDER: Record<string, number> = { critical: 0, high: 1, medium: 2, low
               <tbody>
                 @for (r of rows(); track r.code) {
                   <tr>
-                    <td class="aname">{{ r.name }}</td>
+                    <td class="aname">{{ r.name }}@if (inecCode(r.code); as c) { <small class="code">{{ c }}</small> }</td>
                     <td class="metric"><div class="minner"><span class="mbar" aria-hidden="true"><span [style.width.%]="r.pct"></span></span><span class="num">{{ r.a }}</span></div></td>
                     <td>@if (r.leadColour) { <span class="lead" [style.background]="r.leadColour">{{ r.b }}</span> } @else { {{ r.b }} }</td>
                     @if (layer() !== 'issues') { <td>@if (r.open) { <span class="r-pill" [class.critical]="r.critical" [class.medium]="!r.critical">{{ r.open }}</span> }</td> }
@@ -270,7 +270,7 @@ const SEV_ORDER: Record<string, number> = { critical: 0, high: 1, medium: 2, low
     table { width: 100%; border-collapse: collapse; font-size: 14px; min-width: 560px; }
     th { text-align: left; font-size: 12px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; color: var(--r-muted); padding: 8px 12px; }
     th:first-child, td:first-child { padding-left: 20px; } td { padding: 8px 12px; border-top: 1px solid var(--r-line-soft); }
-    .aname { font-weight: 600; } .metric { width: 34%; }
+    .aname { font-weight: 600; } .aname .code { display: block; font-weight: 500; font-size: 11.5px; color: var(--mat-sys-on-surface-variant); font-variant-numeric: tabular-nums; letter-spacing: .02em; } .metric { width: 34%; }
     .minner { display: flex; align-items: center; gap: 10px; }
     .mbar { flex: 1; height: 8px; border-radius: 4px; background: #e7ebf0; overflow: hidden; }
     .mbar span { display: block; height: 100%; background: var(--r-accent); }
@@ -544,6 +544,8 @@ export class ElectionDayPage implements AfterViewInit, OnDestroy {
   share(a: number, b: number) { return this.pctLabel(b ? a / b : 0); }
   pct(a: number, b: number) { return b ? Math.min(100, Math.round((a / b) * 100)) : 0; }
   sevName(s: string) { return ({ critical: 'Urgent', high: 'High', medium: 'Medium', low: 'Low' } as Record<string, string>)[s] ?? s; }
+  /** INEC's code for a state, LGA, ward or unit (19, 19-28, 19-28-02, 19-28-02-003); zones and districts have none */
+  inecCode(code: string) { return /^\d{2}(-\d{2,3}){0,3}$/.test(code) ? code : null; }
   place(c: CaseRow) { return (c.where && placeLine(c.where, false)) || c.pu_code || c.area_code; }
 }
 

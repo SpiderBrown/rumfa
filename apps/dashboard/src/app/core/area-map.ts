@@ -51,6 +51,9 @@ export class AreaMap {
   /** Names on the map (state, district, LGA, ward; unit names once zoomed in close) */
   private labels = L.layerGroup();
   private labelPts: { lat: number; lng: number; name: string; unit: boolean }[] = [];
+  /** Polling unit dots: they grow as the map zooms in, so they stay easy to see and tap */
+  private units: L.CircleMarker[] = [];
+  private unitRadius() { const z = Number(this.map.getZoom()) || 11; return Math.round(Math.max(9, Math.min(28, 9 + (z - 11) * 3.5))); }
   private lastParent = '';
 
   constructor(el: HTMLElement, tiles?: MapTiles | null) {
@@ -61,7 +64,7 @@ export class AreaMap {
     this.map.fitBounds(NIGERIA);
     this.layer.addTo(this.map);
     if (this.showNames) this.labels.addTo(this.map);
-    this.map.on('zoomend', () => this.drawLabels());
+    this.map.on('zoomend', () => { this.drawLabels(); const r = this.unitRadius(); for (const m of this.units) m.setRadius(r); });
     this.addNamesButton();
     addLabelStyle();
   }
@@ -109,6 +112,7 @@ export class AreaMap {
   render(d: MapData, layer: MapLayer, onClick: (a: MapArea) => void, selected?: string | null) {
     this.layer.clearLayers();
     this.labelPts = [];
+    this.units = [];
     const unit = d.childLevel === 'pu';
     const label = (a: MapArea, at: L.LatLng | null) => {
       const p = a.lat != null && a.lng != null && !a.shape ? L.latLng(Number(a.lat), Number(a.lng)) : at;
@@ -140,9 +144,10 @@ export class AreaMap {
         bounds.extend(c.getBounds());
         label(a, null);
       } else if (a.lat != null && a.lng != null) {
-        const m = L.circleMarker([a.lat, a.lng], { radius: d.childLevel === 'pu' ? 9 : 11, color: sel ? '#111827' : '#374151', weight: sel ? 3 : 1,
+        const m = L.circleMarker([a.lat, a.lng], { radius: d.childLevel === 'pu' ? this.unitRadius() : 11, color: sel ? '#111827' : '#374151', weight: sel ? 3 : 1,
           fillColor: f.colour, fillOpacity: Math.max(f.opacity, 0.6), dashArray: a.approx ? '3 3' : undefined });
         m.bindTooltip(tipFor(a, layer)).on('click', () => onClick(a)).addTo(this.layer);
+        if (d.childLevel === 'pu') this.units.push(m);
         bounds.extend(m.getLatLng());
         label(a, null);
       }

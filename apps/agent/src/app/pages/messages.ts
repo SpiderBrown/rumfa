@@ -18,6 +18,8 @@ import { AgoPipe } from '../core/clock';
 import { type Channel, channelPreview, channelSubtitle, channelTime, channelTitle } from '../core/channel-label';
 
 const LEVEL_ORDER: Record<string, number> = { ward: 0, lga: 1, state: 2 };
+/** The team I lead first, then the one I am in */
+const teamOrder = (c: Channel) => (c.lead ? -1 : LEVEL_ORDER[c.kind] ?? 9);
 
 /**
  * Conversations: my area teams (ward, then LGA, then state), then cases and direct chats, newest first.
@@ -76,24 +78,26 @@ const LEVEL_ORDER: Record<string, number> = { ward: 0, lga: 1, state: 2 };
         }
       </div>
     }
-    <!-- Conversations in cards, as in the design: my teams first, then cases and direct chats -->
-    @if (area().length) {
-      <p class="section-title">{{ t('Teams') }}</p>
+    <!-- Two sections: groups and direct messages (my groups pinned on top), then cases -->
+    @if (area().length || directs().length) {
+      <p class="section-title">{{ t('Groups and direct messages') }}</p>
       <ion-list class="group" lines="none">
-        @for (c of area(); track c.id) { <ng-container *ngTemplateOutlet="row; context: { $implicit: c }" /> }
+        <!-- At most two groups, always on top: the team I lead, and the team I am in (led by my coordinator) -->
+        @for (c of area(); track c.id) { <ng-container *ngTemplateOutlet="row; context: { $implicit: c, pinned: true }" /> }
+        @for (c of directs(); track c.id) { <ng-container *ngTemplateOutlet="row; context: { $implicit: c }" /> }
       </ion-list>
     }
-    @if (others().length) {
-      <p class="section-title">{{ t('Cases and direct') }}</p>
+    @if (cases().length) {
+      <p class="section-title">{{ t('Cases') }}</p>
       <ion-list class="group" lines="none">
-        @for (c of others(); track c.id) { <ng-container *ngTemplateOutlet="row; context: { $implicit: c }" /> }
+        @for (c of cases(); track c.id) { <ng-container *ngTemplateOutlet="row; context: { $implicit: c }" /> }
       </ion-list>
     }
-    @if (loaded() && !area().length && !others().length) { <p class="empty">{{ t('No conversations yet.') }}</p> }
+    @if (loaded() && !area().length && !directs().length && !cases().length) { <p class="empty">{{ t('No conversations yet.') }}</p> }
     <div class="endspace"></div>
 
-    <ng-template #row let-c>
-      <ion-item [routerLink]="['/chat', c.id]" detail="false" [class.unread]="c.unread" class="conv">
+    <ng-template #row let-c let-pinned="pinned">
+      <ion-item [routerLink]="['/chat', c.id]" detail="false" [class.unread]="c.unread" [class.pinned]="pinned" class="conv">
         <div slot="start" class="avatar" [class]="c.kind">
           @switch (c.kind) {
             @case ('case') { <ion-icon [name]="icon(c)" /> }
@@ -104,12 +108,13 @@ const LEVEL_ORDER: Record<string, number> = { ward: 0, lga: 1, state: 2 };
         <ion-label>
           <h2>{{ title(c) }}
             @if (c.kind === 'case') { <span class="chip" [class.closed]="c.label?.caseStatus === 'closed'">{{ c.label?.caseStatus === 'closed' ? t('Closed') : t('Open') }}</span> }
+            @if (c.lead) { <span class="chip">{{ t('You lead') }}</span> }
           </h2>
           <p class="sub">{{ subtitle(c) }}</p>
           <p class="prev">{{ preview(c) }}</p>
         </ion-label>
         <div slot="end" class="end">
-          <ion-note>{{ when(c) }}</ion-note>
+          <ion-note>@if (pinned) { <ion-icon name="pin" class="pin" [attr.aria-label]="t('Pinned')" /> }{{ when(c) }}</ion-note>
           @if (c.kind === 'direct' && api.isCoordinator() && calls.modes().length) {
             <button class="dial sm" (click)="$event.stopPropagation(); $event.preventDefault(); callChat(c)" [attr.aria-label]="t('Call')"><ion-icon name="call" /></button>
           }
@@ -167,6 +172,7 @@ const LEVEL_ORDER: Record<string, number> = { ward: 0, lga: 1, state: 2 };
     .sub { font-size: 12px; color: var(--ion-color-medium); }
     .prev { font-size: 14px; color: var(--ion-color-step-600, #555); }
     .unread .prev { color: var(--ion-text-color); font-weight: 600; }
+    .pin { font-size: 12px; margin-right: 4px; vertical-align: -1px; color: var(--ion-color-primary); }
     .end { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; align-self: flex-start; padding-top: 12px; }
     .end ion-note { font-size: 12px; } .unread ion-note { color: var(--ion-color-primary); font-weight: 600; }
     .chip { font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 8px; background: #fde7d9; color: #9a3412; }
@@ -190,9 +196,13 @@ export default class MessagesPage implements OnDestroy, ViewWillEnter {
   area = signal<Channel[]>([]);
   private all = signal<Channel[]>([]);
   loaded = signal(false);
-  others = computed(() => this.all().filter((c) => c.kind === 'case' || c.kind === 'direct').slice(0, 50));
+  /** Direct messages, newest first (under my pinned groups) */
+  directs = computed(() => this.all().filter((c) => c.kind === 'direct').slice(0, 50));
+  /** Cases, newest first, in their own section */
+  cases = computed(() => this.all().filter((c) => c.kind === 'case').slice(0, 50));
   private unfollow: (() => void)[] = [];
-  private stopLive = this.api.onChange(() => this.soon(), ['messages']);
+  // a call opens a direct chat too (it shows here with the call as its last line)
+  private stopLive = this.api.onChange(() => this.soon(), ['messages', 'calls']);
   private stopCallback = this.api.onChange(() => void this.loadCallback(), ['callback_requests']);
   private pending: ReturnType<typeof setTimeout> | null = null;
 
@@ -272,12 +282,12 @@ export default class MessagesPage implements OnDestroy, ViewWillEnter {
 
   async load() {
     const [a, all] = await Promise.all([this.api.get<Channel[]>('/channels/area').catch(() => null), this.api.get<Channel[]>('/channels').catch(() => null)]);
-    if (a) this.area.set(a.sort((x, y) => (LEVEL_ORDER[x.kind] ?? 9) - (LEVEL_ORDER[y.kind] ?? 9)));
+    if (a) this.area.set(a.sort((x, y) => teamOrder(x) - teamOrder(y)));
     if (all) this.all.set(all);
     this.loaded.set(true);
     // Hear about new messages in every conversation listed (the server only sends a chat's messages to its followers)
     this.unfollow.forEach((f) => f());
-    this.unfollow = [...this.area(), ...this.others()].map((c) => this.api.follow({ channel: c.id }));
+    this.unfollow = [...this.area(), ...this.directs(), ...this.cases()].map((c) => this.api.follow({ channel: c.id }));
   }
 
   async refresh(ev: CustomEvent) { await this.load(); (ev.target as any).complete(); }

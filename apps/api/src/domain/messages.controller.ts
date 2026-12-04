@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Get, HttpCode, NotFoundException, Param, ParseUUIDPipe, Post } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, HttpCode, NotFoundException, Param, ParseUUIDPipe, Post, ServiceUnavailableException } from '@nestjs/common';
 import { ApiBearerAuth, ApiProperty, ApiPropertyOptional, ApiTags } from '@nestjs/swagger';
 import { IsIn, IsOptional, IsString, IsUUID, MaxLength } from 'class-validator';
 import { CurrentUser } from '../auth/decorators';
@@ -10,6 +10,7 @@ import { CALL_MODES, type CallMode, requireCallMode } from '../common/tenant-set
 import { AppCallsService } from './app-calls.service';
 import { describeChannels } from './channel-labels';
 import { MessageAlerts } from './message-alerts';
+import { runtime } from '../common/runtime';
 import { chatCards, leadsChannel } from './chat-tools';
 
 class MessageDto {
@@ -35,7 +36,10 @@ export class MessagesController {
   @Get()
   async list(@CurrentUser() u: AuthUser) {
     const rows = await this.db.asUser(u, (q) => q(
-      `select c.*, (select max(created_at) from public.messages m where m.channel_id = c.id) as last_at
+      // newest first, a direct chat's calls counting like messages (a call opens the chat)
+      `select c.*, greatest((select max(created_at) from public.messages m where m.channel_id = c.id),
+                            (select max(k.started_at) from public.calls k where c.kind = 'direct' and k.group_id is null
+                               and least(k.caller_id, k.callee_id) = c.member_a and greatest(k.caller_id, k.callee_id) = c.member_b)) as last_at
          from public.channels c where c.tenant_id = $1 order by last_at desc nulls last, c.created_at desc limit 100`, [u.tid]));
     return this.withLabels(u, rows);
   }
@@ -46,9 +50,11 @@ export class MessagesController {
     return rows.map((r) => ({ ...r, ...info.get(r.id) }));
   }
 
+  /** My team chats: the one I lead (lead: true) and the one I am in, led by the coordinator above me */
   @Get('area')
   async area(@CurrentUser() u: AuthUser) {
-    return this.withLabels(u, await this.db.asUser(u, (q) => selectFn(q, 'my_area_channels')));
+    const rows = await this.withLabels(u, await this.db.asUser(u, (q) => selectFn(q, 'my_area_channels')));
+    return rows.map((r: any) => ({ ...r, lead: u.role === 'coordinator' && r.kind === u.level && r.area_code === u.area }));
   }
 
   @Post('direct')
@@ -149,6 +155,7 @@ export class MessagesController {
   async send(@CurrentUser() u: AuthUser, @Param('id', ParseUUIDPipe) id: string, @Body() d: MessageDto) {
     if (!d.body && !d.mediaPath) throw new BadRequestException('Write a message or attach a file');
     if (d.mediaPath && !d.mediaPath.startsWith(`${u.tid}/`)) throw new BadRequestException('Unknown file');
+    if (d.mediaPath && !runtime().chatMedia) throw new ServiceUnavailableException('Photos and voice notes in chats are paused for now. Send a text message.');
     const [fresh] = await this.db.asUser(u, (q) => q(
       `insert into public.messages (tenant_id, channel_id, sender_id, kind, body, media_path, client_id)
        values ($1, $2, $3, $4, $5, $6, $7) on conflict (client_id) do nothing returning *`,

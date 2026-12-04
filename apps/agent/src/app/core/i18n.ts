@@ -60,7 +60,7 @@ const DICT: Record<string, Record<string, string>> = {
     'It will go as soon as there is internet. You can also send it by SMS from the home screen.': 'Za ta tafi da zarar akwai intanet. Kana iya aika ta SMS daga shafin farko.',
     'Ask for a call?': 'A nemi kira?', 'Your coordinator will call you about': 'Mai kula zai kira ka game da', 'Send request': 'Aika buƙata',
     '{place} ward team': 'Tawagar gundumar {place}', '{place} LGA team': 'Tawagar ƙaramar hukumar {place}', '{place} State team': 'Tawagar jihar {place}',
-    '{place} team': 'Tawagar {place}', 'Teams': 'Tawagogi', 'Cases and direct': 'Matsaloli da saƙonnin kai tsaye', 'No conversations yet.': 'Babu tattaunawa tukuna.',
+    '{place} team': 'Tawagar {place}', 'Teams': 'Tawagogi', 'Cases and direct': 'Matsaloli da saƙonnin kai tsaye', 'Groups and direct messages': 'Ƙungiyoyi da saƙonnin kai tsaye', 'Cases': 'Matsaloli', 'Pinned': 'An liƙa', 'No conversations yet.': 'Babu tattaunawa tukuna.',
     'No messages yet': 'Babu saƙo tukuna', 'You': 'Kai', 'Photo': 'Hoto', 'Voice note': 'Saƙon murya', 'Video': 'Bidiyo', 'Yesterday': 'Jiya',
     'Open': 'A buɗe', 'Closed': 'An rufe', 'Agent': 'Wakili', 'Volunteer': "Mai sa kai", 'Situation room': 'Ɗakin sa ido',
     'Situation room supervisor': 'Shugaban ɗakin sa ido', 'Legal desk': "Sashen shari'a", 'Security desk': 'Sashen tsaro', 'Administrator': 'Mai gudanarwa',

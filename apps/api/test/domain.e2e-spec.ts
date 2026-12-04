@@ -1,7 +1,8 @@
 import { INestApplication } from '@nestjs/common';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
-import { encodeResultSms } from '../src/shared';
+import { decodeSms, encodeLiveCountSms, encodeResultSms } from '../src/shared';
+import { loadRuntime } from '../src/common/runtime';
 import { ProvidersService } from '../src/common/providers.service';
 import { createTestApp, sessionFor } from './setup';
 
@@ -382,7 +383,10 @@ describe('API endpoints and webhooks (e2e)', () => {
     const [nm] = await ds.query(`select w.name as ward, l.name as lga, s.name as state from public.wards w join public.lgas l on l.code = w.lga_code
                                 join public.states s on s.code = l.state_code where w.code = $1`, [ward.area_code]);
     expect(ward.label).toEqual({ place: nm.ward, parents: [`${nm.lga} LGA`, nm.state], code: ward.area_code });
-    expect(teams.find((c: any) => c.kind === 'state').label).toMatchObject({ place: nm.state, parents: [] });
+    // An agent is in one team: their ward's (led by the ward coordinator)
+    expect(teams.map((c: any) => c.kind)).toEqual(['ward']);
+    const lgaTeams = (await http.get(api('/channels/area')).set(as(LGA)).expect(200)).body;
+    expect(lgaTeams.find((c: any) => c.kind === 'state').label).toMatchObject({ place: nm.state, parents: [] });
 
     const seen = await http.get(api(`/channels/${ch}`)).set(as(AGENT3)).expect(200);
     expect(seen.body.channel.label.caseStatus).toBe('closed'); // the case was closed in the test above
@@ -812,7 +816,12 @@ describe('API endpoints and webhooks (e2e)', () => {
     await http.post(api(`/callbacks/${req.id}/start`)).set(as(AGENT4)).expect(403);
     await ds.query(`insert into public.calls (tenant_id, caller_id, callee_id, to_phone, route, status, duration_s, reason, callback_id)
                     values ($1, $2, $3, '+2348000000020', 'inapp', 'completed', 95, 'callback', $4)`, [T_A, ADMIN, AGENT3, req.id]);
+    // The call opened the chat: the agent has it in their chats, with the call as its last line, before anyone writes
+    const opened = (await http.get(api('/channels')).set(as(AGENT3)).expect(200)).body.find((c: any) => c.kind === 'direct' && c.label?.person !== undefined
+      && [c.member_a, c.member_b].includes(ADMIN));
+    expect(opened?.last).toMatchObject({ kind: 'call', body: '📞 Called you · 2 min' });
     const { channelId } = (await http.post(api('/channels/direct')).set(as(ADMIN)).send({ otherId: AGENT3 }).expect(201)).body;
+    expect(channelId).toBe(opened.id);
     const d = (await http.get(api(`/channels/${channelId}`)).set(as(ADMIN)).expect(200)).body;
     expect(d.person).toMatchObject({ id: AGENT3, full_name: 'Agent 003', role: 'agent' });
     expect(d.requests[0]).toMatchObject({ id: req.id, reason: 'unit', status: 'calling', attempts: 1 });
@@ -876,16 +885,27 @@ describe('API endpoints and webhooks (e2e)', () => {
     await ds.query(`update public.tenants set seat = 'chairman', seat_area = '19-28' where id = $1`, [T_A]);
     await ds.query(`select app.fold_room_desks($1)`, [T_A]); // its desk follows the seat, as a seat change does
     const kinds = (await http.get(api('/channels/area')).set(as(AGENT3)).expect(200)).body.map((x: any) => x.kind).sort();
-    expect(kinds).toEqual(['lga', 'ward']);
+    expect(kinds).toEqual(['ward']);
+    // the LGA coordinator leads the LGA team and is in no team above it
+    expect((await http.get(api('/channels/area')).set(as(LGA)).expect(200)).body.map((x: any) => `${x.kind} ${x.lead}`)).toEqual(['lga true']);
 
     await ds.query(`update public.tenants set seat = null, seat_area = null where id = $1`, [T_A]);
     await ds.query(`select app.fold_room_desks($1)`, [T_A]); // its desk follows the seat, as a seat change does
     await ds.query(`update public.cases set status = 'closed', closed_at = now() where id = $1`, [id]);
-    expect((await http.get(api('/channels/area')).set(as(AGENT3)).expect(200)).body.map((x: any) => x.kind).sort()).toEqual(['lga', 'state', 'ward']);
+    expect((await http.get(api('/channels/area')).set(as(AGENT3)).expect(200)).body.map((x: any) => x.kind).sort()).toEqual(['ward']);
   });
-  it('team chats: coordinators above the ward make no short-coded chats, so agents see one chat per level', async () => {
+  it('team chats: two per person, the team I lead and the team I am in; coordinators above the ward make no short-coded chats', async () => {
     const lga = (await http.get(api('/channels/area')).set(as(LGA)).expect(200)).body;
-    expect(lga.map((c: any) => `${c.kind} ${c.area_code}`).sort()).toEqual(['lga 19-28', 'state 19']);
+    expect(lga.map((c: any) => `${c.kind} ${c.area_code} ${c.lead}`)).toEqual(['lga 19-28 true', 'state 19 false']);
+    const ward = (await http.get(api('/channels/area')).set(as(WARD)).expect(200)).body;
+    expect(ward.map((c: any) => `${c.kind} ${c.area_code} ${c.lead}`)).toEqual(['ward 19-28-02 true', 'lga 19-28 false']);
+    // Who is in each: the LGA team is its coordinator and the ward coordinators, not the agents
+    const lgaId = lga[0].id;
+    const members = (await ds.query(`select v.full_name, v.role, v.level from app.team_members($1) t join public.volunteers v on v.id = t`, [lgaId]));
+    expect(members.every((m: any) => m.role === 'coordinator' && ['lga', 'ward'].includes(m.level))).toBe(true);
+    // Agents can't open a team above theirs; coordinators above can open the teams inside their area
+    await http.get(api(`/channels/${lgaId}`)).set(as(AGENT3)).expect(404);
+    await http.get(api(`/channels/${ward[0].id}`)).set(as(LGA)).expect(200);
     // A state coordinator (area "19") makes no "LGA 19" or "Ward 19"
     await ds.query(`update public.volunteers set level = 'state', area_code = '19' where id = $1`, [LGA]);
     try {
@@ -894,16 +914,16 @@ describe('API endpoints and webhooks (e2e)', () => {
       await ds.query(`update public.volunteers set level = 'lga', area_code = '19-28' where id = $1`, [LGA]);
     }
     const agent = (await http.get(api('/channels/area')).set(as(AGENT3)).expect(200)).body;
-    expect(agent.map((c: any) => `${c.kind} ${c.area_code}`).sort()).toEqual(['lga 19-28', 'state 19', 'ward 19-28-02']);
+    expect(agent.map((c: any) => `${c.kind} ${c.area_code} ${c.lead}`)).toEqual(['ward 19-28-02 false']);
     await expect(ds.query(`insert into public.channels (tenant_id, kind, area_code, name) values ($1, 'ward', '19-28', 'Ward 19-28')`, [T_A]))
       .rejects.toThrow(/channels_area_code_fits/);
   });
   it('team chats: the leader asks polls and gives the team a task; members answer and say how far they are', async () => {
     const chats = (await http.get(api('/channels/area')).set(as(WARD)).expect(200)).body;
-    const ward = chats.find((c: any) => c.kind === 'ward').id, state = chats.find((c: any) => c.kind === 'state').id;
+    const ward = chats.find((c: any) => c.kind === 'ward').id, state = chats.find((c: any) => c.kind === 'lga').id;
     const poll = { question: 'Are your units open?', options: ['Yes', 'Not yet', 'No materials'] };
 
-    // Only whoever leads the chat: not an agent, not a ward coordinator in the state chat
+    // Only whoever leads the chat: not an agent, not a ward coordinator in their LGA's chat
     await http.post(api(`/channels/${ward}/polls`)).set(as(AGENT3)).send({ ...poll, clientId: uuid() }).expect(403);
     await http.post(api(`/channels/${state}/polls`)).set(as(WARD)).send({ ...poll, clientId: uuid() }).expect(403);
     await http.post(api(`/channels/${ward}/polls`)).set(as(WARD)).send({ question: 'Same?', options: ['Yes', 'yes'], clientId: uuid() }).expect(400);
@@ -1185,6 +1205,13 @@ describe('API endpoints and webhooks (e2e)', () => {
     // An agent in the ward plays it from the chat
     await http.post(api('/media/view-url')).set(as(AGENT3)).send({ kind: 'message', id: note.id }).expect((r) => expect(r.status).toBeLessThan(300));
     await ds.query(`delete from public.messages where id = $1`, [note.id]);
+    // To the ward coordinators of an LGA: into the LGA team they are in (not the agents' ward chat)
+    const toCoords = (await http.post(api('/announcements/voice')).set(as(SUP)).send({ area: '19-28', roles: ['coordinator'], audioPath: up.path, title: 'Briefing' }).expect(200)).body;
+    expect(toCoords.inApp).toBe(true);
+    const notes = await ds.query(`select c.kind, c.area_code from public.messages m join public.channels c on c.id = m.channel_id where m.media_path = $1 order by c.kind`, [up.path]);
+    expect(notes).toEqual([{ kind: 'lga', area_code: '19-28' }, { kind: 'state', area_code: '19' }]);
+    await ds.query(`delete from public.messages where media_path = $1`, [up.path]);
+    await ds.query(`delete from public.outbox where template = 'new_message'`);
 
     // With voice set up, everyone chosen also gets a phone call that plays it
     const voice = jest.spyOn(app.get(ProvidersService), 'atVoiceReady').mockReturnValue(true);
@@ -1456,5 +1483,170 @@ describe('API endpoints and webhooks (e2e)', () => {
     const [other] = await ds.query(`select data from public.outbox where to_phone = '+2348099990000' and template = 'raw'`);
     expect(other.data.text).toContain('not the one registered');
     expect((await ds.query(`select count(*)::int as n from public.result_submissions where pu_code = $1`, [PU]))[0].n).toBe(1);
+  });
+
+  it('results: SMS first, app later: one result; a correction is a new version saying what changed; a late older SMS is not used', async () => {
+    const PU = '19-28-02-004';
+    await ds.query(`delete from public.result_submissions where pu_code = $1`, [PU]);
+    const lastReply = async () => (await ds.query(`select data from public.outbox where to_phone = '+2348000000021' and template = 'raw' order by id desc limit 1`))[0]?.data.text;
+    const v1 = { registered: 500, accredited: 230, rejected: 3, totalValid: 222, votes: { APC: 120, PDP: 95, NNPP: 7 } };
+    const sms1 = encodeResultSms({ puCode: PU, version: 1, agentCode: '7F4', ...v1 });
+    await http.post(api(`/webhooks/at/sms?key=${KEY}`)).type('form').send({ from: '+2348000000021', text: sms1, id: 'res-v1' }).expect(200);
+    // The app's copy of the same sheet (version 1): merged
+    expect((await http.post(api('/results')).set(as(AGENT4)).send({ pu: PU, ...v1, clientId: uuid(), version: 1 }).expect(200)).body.duplicate).toBe(true);
+    // The agent corrects APC and the total (version 2): a new version, flagged with what changed
+    const v2 = { ...v1, totalValid: 224, votes: { APC: 122, PDP: 95, NNPP: 7 } };
+    const r2 = (await http.post(api('/results')).set(as(AGENT4)).send({ pu: PU, ...v2, clientId: uuid(), version: 2 }).expect(200)).body;
+    expect(r2).toMatchObject({ version: 2, changed: true });
+    const changed = r2.issues.find((i: any) => i.code === 'changed');
+    expect(changed).toMatchObject({ from_version: 1, fields: ['totalValid', 'votes.APC'] });
+    expect(changed.message).toContain('APC 120 → 122');
+    expect(changed.message).toContain('Total valid 222 → 224');
+    // The agent got "saved" at once; the worker then checks it, opens a case for the room and tells the agent
+    expect((await http.get(api('/results/mine')).set(as(AGENT4)).expect(200)).body).toMatchObject({ version: 2, processed_at: null });
+    expect((await ds.query(`select public.svc_process_result_jobs(100) as n`))[0].n).toBeGreaterThanOrEqual(1);
+    const mine = (await http.get(api('/results/mine')).set(as(AGENT4)).expect(200)).body;
+    expect(mine).toMatchObject({ version: 2, review_needed: true, outcome: expect.stringContaining('differs from what you sent before') });
+    const [push] = await ds.query(`select data from public.outbox where to_volunteer = $1 and template = 'result_processed' order by id desc limit 1`, [AGENT4]);
+    expect(push.data).toMatchObject({ pu: PU, version: 2, review: true });
+    // The room gets a case for it (legal desk), saying what changed
+    const [alert] = await ds.query(`select a.details, c.category from public.alerts a join public.cases c on c.id = a.case_id
+      where a.rule = 'result_changed' and a.pu_code = $1`, [PU]);
+    expect(alert).toMatchObject({ category: 'result_changed', details: { from_version: 1, to_version: 2 } });
+    expect(alert.details.message).toContain('APC 120 → 122');
+    // The SMS of version 1 arrives again, late (a network delay): not used, the agent is told
+    await http.post(api(`/webhooks/at/sms?key=${KEY}`)).type('form').send({ from: '+2348000000021', text: sms1, id: 'res-v1-late' }).expect(200);
+    const late = encodeResultSms({ puCode: PU, version: 1, agentCode: '7F4', ...v1, rejected: 4 }); // an older, different sheet
+    await http.post(api(`/webhooks/at/sms?key=${KEY}`)).type('form').send({ from: '+2348000000021', text: late, id: 'res-v1-other' }).expect(200);
+    expect(await lastReply()).toContain('not used: version 2 from your phone is already in');
+    const rows = await ds.query(`select version, total_valid from public.result_submissions where pu_code = $1 order by version`, [PU]);
+    expect(rows).toEqual([{ version: 1, total_valid: 222 }, { version: 2, total_valid: 224 }]);
+    // Version 2 by SMS after the app's version 2: the same sheet, merged
+    await http.post(api(`/webhooks/at/sms?key=${KEY}`)).type('form').send({ from: '+2348000000021',
+      text: encodeResultSms({ puCode: PU, version: 2, agentCode: '7F4', ...v2 }), id: 'res-v2' }).expect(200);
+    expect((await ds.query(`select count(*)::int n from public.result_submissions where pu_code = $1`, [PU]))[0].n).toBe(2);
+  });
+
+  it('live count by SMS: running totals when there is no data; the newest count wins, by SMS or by app; nothing counts twice', async () => {
+    const PU = '19-28-02-004';
+    await ds.query(`delete from public.live_counts where pu_code = $1`, [PU]);
+    const reply = async () => (await ds.query(`select data from public.outbox where to_phone = '+2348000000021' and template = 'raw' order by id desc limit 1`))[0]?.data.text;
+    const row = async () => (await ds.query(`select seq, counts, invalid, total, status, source from public.live_counts where pu_code = $1`, [PU]))[0];
+    // The codec: parties at 0 left out, END when finished, the checksum catches an edited figure
+    const sms = encodeLiveCountSms({ puCode: PU, seq: 57, counts: { APC: 83, PDP: 32, NNPP: 149, LP: 0 }, invalid: 4, done: false, agentCode: '7F4' });
+    expect(sms).toMatch(/^L1 19-28-02-004 N57 APC83 PDP32 NNPP149 IV4 K7F4 C\d{2}$/);
+    expect(decodeSms(sms)).toMatchObject({ kind: 'live_count', seq: 57, counts: { APC: 83, PDP: 32, NNPP: 149 }, invalid: 4, done: false });
+    expect(() => decodeSms(sms.replace('APC83', 'APC88'))).toThrow('Checksum does not match');
+
+    // No data at the unit: the totals come by SMS and show in the room
+    await http.post(api(`/webhooks/at/sms?key=${KEY}`)).type('form').send({ from: '+2348000000021', text: sms, id: 'lc-57' }).expect(200);
+    expect(await row()).toMatchObject({ seq: 57, total: 268, status: 'counting', source: 'sms' });
+    expect(await reply()).toContain(`Live count for ${PU} received: 268 ballots`);
+    // Data back: the app sends the same count (57) -> nothing changes; then its newer count (60) wins
+    const same = (await http.post(api('/live-counts')).set(as(AGENT4)).send({ pu: PU, seq: 57, counts: { APC: 83, PDP: 32, NNPP: 149 }, invalid: 4 }).expect(200)).body;
+    expect(same).toMatchObject({ seq: 57, stale: true });
+    const newer = (await http.post(api('/live-counts')).set(as(AGENT4)).send({ pu: PU, seq: 60, counts: { APC: 85, PDP: 33, NNPP: 149 }, invalid: 4 }).expect(200)).body;
+    expect(newer).toMatchObject({ seq: 60, everyMs: expect.any(Number) });
+    expect(await row()).toMatchObject({ seq: 60, total: 271, source: 'app' });
+    // An older SMS arriving late changes nothing (and no reply to pay for)
+    const before = await reply();
+    await http.post(api(`/webhooks/at/sms?key=${KEY}`)).type('form').send({ from: '+2348000000021',
+      text: encodeLiveCountSms({ puCode: PU, seq: 58, counts: { APC: 84 }, invalid: 4, done: false, agentCode: '7F4' }), id: 'lc-58' }).expect(200);
+    expect(await row()).toMatchObject({ seq: 60, total: 271 });
+    expect(await reply()).toBe(before);
+    // Finished with no data: END by SMS
+    await http.post(api(`/webhooks/at/sms?key=${KEY}`)).type('form').send({ from: '+2348000000021',
+      text: encodeLiveCountSms({ puCode: PU, seq: 75, counts: { APC: 90, PDP: 35, NNPP: 150 }, invalid: 5, done: true, agentCode: '7F4' }), id: 'lc-75' }).expect(200);
+    expect(await row()).toMatchObject({ seq: 75, total: 280, status: 'done', source: 'sms' });
+    expect(await reply()).toContain('280 ballots, finished');
+    // Someone else's unit: refused
+    await http.post(api(`/webhooks/at/sms?key=${KEY}`)).type('form').send({ from: '+2348000000021',
+      text: encodeLiveCountSms({ puCode: '19-28-02-003', seq: 99, counts: { APC: 1 }, invalid: 0, done: false, agentCode: '7F4' }), id: 'lc-other' }).expect(200);
+    expect(await reply()).toContain('could not be processed');
+    await ds.query(`delete from public.live_counts where pu_code = $1`, [PU]);
+  });
+
+  // ---- Election-day load --------------------------------------------------------------------------------
+  const setRuntime = async (v: object | null) => {
+    if (v) await ds.query(`insert into public.platform_settings (key, value) values ('runtime', $1) on conflict (key) do update set value = excluded.value`, [JSON.stringify(v)]);
+    else await ds.query(`delete from public.platform_settings where key = 'runtime'`);
+    await loadRuntime((sql, p) => ds.query(sql, p));
+  };
+
+  it('busy: when the API is overloaded (or staff say "urgent only"), only urgent requests are served; the rest are told when to come back', async () => {
+    await setRuntime({ urgentOnly: true, busyRetrySeconds: 25 });
+    try {
+      const r = await http.get(api('/cases')).set(as(SUP)).expect(503);
+      expect(r.headers['retry-after']).toBe('25');
+      expect(r.body).toMatchObject({ retryAfter: 25 });
+      // Results, reports, live counts and sign-in still go through
+      await http.post(api('/live-counts')).set(as(AGENT3)).send({ pu: '19-28-02-003', seq: 900001, counts: { APC: 1 }, invalid: 0 }).expect(200);
+      await http.post(api('/incidents')).set(as(AGENT3)).send({ pu: '19-28-02-003', category: 'app_problem', clientId: uuid() }).expect(200);
+      await http.get(api('/runtime')).set(as(AGENT3)).expect(200);
+    } finally { await setRuntime(null); }
+    await http.get(api('/cases')).set(as(SUP)).expect(200);
+    await ds.query(`delete from public.live_counts where pu_code = '19-28-02-003' and seq = 900001`);
+  });
+
+  it('limits count per signed-in person, not per internet address (many phones share one)', async () => {
+    await setRuntime({ personPerMinute: 60 });
+    try {
+      const codes: number[] = [];
+      for (let i = 0; i < 61; i++) codes.push((await http.get(api('/runtime')).set(as(AGENT4))).status);
+      expect(codes.filter((c) => c === 200)).toHaveLength(60);
+      expect(codes.at(-1)).toBe(429);
+      // Someone else on the same address is not affected
+      await http.get(api('/runtime')).set(as(WARD)).expect(200);
+    } finally { await setRuntime(null); }
+  });
+
+  it('switches: chat photos and app calls can be paused; the apps read the timings and switches', async () => {
+    expect((await http.get(api('/runtime')).set(as(AGENT3)).expect(200)).body).toMatchObject({ liveCountEverySeconds: 5, chatMedia: true, appCalls: true });
+    await setRuntime({ chatMedia: false, appCalls: false, liveCountEverySeconds: 15 });
+    try {
+      expect((await http.get(api('/runtime')).set(as(AGENT3)).expect(200)).body).toMatchObject({ liveCountEverySeconds: 15, chatMedia: false, appCalls: false });
+      const ward = (await http.get(api('/channels/area')).set(as(WARD)).expect(200)).body.find((c: any) => c.kind === 'ward').id;
+      await http.post(api(`/channels/${ward}/messages`)).set(as(WARD)).send({ kind: 'photo', mediaPath: `${T_A}/chat/x.jpg`, clientId: uuid() }).expect(503);
+      await http.post(api(`/channels/${ward}/messages`)).set(as(WARD)).send({ body: 'Text still goes', clientId: uuid() }).expect(201);
+      await http.post(api('/media/upload-url')).set(as(WARD)).send({ kind: 'chat', ext: 'jpg' }).expect(503);
+      // Phones are told the new live count timing with their next send
+      const r = (await http.post(api('/live-counts')).set(as(AGENT3)).send({ pu: '19-28-02-003', seq: 900002, counts: { APC: 1 }, invalid: 0 }).expect(200)).body;
+      expect(r.everyMs).toBe(15000);
+    } finally { await setRuntime(null); }
+    await ds.query(`delete from public.live_counts where pu_code = '19-28-02-003' and seq = 900002`);
+  });
+
+  it('live count totals are kept per ward as counts arrive; area summaries add up wards', async () => {
+    const PU = '19-28-01-002';
+    await ds.query(`delete from public.live_counts where pu_code = $1`, [PU]);
+    const agent = (await ds.query(`insert into public.volunteers (tenant_id, full_name, phone, role, level, area_code, agent_code, status)
+      values ($1, 'Agent Burji 2', '+2348000000777', 'agent', 'pu', $2, 'B2W', 'active') returning id`, [T_A, PU]))[0].id;
+    tok[agent] = await sessionFor(app, agent);
+    const ward = async () => (await ds.query(`select units, done, invalid, ballots, votes from public.ward_live_totals where ward_code = '19-28-01'`))[0];
+    const before = await ward() ?? { units: 0, done: 0, invalid: 0, ballots: 0, votes: {} };
+    await http.post(api('/live-counts')).set(as(agent)).send({ pu: PU, seq: 1, counts: { APC: 10, PDP: 4 }, invalid: 1 }).expect(200);
+    await http.post(api('/live-counts')).set(as(agent)).send({ pu: PU, seq: 2, counts: { APC: 12, PDP: 4 }, invalid: 1, done: true }).expect(200);
+    const after = await ward();
+    expect(after.units - before.units).toBe(1);
+    expect(after.done - before.done).toBe(1);
+    expect(after.ballots - before.ballots).toBe(17);
+    expect((after.votes.APC ?? 0) - (before.votes.APC ?? 0)).toBe(12);
+    // The LGA summary (from ward totals) agrees with adding every unit up
+    const sum = (await http.get(api('/live-counts/summary')).query({ area: '19-28' }).set(as(SUP)).expect(200)).body;
+    const [direct] = await ds.query(`select sum(total)::int as ballots, count(*)::int as units from public.live_counts where tenant_id = $1 and pu_code like '19-28-%'`, [T_A]);
+    expect({ ballots: sum.ballots, units: sum.units }).toEqual(direct);
+    await ds.query(`delete from public.live_counts where pu_code = $1`, [PU]);
+    expect((await ward()).ballots).toBe(before.ballots);
+    await ds.query(`update public.volunteers set status = 'removed' where id = $1`, [agent]);
+  });
+
+  it('the room fetches one changed case by id (instead of its whole list)', async () => {
+    const id = (await http.post(api('/incidents')).set(as(AGENT3)).send({ pu: '19-28-02-003', category: 'voters_turned_away', clientId: uuid() }).expect(200)).body.case_id;
+    const one = (await http.get(api('/cases')).query({ id }).set(as(SUP)).expect(200)).body;
+    expect(one.map((c: any) => c.id)).toEqual([id]);
+    expect(one[0]).toHaveProperty('scope');
+    expect((await http.get(api('/cases')).query({ id }).set(as('adminB')).expect(200)).body).toEqual([]);   // another client
+    await http.get(api('/cases')).query({ id: 'nope' }).set(as(SUP)).expect(400);
+    await ds.query(`update public.cases set status = 'closed', closed_at = now() - interval '1 day' where id = $1`, [id]);
   });
 });

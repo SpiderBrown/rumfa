@@ -14,7 +14,7 @@ const SMS_GAP_MIN = 30;
  * Tells people in the field about a new chat message (Room staff see it live in the dashboard instead):
  *  - direct chat: the other person; by SMS too when their app hasn't been seen for a while (Settings → SMS after)
  *  - case chat: field people who reported on the case or wrote in its chat
- *  - area chat (ward, LGA, state): everyone in the area, but only when a coordinator or the room writes;
+ *  - team chat (ward, LGA, state): the team (who leads it and the level below), but only when a coordinator or the room writes;
  *    agents chatting among themselves only raise the unread badge
  */
 @Injectable()
@@ -34,8 +34,7 @@ export class MessageAlerts {
          select case when c.member_a = $2 then c.member_b else c.member_a end as id from public.channels c where c.id = $1 and c.kind = 'direct'
          union select m.sender_id from public.messages m join public.channels c on c.id = m.channel_id where c.id = $1 and c.kind = 'case'
          union select i.volunteer_id from public.incidents i join public.channels c on c.case_id = i.case_id where c.id = $1 and c.kind = 'case'
-         union select v.id from public.volunteers v join public.channels c on v.tenant_id = c.tenant_id
-                where c.id = $1 and c.kind in ('ward', 'lga', 'state') and $3 and v.area_code like c.area_code || '%')
+         union select t from app.team_members($1) t where $3)
        select v.id, v.phone, (select max(d.last_seen_at) from public.auth_devices d where v.user_id is not null and d.identity_id = v.user_id) as seen
          from public.volunteers v join r on r.id = v.id
         where v.id <> $2 and v.status = 'active' and v.role = any($4)`,

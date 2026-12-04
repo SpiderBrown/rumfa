@@ -22,7 +22,7 @@ export class Badges {
       if (!this.api.me() || !this.api.session()) return;
       void this.refresh();
     });
-    this.api.onChange(() => this.soon(), ['messages', 'callback_requests']);
+    this.api.onChange(() => this.soon(), ['messages', 'callback_requests', 'calls']);
     // Changes come live; poll only while the live connection is down (and a slow check otherwise)
     let n = 0;
     setInterval(() => { n++; if (!this.api.live() || n % 5 === 0) void this.refresh(); }, 60_000);

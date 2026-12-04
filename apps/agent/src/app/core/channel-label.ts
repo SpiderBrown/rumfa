@@ -9,6 +9,8 @@ export interface ChannelLabel {
 }
 export interface Channel {
   id: string; kind: 'ward' | 'lga' | 'state' | 'case' | 'direct'; name: string; area_code: string | null;
+  /** A team chat I lead (the other one is led by my coordinator) */
+  lead?: boolean;
   label?: ChannelLabel; last?: { body: string | null; kind: string; sender: string | null; mine: boolean; at: string } | null; unread?: number;
 }
 type T = (s: string) => string;

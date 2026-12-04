@@ -32,6 +32,7 @@ export async function describeChannels(db: Db, me: string, ids: string[]): Promi
             other.full_name as person, other.role as person_role,
             ic.label as category, k.category as case_category, k.status as case_status, k.pu_code as case_pu, pu.name as unit,
             lm.body, lm.kind as last_kind, lm.sender_id, sv.full_name as sender, lm.created_at as last_at,
+            lc.started_at as call_at, lc.status as call_status, lc.duration_s as call_s, lc.caller_id as call_by,
             (select count(*)::int from (select 1 from public.messages m
                where m.channel_id = c.id and m.created_at > coalesce(r.last_read_at, '-infinity') and m.sender_id is distinct from $2
                limit ${UNREAD_CAP}) x) as unread
@@ -49,6 +50,11 @@ export async function describeChannels(db: Db, me: string, ids: string[]): Promi
        left join lateral (select m.body, m.kind, m.sender_id, m.created_at from public.messages m
                            where m.channel_id = c.id order by m.created_at desc limit 1) lm on true
        left join public.volunteers sv on sv.id = lm.sender_id
+       -- a direct chat's last call (a call opens the chat, so it may be all there is)
+       left join lateral (select k.started_at, k.status, k.duration_s, k.caller_id from public.calls k
+                           where c.kind = 'direct' and k.group_id is null
+                             and least(k.caller_id, k.callee_id) = c.member_a and greatest(k.caller_id, k.callee_id) = c.member_b
+                           order by k.started_at desc limit 1) lc on true
       where c.id = any($1)`, [ids, me]);
 
   const out = new Map<string, ChannelSummary>();
@@ -66,9 +72,19 @@ export async function describeChannels(db: Db, me: string, ids: string[]): Promi
     }
     out.set(r.id, {
       label,
-      last: r.last_at ? { body: r.body, kind: r.last_kind, sender: r.sender ?? null, mine: r.sender_id === me, at: r.last_at } : null,
+      last: r.call_at && (!r.last_at || new Date(r.call_at) > new Date(r.last_at))
+        ? { body: callLine(r.call_by === me, r.call_status, r.call_s), kind: 'call', sender: null, mine: false, at: r.call_at }
+        : r.last_at ? { body: r.body, kind: r.last_kind, sender: r.sender ?? null, mine: r.sender_id === me, at: r.last_at } : null,
       unread: r.unread,
     });
   }
   return out;
+}
+
+/** A call as the last line of a chat: "📞 You called · 2 min", "📞 Missed call" */
+function callLine(mine: boolean, status: string, seconds: number | null): string {
+  const talked = status === 'completed' || status === 'answered';
+  const len = talked && seconds ? ` · ${seconds < 60 ? `${seconds} s` : `${Math.round(seconds / 60)} min`}` : '';
+  if (!talked && !['initiated', 'ringing'].includes(status)) return mine ? '📞 No answer' : '📞 Missed call';
+  return `📞 ${mine ? 'You called' : 'Called you'}${len}`;
 }

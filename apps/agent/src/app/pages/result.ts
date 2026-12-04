@@ -19,6 +19,22 @@ import { UnitFiguresService } from '../core/unit-figures';
  * to upload the sheet: the app looks every 5 minutes, and the agent can look now.
  * The arithmetic is checked before submitting; the agent can still submit what the sheet says.
  */
+interface ResultDraft {
+  figs?: Record<string, number | null>; votes?: Record<string, number | null>; usedDiffers?: boolean;
+  /** The figures last sent: their version and what they were */
+  sent?: { version: number; sig: string; at: number };
+  photoSent?: boolean;
+  savedAt?: number;
+}
+const draftKey = (pu: string) => `rumfa.result.draft.${pu}`;
+/** This unit's draft; one from more than 3 days ago belongs to another election and is dropped */
+function readDraft(pu: string): ResultDraft {
+  try {
+    const d: ResultDraft = JSON.parse(localStorage.getItem(draftKey(pu)) ?? '{}') ?? {};
+    return d.savedAt && Date.now() - d.savedAt > 3 * 86_400_000 ? {} : d;
+  } catch { return {}; }
+}
+
 @Component({
   selector: 'page-result',
   imports: [FormsModule, RouterLink, IonBackButton, IonButtons, IonContent, IonFooter, IonHeader, IonIcon, IonSpinner, IonTitle, IonToolbar, SheetCamera],
@@ -37,7 +53,8 @@ import { UnitFiguresService } from '../core/unit-figures';
     @switch (step()) {
       @case (0) {
         <p class="lede">{{ t('Polling unit') }} {{ pu }} · {{ t('copy the figures exactly as announced and written on the sheet.') }}</p>
-        @if (prefilled) { <p class="note ok"><ion-icon name="checkmark-circle" /> {{ t('Figures you already sent are filled in. Check them against the sheet.') }}</p> }
+        @if (draft.sent) { <p class="note ok"><ion-icon name="checkmark-circle" /> {{ t('Your figures are saved on the server. Change them only if the sheet says something else.') }}</p> }
+        @else if (prefilled) { <p class="note ok"><ion-icon name="checkmark-circle" /> {{ t('Figures you already sent are filled in. Check them against the sheet.') }}</p> }
         <div class="card flat">
           @for (f of header; track f.key) {
             <label class="fig"><span class="it">{{ f.item }}</span><span class="fl">{{ t(f.label) }}</span>
@@ -67,6 +84,8 @@ import { UnitFiguresService } from '../core/unit-figures';
         </div>
       }
       @case (2) {
+        @if (draft.sent) { <p class="note ok"><ion-icon name="cloud-done" /> {{ outbox.online() ? t('Figures and votes are saved. The photo follows them.') : t('Figures and votes are saved on the phone and go first when there is signal. The photo follows them.') }}</p> }
+        @if (draft.photoSent) { <p class="hint">{{ t('A photo was already added. Take another only if the first one did not show the sheet well.') }}</p> }
         <p class="lede">{{ t('Now a photo of the signed and stamped sheet. Lay it flat in good light; all four corners and every figure must show.') }}</p>
         @if (photoUrl()) {
           <button class="shot" (click)="camera.set(true)"><img [src]="photoUrl()" alt="{{ t('Your photo of the sheet') }}" /><span><ion-icon name="refresh" /> {{ t('Retake') }}</span></button>
@@ -165,6 +184,10 @@ import { UnitFiguresService } from '../core/unit-figures';
   `,
 })
 export default class ResultPage {
+  constructor() {
+    if (this.draft.sent && !this.draft.photoSent) this.step.set(2);
+    void this.fromServer();
+  }
   private api = inject(Api);
   outbox = inject(Outbox);
   irev = inject(IrevChecks);
@@ -182,15 +205,26 @@ export default class ResultPage {
   step = signal(0);
   camera = signal(false);
   looking = signal(false);
-  figs: Record<string, number | null> = this.prefill();
-  usedDiffers = this.figs['used'] != null && this.figs['used'] !== usedBallots(this.unitFigures());
+  figs: Record<string, number | null> = this.draftOr('figs', () => this.prefill());
+  usedDiffers = readDraft(this.pu).usedDiffers ?? (this.figs['used'] != null && this.figs['used'] !== usedBallots(this.unitFigures()));
+  private draftOr<T>(k: 'figs' | 'votes', fallback: () => T): T { const d = readDraft(this.pu)[k]; return (d && Object.keys(d).length ? { ...d } : fallback()) as T; }
   prefilled = Object.values(this.figs).some((v) => v != null);
-  votes: Record<string, number | null> = {};
+  votes: Record<string, number | null> = this.draftOr('votes', () => ({}));
   photoUrl = signal<string | null>(null);
   big = signal(false);
   private blob: Blob | null = null;
   private rev = signal(0);    // bumped on every edit so the totals and checks recompute
-  bump() { this.rev.update((x) => x + 1); }
+  bump() { this.rev.update((x) => x + 1); this.saveDraft(); }
+
+  /**
+   * What the agent typed and what went to the server, kept on the phone per unit: reopening the page shows the
+   * figures again (to add a photo that failed, or correct a figure), and unchanged figures are not sent twice.
+   */
+  draft: ResultDraft = readDraft(this.pu);
+  private saveDraft() {
+    this.draft = { ...this.draft, figs: { ...this.figs }, votes: { ...this.votes }, usedDiffers: this.usedDiffers, savedAt: Date.now() };
+    try { localStorage.setItem(draftKey(this.pu), JSON.stringify(this.draft)); } catch { /* storage full: the outbox still has what was sent */ }
+  }
 
   sum = computed(() => { this.rev(); return Object.values(this.votes).reduce<number>((a, b) => a + (Number(b) || 0), 0); });
   figures = (): ResultFigures => ({
@@ -227,6 +261,8 @@ export default class ResultPage {
 
   async next() {
     if (this.step() === 0 && !this.headerFilled()) { await this.ui.error('Fill in items 1 to 7 (write 0 if none)'); return; }
+    // Figures and votes go to the server before the photo: the result counts even if the photo never uploads
+    if (this.step() === 1 && !(await this.sendFigures())) return;
     if (this.step() === 2 && !this.photoUrl() && !this.forUnit
       && !(await this.ui.confirm('No photo yet', 'The photo is how the room checks your figures. Continue without it?', 'Continue'))) return;
     this.step.set(this.step() + 1);
@@ -244,27 +280,65 @@ export default class ResultPage {
   }
   time(ms: number) { return new Date(ms).toLocaleTimeString('en-GB', { hour: 'numeric', minute: '2-digit', hour12: true }); }
 
-  async submit() {
+  /** The figures and votes as sent (to see whether they changed since) */
+  private signature() { const f = this.figures(); return JSON.stringify([f, this.unitFigures()]); }
+
+  /**
+   * Sends the figures and votes (no photo) when they are new or changed: a new version of the result. False if the
+   * agent stopped because the figures don't add up.
+   */
+  private async sendFigures(): Promise<boolean> {
+    const sig = this.signature();
+    if (this.draft.sent?.sig === sig) return true;
+    if (this.issues().length && !(await this.ui.confirm('Figures do not add up', 'Send exactly as written on the sheet?', 'Send'))) return false;
     const f = this.figures();
-    const issues = this.issues();
-    if (issues.length && !(await this.ui.confirm('Figures do not add up', 'Submit exactly as written on the sheet?', 'Submit'))) return;
     const vKey = this.forUnit ? `rumfa.result.version.${this.pu}` : 'rumfa.result.version';
     const version = Number(localStorage.getItem(vKey) ?? '0') + 1;
     localStorage.setItem(vKey, String(version));
-    const item = await this.outbox.add('result', { pu: this.pu, version, registered: f.registered, accredited: f.accredited, rejected: f.rejected,
-      total_valid: f.totalValid, votes: f.votes }, `Result for ${this.pu}`, this.blob);
-    if (this.original) await this.originals.keep(item.id, this.pu, this.original).catch(() => undefined);
+    await this.outbox.add('result', { pu: this.pu, version, registered: f.registered, accredited: f.accredited, rejected: f.rejected,
+      total_valid: f.totalValid, votes: f.votes }, `Result for ${this.pu}`);
+    this.draft = { ...this.draft, sent: { version, sig, at: Date.now() }, photoSent: false };
+    this.saveDraft();
+    // The summary figures (items 1 to 8) also go to "My polling unit", so the ballot checks run on the final sheet
+    if (!this.forUnit) await this.unitFigs.send('result', this.unitFigures());
+    await this.ui.toast(this.outbox.online() ? 'Figures saved. Now the photo of the sheet.' : 'Figures saved on the phone. They go first when there is signal.', 'success');
+    return true;
+  }
+
+  async submit() {
+    // Changed on the Check step? That is a new version, sent before the photo
+    if (!(await this.sendFigures())) return;
+    const sent = this.draft.sent!;
+    if (this.blob) {
+      // The photo follows the figures it belongs to (same figures and version: the server adds it to that result)
+      const f = this.figures();
+      const item = await this.outbox.add('result', { pu: this.pu, version: sent.version, registered: f.registered, accredited: f.accredited,
+        rejected: f.rejected, total_valid: f.totalValid, votes: f.votes, photoOnly: true }, `Sheet photo for ${this.pu}`, this.blob);
+      if (this.original) await this.originals.keep(item.id, this.pu, this.original).catch(() => undefined);
+      this.blob = null; this.original = null;
+      this.draft = { ...this.draft, photoSent: true };
+      this.saveDraft();
+    }
     if (this.forUnit) {
       // A coordinator's entry for a unit: no IReV step here (the unit page shows how it compares)
       await this.ui.toast(this.outbox.online() ? 'Result sent for ' + this.pu : 'Saved. It sends when there is signal.', 'success');
       await this.router.navigate(['/unit-view', this.pu], { replaceUrl: true });
       return;
     }
-    // The summary figures (items 1 to 8) also go to "My polling unit", so the ballot checks run on the final sheet
-    await this.unitFigs.send('result', this.unitFigures());
     // Last step: IReV, which waits for INEC; the app keeps looking every 5 minutes
     this.step.set(4);
     this.irev.watch(() => true);
     void this.irev.load();
+  }
+
+  /** No draft on this phone (new phone, app reinstalled): start from my last result on the server */
+  private async fromServer() {
+    if (this.forUnit || this.draft.sent || Object.keys(this.votes).length) return;
+    const r = await this.api.get<any>('/results/mine').catch(() => null);
+    if (!r?.votes || this.draft.sent) return;
+    this.figs = { ...this.figs, registered: r.registered, accredited: r.accredited, rejected: r.rejected, totalValid: r.total_valid };
+    this.votes = { ...r.votes };
+    this.prefilled = true;
+    this.bump();
   }
 }

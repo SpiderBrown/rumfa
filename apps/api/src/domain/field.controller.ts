@@ -42,6 +42,8 @@ class ResultDto {
   @ApiProperty() @IsObject() votes: Record<string, number>;
   @ApiPropertyOptional({ description: 'Path returned by POST /media/upload-url (kind ec8a)' }) @IsOptional() @IsString() @MaxLength(300) photoPath?: string;
   @ApiProperty() @IsUUID() clientId: string;
+  @ApiPropertyOptional({ description: "The phone's own number for this sheet (1, 2 … after corrections); the same number goes in the SMS copy" })
+  @IsOptional() @IsInt() @Min(1) @Max(1000) version?: number;
 }
 class IncidentDto {
   @ApiProperty() @Matches(PU) pu: string;
@@ -170,8 +172,19 @@ export class FieldController {
     ownFile(user, d.photoPath);
     return this.db.asUser(user, (q) => callFn(q, 'submit_result', {
       p_pu: d.pu, p_registered: d.registered, p_accredited: d.accredited, p_rejected: d.rejected, p_total_valid: d.totalValid,
-      p_votes: d.votes, p_photo: d.photoPath ?? null, p_client_id: d.clientId,
+      p_votes: d.votes, p_photo: d.photoPath ?? null, p_client_id: d.clientId, p_version: d.version ?? null,
     }));
+  }
+
+  /** My latest result for my unit and what happened to it (checked, matches IReV, needs a check …) */
+  @Get('results/mine') @Roles('agent')
+  async myResult(@CurrentUser() user: AuthUser) {
+    const [r] = await this.db.system(
+      `select id, version, source, registered, accredited, rejected, total_valid, votes, submitted_at, processed_at, review_needed, outcome,
+              sheet_photo_path is not null as has_photo
+         from public.result_submissions where tenant_id = $1 and volunteer_id = $2 and pu_code = $3 order by version desc limit 1`,
+      [user.tid, user.mid, user.area]);
+    return r ?? null;
   }
 
   // ---- Full-resolution sheet photos ---------------------------------------------------------------------

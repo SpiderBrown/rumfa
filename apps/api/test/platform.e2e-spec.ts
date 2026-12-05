@@ -696,7 +696,7 @@ describe('Rumfa Console (e2e)', () => {
     const st = await signUp('load-staff@rumfa.test', 'staff');
     const sup = await signUp('load-support@rumfa.test', 'support');
     let r = (await http.get(api('/platform/runtime')).set(as(st.access)).expect(200)).body;
-    expect(r.settings).toMatchObject({ liveCountEverySeconds: 0, urgentOnly: false, chatMedia: true });
+    expect(r.settings).toMatchObject({ liveCountEverySeconds: 2, liveCountBusySeconds: 5, urgentOnly: false, chatMedia: true });
     expect(r.ranges.liveCountEverySeconds).toEqual([0, 120]);
     await http.put(api('/platform/runtime')).set(as(st.access)).send({ liveCountEverySeconds: 500 }).expect(400);
     await http.put(api('/platform/runtime')).set(as(st.access)).send({ nonsense: 1 }).expect(400);

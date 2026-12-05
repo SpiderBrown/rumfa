@@ -6,7 +6,7 @@ export interface Runtime {
   liveCountEverySeconds: number; screenSafetyRefreshSeconds: number; roomFullReloadMinutes: number; summaryPushSeconds: number;
   chatMedia: boolean; appCalls: boolean;
 }
-const DEFAULTS: Runtime = { liveCountEverySeconds: 0, screenSafetyRefreshSeconds: 60, roomFullReloadMinutes: 5, summaryPushSeconds: 1, chatMedia: true, appCalls: true };
+const DEFAULTS: Runtime = { liveCountEverySeconds: 2, screenSafetyRefreshSeconds: 60, roomFullReloadMinutes: 5, summaryPushSeconds: 1, chatMedia: true, appCalls: true };
 
 @Injectable({ providedIn: 'root' })
 export class RuntimeSettings {

@@ -22,17 +22,47 @@ class LiveCountDto {
 
 /**
  * How often a phone sends its running totals while counting (the phone waits at least this long between sends;
- * the last change and Finish always go). Set in Rumfa Console → Load and health, without an app update.
+ * Finish always goes at once). Set in Rumfa Console → Load and health, without an app update. While this API copy
+ * is slow writing them (a batch took over 0.8 s, or 3,000 are waiting), phones are told to wait longer by themselves
+ * (the "when busy" setting), and go back to the normal gap 15 s after the last slow batch.
  */
-export function liveCountEveryMs(): number { return runtime().liveCountEverySeconds * 1000; }
+export function liveCountEveryMs(): number {
+  const r = runtime();
+  const busy = Date.now() - pressure.slowAt < BUSY_HOLD_MS;
+  return Math.max(r.liveCountEverySeconds, busy ? r.liveCountBusySeconds : 0) * 1000;
+}
+/** How the live count writes on this API copy are going: the last batch, and when one was last slow */
+export const pressure = { at: 0, lastBatchMs: 0, rows: 0, waiting: 0, slowAt: 0 };
+/** Busy lasts this long after the last slow batch (so phones don't flip between the two gaps every second) */
+const BUSY_HOLD_MS = 15_000;
+function measured(ms: number, rows: number, waiting: number) {
+  const now = Date.now();
+  Object.assign(pressure, { at: now, lastBatchMs: ms, rows, waiting });
+  if (ms >= 800 || waiting >= 3000) pressure.slowAt = now;
+}
+
+/** The parties on an election's ballot, kept in memory for a minute (read on every live count tap) */
+const ballots = new Map<string, { at: number; parties: Promise<string[]> }>();
+function ballotParties(db: Db, electionId: string): Promise<string[]> {
+  const hit = ballots.get(electionId);
+  if (hit && Date.now() - hit.at < 60_000) return hit.parties;
+  const parties = db.system(`select party from public.election_parties where election_id = $1`, [electionId]).then((r) => r.map((p) => p.party as string));
+  parties.catch(() => ballots.delete(electionId));
+  ballots.set(electionId, { at: Date.now(), parties });
+  return parties;
+}
+
+type LiveCountIn = { tenantId: string; electionId: string; pu: string; volunteerId: string;
+  counts: Record<string, number>; invalid: number; seq: number; done: boolean; source: 'app' | 'sms' };
+type LiveCountOut = { seq: number; status: string; stale?: true };
 
 /**
  * Saves running totals from the agent's phone (the app, or an L1 SMS when there is no data). The newest count
  * number wins: a late or repeated message (the same totals by SMS and then by the app) changes nothing.
+ * Checked at once; written with everyone else's taps of the same moment in one statement (see LiveCountWriter).
  */
-export async function saveLiveCount(db: Db, d: { tenantId: string; electionId: string; pu: string; volunteerId: string;
-  counts: Record<string, number>; invalid: number; seq: number; done: boolean; source: 'app' | 'sms' }) {
-  const parties: string[] = (await db.system(`select party from public.election_parties where election_id = $1`, [d.electionId])).map((p) => p.party);
+export async function saveLiveCount(db: Db, d: LiveCountIn): Promise<LiveCountOut> {
+  const parties = await ballotParties(db, d.electionId);
   const counts: Record<string, number> = {};
   for (const [p, n] of Object.entries(d.counts)) {
     if (!parties.includes(p)) throw new BadRequestException(`${p} is not on this ballot`);
@@ -40,30 +70,104 @@ export async function saveLiveCount(db: Db, d: { tenantId: string; electionId: s
     if (n > 0) counts[p] = n;
   }
   if (!Number.isInteger(d.invalid) || d.invalid < 0 || d.invalid > MAX_PER_UNIT) throw new BadRequestException('Invalid ballots count is not valid');
+  if (!Number.isInteger(d.seq) || d.seq < 0 || d.seq > 2_147_483_647) throw new BadRequestException('Count number is not valid');
   const total = Object.values(counts).reduce((a, b) => a + b, 0) + d.invalid;
   if (total > MAX_PER_UNIT) throw new BadRequestException('More ballots than any unit has voters');
-  const status = d.done ? 'done' : 'counting';
-  const [row] = await db.system(
-    `insert into public.live_counts (tenant_id, election_id, pu_code, volunteer_id, counts, invalid, total, seq, status, finished_at, source)
-     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, case when $9 = 'done' then now() end, $10)
-     on conflict (tenant_id, election_id, pu_code) do update set
-       volunteer_id = excluded.volunteer_id, counts = excluded.counts, invalid = excluded.invalid, total = excluded.total,
-       seq = excluded.seq, status = excluded.status, source = excluded.source, updated_at = now(),
-       finished_at = case when excluded.status = 'done' then coalesce(live_counts.finished_at, now()) end
-     where live_counts.seq < excluded.seq
-     returning id, seq, status`,
-    [d.tenantId, d.electionId, d.pu, d.volunteerId, JSON.stringify(counts), d.invalid, total, d.seq, status, d.source]);
-  if (!row) {
-    const [cur] = await db.system(`select seq, status from public.live_counts where tenant_id = $1 and election_id = $2 and pu_code = $3`, [d.tenantId, d.electionId, d.pu]);
-    return { seq: (cur?.seq ?? 0) as number, status: (cur?.status ?? 'counting') as string, stale: true };
+  return writerFor(db).add({ ...d, counts });
+}
+
+/**
+ * Election day: thousands of agents tap at once. One transaction per tap would keep the database busy with small
+ * writes (and keep screens waiting for their summaries). Instead each API copy gathers the taps of a fifth of a
+ * second and writes them in one statement, the newest count of each unit only; every phone gets its answer when
+ * that statement is done. Units go in code order, so two API copies writing the same wards never block each other
+ * in a circle.
+ */
+const BATCH_MS = 200;
+const BATCH_MAX = 2000;
+class LiveCountWriter {
+  private waiting = new Map<string, { d: LiveCountIn & { counts: Record<string, number> }; done: ((r: LiveCountOut) => void)[]; fail: ((e: unknown) => void)[] }>();
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private writing: Promise<void> = Promise.resolve();
+  constructor(private readonly db: Db) {}
+
+  add(d: LiveCountIn): Promise<LiveCountOut> {
+    return new Promise((resolve, reject) => {
+      const k = `${d.tenantId}|${d.electionId}|${d.pu}`;
+      const cur = this.waiting.get(k);
+      if (cur) {
+        if (d.seq > cur.d.seq) cur.d = d; // the newest of the moment goes; the others get its answer
+        cur.done.push(resolve); cur.fail.push(reject);
+      } else this.waiting.set(k, { d, done: [resolve], fail: [reject] });
+      if (this.waiting.size >= 3000) pressure.slowAt = Date.now();
+      if (this.waiting.size >= BATCH_MAX) this.flushSoon(0);
+      else this.flushSoon(BATCH_MS);
+    });
   }
-  if (status === 'done') {
-    await db.system(
-      `insert into public.quick_tallies (tenant_id, election_id, volunteer_id, pu_code, votes, client_id)
-       values ($1, $2, $3, $4, $5, $6) on conflict (client_id) do update set votes = excluded.votes, at = now()`,
-      [d.tenantId, d.electionId, d.volunteerId, d.pu, JSON.stringify(counts), row.id]);
+
+  private flushSoon(ms: number) {
+    if (this.timer && ms > 0) return;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = setTimeout(() => { this.timer = null; this.writing = this.writing.then(() => this.flush()); }, ms);
   }
-  return { seq: row.seq as number, status: row.status as string };
+
+  private async flush() {
+    if (!this.waiting.size) return;
+    const batch = [...this.waiting.values()].sort((a, b) => a.d.pu.localeCompare(b.d.pu));
+    this.waiting = new Map();
+    const t0 = Date.now();
+    try {
+      const rows = batch.map(({ d }) => ({ tenant_id: d.tenantId, election_id: d.electionId, pu_code: d.pu, volunteer_id: d.volunteerId,
+        counts: d.counts, invalid: d.invalid, total: Object.values(d.counts).reduce((a, b) => a + b, 0) + d.invalid,
+        seq: d.seq, status: d.done ? 'done' : 'counting', source: d.source }));
+      const saved = await this.db.system(
+        `insert into public.live_counts (tenant_id, election_id, pu_code, volunteer_id, counts, invalid, total, seq, status, finished_at, source)
+         select r.tenant_id, r.election_id, r.pu_code, r.volunteer_id, r.counts, r.invalid, r.total, r.seq, r.status,
+                case when r.status = 'done' then now() end, r.source
+           from jsonb_to_recordset($1::jsonb) as r(tenant_id uuid, election_id uuid, pu_code text, volunteer_id uuid, counts jsonb,
+                                                  invalid int, total int, seq int, status text, source text)
+         on conflict (tenant_id, election_id, pu_code) do update set
+           volunteer_id = excluded.volunteer_id, counts = excluded.counts, invalid = excluded.invalid, total = excluded.total,
+           seq = excluded.seq, status = excluded.status, source = excluded.source, updated_at = now(),
+           finished_at = case when excluded.status = 'done' then coalesce(live_counts.finished_at, now()) end
+         where live_counts.seq < excluded.seq
+         returning id, tenant_id, election_id, pu_code, volunteer_id, seq, status, counts`, [JSON.stringify(rows)]);
+      const key = (r: { tenant_id: string; election_id: string; pu_code: string }) => `${r.tenant_id}|${r.election_id}|${r.pu_code}`;
+      const byKey = new Map(saved.map((r) => [key(r), r]));
+      // finished: the agent's quick tally too (as before)
+      const done = saved.filter((r) => r.status === 'done');
+      if (done.length) {
+        await this.db.system(
+          `insert into public.quick_tallies (tenant_id, election_id, volunteer_id, pu_code, votes, client_id)
+           select r.tenant_id, r.election_id, r.volunteer_id, r.pu_code, r.counts, r.id
+             from jsonb_to_recordset($1::jsonb) as r(tenant_id uuid, election_id uuid, volunteer_id uuid, pu_code text, counts jsonb, id uuid)
+           on conflict (client_id) do update set votes = excluded.votes, at = now()`, [JSON.stringify(done)]);
+      }
+      // older than what the server has (a late or repeated message): the newest count number there
+      const stale = batch.filter(({ d }) => !byKey.has(`${d.tenantId}|${d.electionId}|${d.pu}`));
+      const current = stale.length ? await this.db.system(
+        `select l.tenant_id, l.election_id, l.pu_code, l.seq, l.status from public.live_counts l
+           join jsonb_to_recordset($1::jsonb) as r(t uuid, e uuid, p text) on l.tenant_id = r.t and l.election_id = r.e and l.pu_code = r.p`,
+        [JSON.stringify(stale.map(({ d }) => ({ t: d.tenantId, e: d.electionId, p: d.pu })))]) : [];
+      const cur = new Map(current.map((r) => [key(r), r]));
+      for (const { d, done: ok } of batch) {
+        const k = `${d.tenantId}|${d.electionId}|${d.pu}`;
+        const r = byKey.get(k);
+        const out: LiveCountOut = r ? { seq: r.seq, status: r.status } : { seq: cur.get(k)?.seq ?? 0, status: cur.get(k)?.status ?? 'counting', stale: true };
+        ok.forEach((f) => f(out));
+      }
+      measured(Date.now() - t0, batch.length, this.waiting.size);
+    } catch (e) {
+      measured(Date.now() - t0, batch.length, this.waiting.size);
+      for (const b of batch) b.fail.forEach((f) => f(e));
+    }
+  }
+}
+const writers = new WeakMap<Db, LiveCountWriter>();
+function writerFor(db: Db): LiveCountWriter {
+  let w = writers.get(db);
+  if (!w) { w = new LiveCountWriter(db); writers.set(db, w); }
+  return w;
 }
 
 /**

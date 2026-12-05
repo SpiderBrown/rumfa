@@ -103,7 +103,8 @@ export class MapController {
     return shared(`map:${u.tid}:${scope}:${parent}:${electionQ ?? ''}:${groupQ ?? ''}`, () => this.compute(u, parentQ, electionQ, groupQ));
   }
 
-  private async compute(u: AuthUser, parentQ?: string, electionQ?: string, groupQ?: string) {
+  /** The answer itself (also worked out by the live gateway for Election day screens it pushes to) */
+  async compute(u: AuthUser, parentQ?: string, electionQ?: string, groupQ?: string) {
     const scope = mapScope(u);
     const parent = (parentQ || scope).trim();
     if (!/^(NG|\d{2}(-\d{2}){0,2}|\d{2}-SD\d)$/.test(parent) && !isZone(parent)) throw new BadRequestException('Unknown area');

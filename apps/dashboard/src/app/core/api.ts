@@ -11,7 +11,7 @@ export interface Me {
   id: string; tenant_id: string; full_name: string; phone: string; email: string | null; role: string; level: string;
   area_code: string; languages: string[]; brand: string;
 }
-export interface SummaryPush { summary: 'live-count' | 'results'; area: string; election: string; group: string | null; data: any }
+export interface SummaryPush { summary: 'live-count' | 'results' | 'election-day'; area: string; election: string; group: string | null; data: any }
 export interface Change { t: string; op: string; id?: string; case_id?: string; channel_id?: string; status?: string; pu_code?: string }
 interface Session { accessToken: string; refreshToken: string; expiresIn: number; membership: { mid: string; tid: string; brand: string; role: string } }
 
@@ -217,7 +217,7 @@ export class Api {
    * Receive a case's timeline or a conversation's messages, or have a summary pushed (live count, results by area)
    * instead of asking for it again and again. The server checks access.
    */
-  follow(target: { case?: string; channel?: string; summary?: 'live-count' | 'results'; area?: string; election?: string; group?: string }): () => void {
+  follow(target: { case?: string; channel?: string; summary?: 'live-count' | 'results' | 'election-day'; area?: string; election?: string; group?: string }): () => void {
     const key = JSON.stringify(target);
     this.subscriptions.add(key);
     this.socket?.emit('subscribe', target);

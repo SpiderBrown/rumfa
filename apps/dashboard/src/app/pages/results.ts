@@ -217,7 +217,10 @@ export class ResultsPage implements OnDestroy {
   private followed = '';
   private stopPush = this.api.onSummary((x) => {
     if (x.summary !== 'results' || x.area !== this.area() || (x.group ?? null) !== (this.group() ?? null)) return;
-    this.rows.set(x.data);
+    // the rows, and the agents' counts (early estimate) which move with every live count tap
+    const d = Array.isArray(x.data) ? { rows: x.data, tallies: null } : x.data;
+    this.rows.set(d.rows);
+    if (d.tallies) this.tallies.set(d.tallies);
     this.updated.set(new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }));
   });
 
@@ -286,6 +289,7 @@ export class ResultsPage implements OnDestroy {
     });
   }
   ngOnDestroy() { if (this.timer) clearInterval(this.timer); this.stopPush(); this.unfollow(); }
+
 
   async load() {
     const e = this.api.liveElectionId();

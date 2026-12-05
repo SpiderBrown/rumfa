@@ -24,12 +24,15 @@ The sender gets a short reply either way.
 
 If the phone shows no network at all, results, reports and "call me back" are offered at once.
 
-Live counts are always sent as running totals (with a sequence number, so nothing counts twice). Every tap goes
-at once over the app's open live connection (socket; plain HTTP when it isn't connected), and taps made while one
-is on its way go together right after it, and further apart while there is no
-signal (4 s, 8 s … up to 1 minute). As soon as the signal returns it sends straight away. On a busy day the server
-can space updates out without an app update: Rumfa Console → Load and health, or `LIVE_COUNT_EVERY_SECONDS`
-(0–120, 0 = at once) on the API. The server pushes the new totals to the room's live count page within a second.
+Live counts are always sent as running totals (with a sequence number, so nothing counts twice), kept on the phone
+first. The agent sees every tap at once; the phone sends the totals every 2 seconds by default (all taps since the
+last send in one small message), over the app's open live connection (socket; plain HTTP when it isn't connected).
+Rumfa Console → Load and health sets the gap ("Phones send live counts every", 0 = every tap at once; or
+`LIVE_COUNT_EVERY_SECONDS` on the API) and a longer one the server uses by itself while it is busy writing counts
+("When the server is busy, phones send every", 5 s). On a slow network the phone waits at least 3 times as long as
+its last send took (up to 30 s), and further apart while there is no signal (4 s, 8 s … up to 1 minute). As soon as
+the signal returns it sends straight away. Finish always goes at once. The server pushes the new totals to the
+room's screens within about a second.
 
 ## Templates
 

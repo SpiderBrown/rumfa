@@ -13,9 +13,16 @@ import { metrics } from '../common/load';
 import { runtime } from '../common/runtime';
 import { refreshShared } from '../common/shared-cache';
 import { selectFn, elections } from '../common/fn';
-import { inScope, mapScope } from '../domain/map.controller';
+import { MapController, inScope, mapScope } from '../domain/map.controller';
 import { liveCountEveryMs, liveSummary, saveLiveCount } from '../domain/live-counts.controller';
 import { RESULTS_ROLES } from '../domain/results.controller';
+
+type Watch = { kind: 'live' | 'results' | 'day'; tid: string; election: string; area: string; group: string | null; user: AuthUser; sig: string | null;
+  /** Election day: the viewer's area (scope) and the election asked for (null: the live one) */
+  scope?: string; asked?: string | null };
+const SUMMARY_NAME = { live: 'live-count', results: 'results', day: 'election-day' } as const;
+/** Changes Election day shows that the summary checks don't see in the database themselves */
+const DAY_TABLES = new Set(['cases', 'checkins', 'unit_figure_updates', 'verifications', 'live_counts']);
 
 /** What a change event may tell a client: ids and status only. */
 const PUBLIC_KEYS = ['t', 'op', 'id', 'case_id', 'channel_id', 'status', 'pu_code', 'election_id', 'volunteer_id'];
@@ -43,7 +50,9 @@ export class LiveGateway implements OnGatewayConnection, OnApplicationBootstrap,
   private pg: Client | null = null;
   private stopped = false;
 
-  constructor(private readonly tokens: TokensService, private readonly db: Db) {}
+  /** Election day's summary, worked out here for the screens watching it (the same as GET /map) */
+  private readonly map: MapController;
+  constructor(private readonly tokens: TokensService, private readonly db: Db) { this.map = new MapController(db); }
 
   handleConnection(socket: Socket) {
     let user: AuthUser & { exp?: number };
@@ -143,6 +152,8 @@ export class LiveGateway implements OnGatewayConnection, OnApplicationBootstrap,
     const to = new Set<string>();
     const tid = e.tenant_id as string | undefined;
     if (!tid) return;
+    // Things Election day shows: its screens are pushed a new summary (sooner than the next round)
+    if (DAY_TABLES.has(e.t)) { this.changes.set(tid, (this.changes.get(tid) ?? 0) + 1); this.pushSoon(); }
     switch (e.t) {
       case 'cases':
         for (const code of ['NG', ...chainOf(e.area_code ?? ''), e.area_code]) if (code) to.add(rooms.area(tid, code));
@@ -167,7 +178,6 @@ export class LiveGateway implements OnGatewayConnection, OnApplicationBootstrap,
         if (e.case_id) to.add(rooms.case(e.case_id));
         break;
       case 'live_counts': case 'checkins': case 'unit_figure_updates':
-        if (e.t === 'live_counts') this.pushSoon();
         to.add(rooms.staff(tid));
         for (const code of chainOf(e.pu_code ?? '')) to.add(rooms.area(tid, code));
         break;
@@ -189,11 +199,15 @@ export class LiveGateway implements OnGatewayConnection, OnApplicationBootstrap,
   }
 
   // ---- Pushed summaries ------------------------------------------------------------------------------
-  // A screen watching the live count or results of an area subscribes once; every few seconds (Rumfa Console → Load
-  // and health) this API copy works out each watched summary once, only when something in that area changed, and
-  // pushes it to everyone watching. Screens no longer ask again and again.
-  private watches = new Map<string, { kind: 'live' | 'results'; tid: string; election: string; area: string; group: string | null; user: AuthUser; sig: string | null }>();
+  // A screen watching an area (live count, results, Election day) subscribes once. Every round (Rumfa Console → Load
+  // and health → "Summaries pushed to screens every", 1 s by default) this API copy checks cheaply whether anything
+  // in each watched area changed, and only then works the summary out once and pushes it to everyone watching it.
+  // However many agents tap or screens watch, an area costs at most one calculation a round: screens never reload
+  // their whole page on a change, and taps send no event to anyone.
+  private watches = new Map<string, Watch>();
   private pushTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Per client: goes up on any change Election day shows that the database signatures don't see (cases, check-ins, figures) */
+  private changes = new Map<string, number>();
 
   private async watchSummary(socket: Socket, user: AuthUser, b: { summary?: string; area?: string; election?: string; group?: string }) {
     const area = (b.area ?? '').trim();
@@ -201,7 +215,7 @@ export class LiveGateway implements OnGatewayConnection, OnApplicationBootstrap,
     if (b.summary === 'live-count') {
       if (!ROOM.includes(user.role) && user.role !== 'coordinator') return { ok: false };
       if (!/^(NG|\d{2}(-\d{2}){0,3})$/.test(area) || !inScope(mapScope(user), area)) return { ok: false };
-      const { live } = await this.db.asUser(user, (q) => elections(q, user.tid));
+      const live = await this.liveElectionOf(user);
       if (!live) return { ok: false };
       key = `sum:live:${user.tid}:${live}:${area}`;
       if (!this.watches.has(key)) this.watches.set(key, { kind: 'live', tid: user.tid, election: live, area, group: null, user, sig: null });
@@ -214,6 +228,23 @@ export class LiveGateway implements OnGatewayConnection, OnApplicationBootstrap,
       const g = b.group === 'zone' || b.group === 'senatorial' ? b.group : null;
       key = `sum:rba:${user.tid}:${e}:${area}:${g}`;
       if (!this.watches.has(key)) this.watches.set(key, { kind: 'results', tid: user.tid, election: e, area, group: g, user, sig: null });
+    } else if (b.summary === 'election-day') {
+      // The same checks as GET /map; the answer depends on the person's area (scope), so that is part of the key
+      if (!ROOM.includes(user.role) && user.role !== 'coordinator') return { ok: false };
+      const scope = mapScope(user);
+      const district = /^\d{2}-SD\d$/.test(area), zone = /^Z-(NC|NE|NW|SE|SS|SW)$/.test(area);
+      if (!/^(NG|\d{2}(-\d{2}){0,2})$/.test(area) && !district && !zone) return { ok: false };
+      if (zone ? scope !== 'NG' : !inScope(scope, district ? area.slice(0, 2) : area)) return { ok: false };
+      const g = (b.group ?? '').split(',').filter((x) => x === 'zone' || x === 'senatorial').join(',') || null;
+      const live = await this.liveElectionOf(user);
+      const e = b.election && /^[0-9a-f-]{36}$/.test(b.election) ? b.election : null;
+      if (e && e !== live) {
+        const { baseline } = await this.db.asUser(user, (q) => elections(q, user.tid));
+        if (e !== baseline) return { ok: false };
+      }
+      if (!live && !e) return { ok: false };
+      key = `sum:day:${user.tid}:${scope}:${area}:${e ?? ''}:${g ?? ''}`;
+      if (!this.watches.has(key)) this.watches.set(key, { kind: 'day', tid: user.tid, election: e ?? live!, area, group: g, user, sig: null, scope, asked: e });
     } else return { ok: false };
     socket.join(key);
     (socket.data.summaries ??= {})[JSON.stringify(b)] = key;
@@ -230,8 +261,7 @@ export class LiveGateway implements OnGatewayConnection, OnApplicationBootstrap,
     this.pushTimer.unref?.();
   }
 
-  /** A live count changed: the watching screens get the new totals now, not at the next round (counts a moment
-   *  apart, from many units, share one round) */
+  /** A unit started or finished counting, a case opened…: the watching screens hear now, not at the next round */
   private soonTimer: ReturnType<typeof setTimeout> | null = null;
   private pushSoon() {
     if (this.soonTimer || !this.watches.size) return;
@@ -250,34 +280,53 @@ export class LiveGateway implements OnGatewayConnection, OnApplicationBootstrap,
   }
 
   private async pushRound() {
+    // Watches of the same area share their checks within a round (one query per area, not per watch)
+    const checks = new Map<string, Promise<string>>();
+    const once = (k: string, f: () => Promise<string>) => { if (!checks.has(k)) checks.set(k, f()); return checks.get(k)!; };
     for (const [key, w] of this.watches) {
       if (!this.server.sockets.adapter.rooms.get(key)?.size) { this.watches.delete(key); continue; }
       try {
-        const sig = await this.signature(w);
+        const sig = await this.signature(w, once);
         if (sig === w.sig) continue;
-        const data = w.kind === 'live'
-          ? await refreshShared(`live:${w.tid}:${w.election}:${w.area}`, () => liveSummary(this.db, w.tid, w.election, w.area))
-          : await refreshShared(`rba:${w.tid}:${w.election}:${w.area}:${w.group}`,
-              () => this.db.asUser(w.user, (q) => selectFn(q, 'results_by_area', { p_election: w.election, p_area: w.area, p_group: w.group })));
+        const data = await this.summaryOf(w);
         w.sig = sig;
-        this.server.to(key).emit('summary', { summary: w.kind === 'live' ? 'live-count' : 'results', area: w.area, election: w.election, group: w.group, data });
+        this.server.to(key).emit('summary', { summary: SUMMARY_NAME[w.kind], area: w.area, election: w.kind === 'day' ? w.asked : w.election, group: w.group, data });
       } catch (e) { this.log.warn(`Summary ${key}: ${(e as Error).message}`); }
     }
   }
 
+  /** Works the summary out once and keeps it for those asking over HTTP too (the same keys as the controllers) */
+  private async summaryOf(w: Watch): Promise<unknown> {
+    if (w.kind === 'live') return refreshShared(`live:${w.tid}:${w.election}:${w.area}`, () => liveSummary(this.db, w.tid, w.election, w.area));
+    if (w.kind === 'day') return refreshShared(`map:${w.tid}:${w.scope}:${w.area}:${w.asked ?? ''}:${w.group ?? ''}`,
+      () => this.map.compute(w.user, w.area, w.asked ?? undefined, w.group ?? undefined));
+    const rows = await refreshShared(`rba:${w.tid}:${w.election}:${w.area}:${w.group}`,
+      () => this.db.asUser(w.user, (q) => selectFn(q, 'results_by_area', { p_election: w.election, p_area: w.area, p_group: w.group })));
+    // the agents' counts (early estimate) for the country, a state or an LGA, as the Results page shows them
+    const tallies = w.area === 'NG' || /^\d{2}(-\d{2})?$/.test(w.area)
+      ? await this.db.asUser(w.user, (q) => selectFn(q, 'live_tallies', { p_election: w.election, p_area: w.area })) : null;
+    return { rows, tallies };
+  }
+
   /** Cheap check: did anything in the area change since the last push? */
-  private async signature(w: { kind: 'live' | 'results'; tid: string; election: string; area: string }): Promise<string> {
+  private async signature(w: Watch, once: (k: string, f: () => Promise<string>) => Promise<string>): Promise<string> {
     const prefix = w.area === 'NG' || w.area.startsWith('Z-') ? '%' : /-SD\d$/.test(w.area) ? `${w.area.slice(0, 2)}-%` : w.area.length === 12 ? w.area : `${w.area}-%`;
-    if (w.kind === 'live') {
-      const table = w.area === 'NG' || w.area.length <= 5 ? `public.ward_live_totals where ward_code like $3` : `public.live_counts where pu_code like $3`;
-      const [r] = await this.db.system(`select coalesce(max(updated_at)::text, '') || ':' || count(*) as s from ${table.replace(' where', ' where tenant_id = $1 and election_id = $2 and')}`, [w.tid, w.election, prefix]);
-      return r.s;
-    }
-    const [r] = await this.db.system(
-      `select (select coalesce(max(submitted_at)::text, '') || ':' || count(*) from public.result_submissions where tenant_id = $1 and election_id = $2 and pu_code like $3)
-           || '|' || (select coalesce(max(updated_at)::text, '') from public.verifications where tenant_id = $1 and election_id = $2 and pu_code like $3) as s`,
-      [w.tid, w.election, prefix]);
-    return r.s;
+    const args = [w.tid, w.election, prefix];
+    // live counts: the per-ward totals (a few hundred rows, kept by the database on every tap); a ward: its units
+    const live = () => once(`live:${args.join(':')}`, async () => {
+      const table = prefix === '%' || prefix.length <= 6 ? `public.ward_live_totals where ward_code like $3` : `public.live_counts where pu_code like $3`;
+      const [r] = await this.db.system(`select coalesce(max(updated_at)::text, '') || ':' || count(*) as s from ${table.replace(' where', ' where tenant_id = $1 and election_id = $2 and')}`, args);
+      return r.s as string;
+    });
+    const sheets = () => once(`sheets:${args.join(':')}`, async () => {
+      const [r] = await this.db.system(
+        `select (select coalesce(max(submitted_at)::text, '') || ':' || count(*) from public.result_submissions where tenant_id = $1 and election_id = $2 and pu_code like $3)
+             || '|' || (select coalesce(max(updated_at)::text, '') from public.verifications where tenant_id = $1 and election_id = $2 and pu_code like $3) as s`, args);
+      return r.s as string;
+    });
+    if (w.kind === 'live') return live();
+    if (w.kind === 'results') return `${await sheets()}|${await live()}`;
+    return `${await sheets()}|${await live()}|${this.changes.get(w.tid) ?? 0}`;
   }
 
   // ---- Postgres LISTEN ------------------------------------------------------------------------------

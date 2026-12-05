@@ -6,12 +6,12 @@ import { Api, ApiError, spread } from './api';
  * Live count during ballot sorting. Each tap adds one to a party (or invalid) on the phone at once;
  * the running totals go to the API in the background, as one small message with a sequence number,
  * so a lost, repeated or late message can never count twice. Only totals travel, never single taps:
- * each tap goes at once over the app's open live connection (HTTP when it isn't connected), so the room
- * sees the count as it happens; taps made while one is on its way go together right after it. The server
- * can still space them out on a busy day (Rumfa Console → Load and health), and they go further apart
- * while there is no signal. The count is kept on the phone (per person and unit), so closing the app or
- * losing signal loses nothing. With no internet for a while (or at
- * Finish), the app offers to send the totals by SMS; the newest count wins whichever way it arrives.
+ * every couple of seconds (Rumfa Console → Load and health; 2 s by default, longer by itself when the server
+ * is busy), all taps since the last send in one small message over the app's open live connection (HTTP when
+ * it isn't connected). On a slow network the phone waits longer between sends (3× the last one's time), and
+ * further still while there is no signal. The count is kept on the phone (per person and unit), so closing
+ * the app or losing signal loses nothing. With no internet for a while (or at Finish), the app offers to
+ * send the totals by SMS; the newest count wins whichever way it arrives.
  */
 export interface CountState {
   pu: string;
@@ -35,8 +35,11 @@ export interface CountState {
 export const INVALID = 'INVALID';
 /** Each tap goes at once; taps made while one is on its way go together right after it */
 const SEND_DELAY_MS = 0;
-/** Least gap between sends while counting: none (instant); the server's answer can change it (LIVE_COUNT_EVERY_SECONDS) */
-const EVERY_MS = 0;
+/** Least gap between sends while counting, until the server says (Rumfa Console → Load and health; wider when it is busy) */
+const EVERY_MS = 2000;
+/** On a slow network: wait at least this many times as long as the last send took (all taps since go in the next one) */
+const SLOW_FACTOR = 3;
+const SLOW_MAX_MS = 30_000;
 const RETRY_MS = 4000;
 const MAX_RETRY_MS = 60_000;
 /** No internet this long with changes waiting: offer the totals by SMS (then again after SMS_AGAIN_MS if it changed) */
@@ -57,6 +60,8 @@ export class LiveCount {
   private sending = false;
   private everyMs = EVERY_MS;
   private lastTry = 0;
+  /** How long the last send took to be answered (a slow network makes the phone wait longer between sends) */
+  private lastRtt = 0;
   private failures = 0;
   /** Until then counts go by HTTP (the live connection didn't answer) */
   private wsOffUntil = 0;
@@ -152,12 +157,15 @@ export class LiveCount {
     try { localStorage.setItem(k, JSON.stringify(s)); } catch { /* storage full or blocked: still sent */ }
   }
 
+  /** The server's gap, or longer on a slow network (a send that took 3 s: the next one after 9 s at least) */
+  private gap() { return Math.max(this.everyMs, Math.min(SLOW_MAX_MS, this.lastRtt * SLOW_FACTOR)); }
+
   /** urgent (Finish, reopening, signal back, opening the page): at once, whatever the server's spacing */
   private schedule(delay: number, urgent = false) {
     if (this.timer && !urgent) return; // a send is already due; it will carry this change
     clearTimeout(this.timer);
     // Not more often than the server asks (0, the default: every tap at once)
-    if (!urgent) delay = Math.max(delay, this.everyMs - (Date.now() - this.lastTry));
+    if (!urgent) delay = Math.max(delay, this.gap() - (Date.now() - this.lastTry));
     this.timer = setTimeout(() => { this.timer = null; void this.flush(); }, delay);
   }
 
@@ -180,6 +188,7 @@ export class LiveCount {
       if (tryWs && !viaSocket) this.wsOffUntil = Date.now() + 2 * 60_000;
       if (viaSocket && !viaSocket.ok) throw new ApiError(viaSocket.status ?? 400, viaSocket.error ?? 'Not accepted');
       const r = viaSocket ?? await this.api.post<{ seq: number; everyMs?: number }>('/live-counts', body);
+      this.lastRtt = Date.now() - this.lastTry;
       if (typeof r.everyMs === 'number' && r.everyMs >= 0) this.everyMs = Math.min(r.everyMs, 120_000);
       const now = this.state();
       if (now) {

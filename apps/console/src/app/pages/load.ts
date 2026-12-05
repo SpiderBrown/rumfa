@@ -12,7 +12,9 @@ interface RuntimeView { settings: Settings; defaults: Settings; ranges: Record<s
 /** Each control: what it does, in words staff use on the day */
 const NUMBERS: { key: string; label: string; unit: string; help: string; group: 'refresh' | 'busy' | 'limits' }[] = [
   { key: 'liveCountEverySeconds', label: 'Phones send live counts every', unit: 's', group: 'refresh',
-    help: '0: every tap goes at once, so the room sees counts as they happen. Higher: less load on a busy day, counts arrive a little later. Finish always goes at once.' },
+    help: 'Agents see every tap at once; their phone sends the running totals this often (all taps since the last send in one small message). 0: every tap at once. 2–3: half or a third of the load, the room sees counts a second or two later. Finish always goes at once. Phones on a slow network wait longer by themselves.' },
+  { key: 'liveCountBusySeconds', label: 'When the server is busy, phones send every', unit: 's', group: 'refresh',
+    help: 'Used by itself while the server is slow writing live counts (a batch took over 0.8 s, or 3,000 are waiting), back to the normal gap 15 s after the last slow one. Nobody has to watch for it.' },
   { key: 'summaryPushSeconds', label: 'Summaries pushed to screens every', unit: 's', group: 'refresh',
     help: 'How often the server works out live count and results summaries for the screens watching them (only when something changed).' },
   { key: 'summaryCacheSeconds', label: 'Summaries shared between viewers for', unit: 's', group: 'refresh',

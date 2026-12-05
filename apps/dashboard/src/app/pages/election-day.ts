@@ -488,25 +488,49 @@ export class ElectionDayPage implements AfterViewInit, OnDestroy {
     this.areaMap = new AreaMap(this.el().nativeElement, window.RUMFA_CONFIG.mapTiles);
     void this.load();
     let pending: ReturnType<typeof setTimeout> | null = null;
-    this.stopLive = this.api.onChange(() => { pending ??= setTimeout(() => { pending = null; void this.load(); }, 2500); },
-      ['cases', 'verifications', 'unit_figure_updates', 'checkins']);
+    // The figures are pushed by the server (see load); here only the open issues list, when a case changes
+    this.stopLive = this.api.onChange(() => { pending ??= setTimeout(() => { pending = null; void this.loadCases(); }, 1000); }, ['cases']);
     this.timers.push(setInterval(() => void this.load(), 60_000), setInterval(() => this.tick.update((n) => n + 1), 20_000));
   }
-  ngOnDestroy() { this.stopLive(); this.timers.forEach(clearInterval); this.areaMap?.destroy(); }
+  ngOnDestroy() { this.stopLive(); this.stopPush(); this.unfollow(); this.timers.forEach(clearInterval); this.areaMap?.destroy(); }
 
+  private groupParam() { return [this.zones() && 'zone', this.group() === 'senatorial' && 'senatorial'].filter(Boolean).join(',') || undefined; }
+
+  /** The whole page: on opening, going into an area, changing the grouping, and as a slow safety check */
   async load() {
     try {
+      const group = this.groupParam();
       const [d, cases] = await Promise.all([
-        this.api.get<DayData>('/map', { parent: this.parent,
-          group: [this.zones() && 'zone', this.group() === 'senatorial' && 'senatorial'].filter(Boolean).join(',') || undefined }),
+        this.api.get<DayData>('/map', { parent: this.parent, group }),
         this.api.get<CaseRow[]>('/cases', { status: 'queued,assigned,in_progress,escalated' }).catch(() => this.cases()),
       ]);
-      const first = !this.data();
-      this.data.set(d); this.cases.set(cases); this.parent = d.parent;
-      if (first) this.areaMap?.resize();
-      this.loadedAt.set(new Date().toISOString());
-      this.draw();
+      this.show(d); this.cases.set(cases);
+      // From now on the server pushes this area's figures when anything in it changes (live count taps included)
+      const key = `${d.parent}|${group ?? ''}`;
+      if (key !== this.followed) {
+        this.unfollow();
+        this.unfollow = this.api.follow({ summary: 'election-day', area: d.parent, group });
+        this.followed = key;
+      }
     } catch (e) { this.ui.error(e); }
+  }
+  private followed = '';
+  private unfollow: () => void = () => undefined;
+  private stopPush = this.api.onSummary((x) => {
+    if (x.summary !== 'election-day' || x.area !== this.parent || (x.group ?? '') !== (this.groupParam() ?? '')) return;
+    this.show(x.data as DayData);
+  });
+  private show(d: DayData) {
+    const first = !this.data();
+    this.data.set(d); this.parent = d.parent;
+    if (first) this.areaMap?.resize();
+    this.loadedAt.set(new Date().toISOString());
+    this.draw();
+  }
+  /** Open issues: only the list, when a case changes (the map's counts come with the pushed figures) */
+  private async loadCases() {
+    const cases = await this.api.get<CaseRow[]>('/cases', { status: 'queued,assigned,in_progress,escalated' }).catch(() => null);
+    if (cases) this.cases.set(cases);
   }
 
   /** Goes into (or back up to) an area, and back to the top so the map and path are in view */

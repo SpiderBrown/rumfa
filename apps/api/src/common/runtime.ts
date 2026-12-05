@@ -9,6 +9,8 @@ import { metrics } from './load';
 export interface RuntimeSettings {
   /** Phones send live count totals at most this often (seconds; 0 = at once, on every tap) */
   liveCountEverySeconds: number;
+  /** …and at most this often while the server is busy writing them (it says so in its answers, by itself) */
+  liveCountBusySeconds: number;
   /** The server works out watched summaries (live count, results by area) and pushes them this often (seconds) */
   summaryPushSeconds: number;
   /** Heavy summaries (map, election day, results by area) are shared between viewers for this long (seconds) */
@@ -39,7 +41,8 @@ const envSeconds = (k: string, d: number) => { const n = Number(process.env[k] ?
 
 /** The defaults (two of them from the server's environment, read when first needed) */
 export const runtimeDefaults = (): RuntimeSettings => ({
-  liveCountEverySeconds: envSeconds('LIVE_COUNT_EVERY_SECONDS', 0),
+  liveCountEverySeconds: envSeconds('LIVE_COUNT_EVERY_SECONDS', 2),
+  liveCountBusySeconds: 5,
   summaryPushSeconds: 1,
   summaryCacheSeconds: Number(process.env.SUMMARY_CACHE_SECONDS ?? 5),
   screenSafetyRefreshSeconds: 60,
@@ -57,6 +60,7 @@ export const runtimeDefaults = (): RuntimeSettings => ({
 /** The allowed range of each number (the Console's sliders use the same) */
 export const RUNTIME_RANGES: Record<string, [number, number]> = {
   liveCountEverySeconds: [0, 120],
+  liveCountBusySeconds: [1, 120],
   summaryPushSeconds: [1, 60],
   summaryCacheSeconds: [0, 120],
   screenSafetyRefreshSeconds: [15, 600],

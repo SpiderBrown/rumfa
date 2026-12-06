@@ -257,3 +257,29 @@ function num(v: unknown): number | null {
   const n = typeof v === 'number' ? v : typeof v === 'string' && v.trim() !== '' ? Number(v) : NaN;
   return Number.isFinite(n) ? n : null;
 }
+
+export interface SmsSent { provider: string; ref: string | null; cost: number | null }
+const SMS_SENDERS: Record<string, (to: string, text: string, reference?: string, gateway?: string) => Promise<{ ref: string | null; cost: number | null }>> = {
+  bulksmsnigeria: bulkSmsNigeriaSend,
+  africastalking: (to, text) => africasTalkingSms(to, text),
+};
+
+/**
+ * One SMS through the providers chosen in Rumfa Console → Providers, in order: when one refuses (no funds, sender not
+ * approved, bad number) the next is tried; at night BulkSMSNigeria's night route, or the next provider first.
+ * Used by the worker's outbox and for sign-in codes (sent at once, not queued).
+ */
+export async function sendSmsVia(q: Q, to: string, text: string, reference?: string): Promise<SmsSent> {
+  const order = await providerOrder(q, 'sms');
+  if (!order.length) throw new Error('No SMS provider is set up (Rumfa Console → Providers)');
+  const errors: string[] = [];
+  for (const { provider, gateway } of smsRoute(order, await smsNight(q), to)) {
+    try { return { provider, ...(await SMS_SENDERS[provider](to, text, reference, gateway)) }; }
+    catch (e) {
+      errors.push((e as Error).message);
+      // Not known whether it went (no answer): don't send it again through another provider
+      if (e instanceof VendorError && !e.definite) break;
+    }
+  }
+  throw new Error(errors.join(' · '));
+}

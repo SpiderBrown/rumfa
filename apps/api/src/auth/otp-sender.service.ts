@@ -1,12 +1,18 @@
 import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { AppConfig } from '../config/configuration';
+import { Db } from '../database/db.service';
+import { sendSmsVia } from '../common/vendors';
 
-/** Delivers one-time codes. OTP_MODE=console prints them; fixed sends nothing (the code is FIXED_OTP). */
+/**
+ * Delivers one-time codes. OTP_MODE=console prints them; fixed sends nothing (the code is FIXED_OTP).
+ * By SMS through the providers chosen in Rumfa Console → Providers, in that order (the next one when one refuses),
+ * the same as every other SMS; sent at once, never queued, and the code is never stored with the message.
+ */
 @Injectable()
 export class OtpSender {
   private readonly log = new Logger('OtpSender');
-  constructor(private readonly config: ConfigService) {}
+  constructor(private readonly config: ConfigService, private readonly db: Db) {}
 
   async send(phone: string, channel: 'sms' | 'whatsapp', code: string, brand: string, minutes: number): Promise<void> {
     const mode = this.config.get<AppConfig['auth']>('auth')!.otpMode;
@@ -23,16 +29,8 @@ export class OtpSender {
   }
 
   private async sms(to: string, message: string): Promise<void> {
-    const at = this.config.get<AppConfig['at']>('at')!;
-    const host = at.username === 'sandbox' ? 'api.sandbox.africastalking.com' : 'api.africastalking.com';
-    const body = new URLSearchParams({ username: at.username, to, message, ...(at.senderId ? { from: at.senderId } : {}) });
-    const res = await fetch(`https://${host}/version1/messaging`, {
-      method: 'POST', headers: { apiKey: at.apiKey, Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' }, body,
-    });
-    if (!res.ok) throw new Error(`Africa's Talking ${res.status}`);
-    const j: any = await res.json();
-    const r = j?.SMSMessageData?.Recipients?.[0];
-    if (!r || !['Success', 'Sent'].includes(r.status)) throw new Error(`SMS not accepted: ${r?.status ?? 'no recipient'}`);
+    const sent = await sendSmsVia((sql, p) => this.db.system(sql, p), to, message);
+    this.log.log(`Sign-in code to ${to.slice(0, -4)}**** sent by ${sent.provider}`);
   }
 
   private async whatsapp(to: string, code: string): Promise<void> {

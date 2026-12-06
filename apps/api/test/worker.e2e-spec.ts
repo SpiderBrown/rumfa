@@ -6,7 +6,7 @@ import { StorageService } from '../src/common/storage.service';
 import { Db } from '../src/database/db.service';
 import { setWorkerContext } from '../src/worker/context';
 import { processUnit, type Job } from '../src/worker/irev/jobs';
-import { drainOutbox } from '../src/worker/notify/outbox';
+import { drainOutbox, forgetSmsRules } from '../src/worker/notify/outbox';
 import { processTopups } from '../src/worker/topups/send';
 import { forgetProviderOrder, isNight, smsRoute, DEFAULT_NIGHT } from '../src/common/vendors';
 import request from 'supertest';
@@ -19,7 +19,7 @@ const realFetch = global.fetch;
 const WEBHOOK_KEY = 'worker-e2e-webhook-key-long-enough-1234';
 /** Set up providers for one test (keys in the environment, the Console order) */
 async function useProviders(ds: DataSource, keys: Record<string, string>, order?: { sms: string[]; topups: string[]; smsNight?: object }) {
-  for (const k of ['BULKSMSNIGERIA_TOKEN', 'BULKSMSNIGERIA_SENDER', 'AIRTIMENIGERIA_TOKEN', 'VTPASS_API_KEY', 'VTPASS_SECRET_KEY', 'AT_API_KEY']) process.env[k] = keys[k] ?? '';
+  for (const k of ['BULKSMSNIGERIA_TOKEN', 'BULKSMSNIGERIA_SENDER', 'AIRTIMENIGERIA_TOKEN', 'VTPASS_API_KEY', 'VTPASS_SECRET_KEY', 'AT_API_KEY', 'AT_SENDER_ID']) process.env[k] = keys[k] ?? '';
   await ds.query(`delete from public.platform_settings where key = 'providers'`);
   if (order) await ds.query(`insert into public.platform_settings (key, value) values ('providers', $1)`, [JSON.stringify(order)]);
   forgetProviderOrder();
@@ -228,7 +228,7 @@ describe('Worker jobs on the database (e2e, providers faked)', () => {
   });
 
   it('SMS goes through the chosen providers in order: BulkSMSNigeria, then Africa\'s Talking when it refuses; delivery reports kept', async () => {
-    await useProviders(ds, { BULKSMSNIGERIA_TOKEN: 'bsn', BULKSMSNIGERIA_SENDER: 'ALAWA', AT_API_KEY: 'at' }, { sms: ['bulksmsnigeria', 'africastalking'], topups: ['vtpass'], smsNight: { mode: 'off' } });
+    await useProviders(ds, { BULKSMSNIGERIA_TOKEN: 'bsn', BULKSMSNIGERIA_SENDER: 'ALAWA', AT_API_KEY: 'at', AT_SENDER_ID: 'ALAWA' }, { sms: ['bulksmsnigeria', 'africastalking'], topups: ['vtpass'], smsNight: { mode: 'off' } });
     await ds.query(`update public.outbox set status = 'sent' where status = 'queued'`);
     const [a] = await ds.query(`insert into public.outbox (tenant_id, channel, to_phone, template, data) values ($1, 'sms', '+2348000000020', 'raw', '{"text":"first"}') returning id`, [T_A]);
     const [b] = await ds.query(`insert into public.outbox (tenant_id, channel, to_phone, template, data) values ($1, 'sms', '+2348000000021', 'raw', '{"text":"nofunds"}') returning id`, [T_A]);
@@ -259,7 +259,7 @@ describe('Worker jobs on the database (e2e, providers faked)', () => {
   });
 
   it('SMS: an accepted BulkSMSNigeria reply in other words is sent (charged), never sent again through Africa\'s Talking', async () => {
-    await useProviders(ds, { BULKSMSNIGERIA_TOKEN: 'bsn', BULKSMSNIGERIA_SENDER: 'ALAWA', AT_API_KEY: 'at' }, { sms: ['bulksmsnigeria', 'africastalking'], topups: ['vtpass'], smsNight: { mode: 'off' } });
+    await useProviders(ds, { BULKSMSNIGERIA_TOKEN: 'bsn', BULKSMSNIGERIA_SENDER: 'ALAWA', AT_API_KEY: 'at', AT_SENDER_ID: 'ALAWA' }, { sms: ['bulksmsnigeria', 'africastalking'], topups: ['vtpass'], smsNight: { mode: 'off' } });
     await ds.query(`update public.outbox set status = 'sent' where status = 'queued'`);
     const [a] = await ds.query(`insert into public.outbox (tenant_id, channel, to_phone, template, data) values ($1, 'sms', '+2348000000020', 'raw', '{"text":"hi"}') returning id`, [T_A]);
     const seen: string[] = [];
@@ -291,7 +291,7 @@ describe('Worker jobs on the database (e2e, providers faked)', () => {
     // Through the outbox, with night hours around "now": Africa's Talking first; a DND refusal falls back to BulkSMSNigeria
     const lagos = (new Date().getUTCHours() + 1) % 24, hh = (h: number) => String((h + 24) % 24).padStart(2, '0') + ':00';
     const night = { ...DEFAULT_NIGHT, from: hh(lagos - 1), to: hh(lagos + 2) };
-    await useProviders(ds, { BULKSMSNIGERIA_TOKEN: 'bsn', BULKSMSNIGERIA_SENDER: 'ALAWA', AT_API_KEY: 'at' }, { sms: ['bulksmsnigeria', 'africastalking'], topups: ['vtpass'], smsNight: night } as any);
+    await useProviders(ds, { BULKSMSNIGERIA_TOKEN: 'bsn', BULKSMSNIGERIA_SENDER: 'ALAWA', AT_API_KEY: 'at', AT_SENDER_ID: 'ALAWA' }, { sms: ['bulksmsnigeria', 'africastalking'], topups: ['vtpass'], smsNight: night } as any);
     await ds.query(`update public.outbox set status = 'sent' where status = 'queued'`);
     await ds.query(`insert into public.outbox (tenant_id, channel, to_phone, template, data) values ($1, 'sms', '+2348000000020', 'raw', '{"text":"ok"}'), ($1, 'sms', '+2348000000021', 'raw', '{"text":"dnd"}')`, [T_A]);
     const seen: string[] = [];
@@ -305,11 +305,69 @@ describe('Worker jobs on the database (e2e, providers faked)', () => {
     expect(seen).toEqual(['at +2348000000020', 'at +2348000000021', 'bsn 2348000000021 -']);
     // The night route instead
     seen.length = 0;
-    await useProviders(ds, { BULKSMSNIGERIA_TOKEN: 'bsn', BULKSMSNIGERIA_SENDER: 'ALAWA', AT_API_KEY: 'at' }, { sms: ['bulksmsnigeria', 'africastalking'], topups: ['vtpass'], smsNight: { ...night, mode: 'gateway', gateway: 'direct-corporate' } } as any);
+    await useProviders(ds, { BULKSMSNIGERIA_TOKEN: 'bsn', BULKSMSNIGERIA_SENDER: 'ALAWA', AT_API_KEY: 'at', AT_SENDER_ID: 'ALAWA' }, { sms: ['bulksmsnigeria', 'africastalking'], topups: ['vtpass'], smsNight: { ...night, mode: 'gateway', gateway: 'direct-corporate' } } as any);
     await ds.query(`insert into public.outbox (tenant_id, channel, to_phone, template, data) values ($1, 'sms', '+2348000000020', 'raw', '{"text":"x"}')`, [T_A]);
     expect(await drainOutbox()).toBe(1);
     global.fetch = realFetch;
     expect(seen).toEqual(['bsn 2348000000020 direct-corporate']);
     await useProviders(ds, {});
+  });
+
+  it("one-time codes go on BulkSMSNigeria's OTP route, day and night; its route notice is kept", async () => {
+    await useProviders(ds, { BULKSMSNIGERIA_TOKEN: 'bsn', BULKSMSNIGERIA_SENDER: 'ALAWA' }, { sms: ['bulksmsnigeria'], topups: ['vtpass'], smsNight: { mode: 'off' } } as any);
+    await ds.query(`update public.outbox set status = 'sent' where status = 'queued'`);
+    const [code] = await ds.query(`insert into public.outbox (tenant_id, channel, to_phone, template, data) values ($1, 'sms', '+2348000000020', 'activation_code', '{"text":"Code 123456"}') returning id`, [T_A]);
+    const [plain] = await ds.query(`insert into public.outbox (tenant_id, channel, to_phone, template, data) values ($1, 'sms', '+2348000000021', 'raw', '{"text":"hello"}') returning id`, [T_A]);
+    const seen: string[] = [];
+    global.fetch = (async (_url: any, init: any) => {
+      const b = JSON.parse(init.body); seen.push(`${b.to} ${b.gateway ?? '-'}`);
+      return new Response(JSON.stringify({ status: 'success', data: b.gateway === 'otp'
+        ? { id: 'c1', route_notice: 'Sent on direct-refund: sender ID not approved for the corporate route', skipped_recipients: [] }
+        : { id: 'p1' } }));
+    }) as any;
+    try { expect(await drainOutbox()).toBe(2); } finally { global.fetch = realFetch; }
+    expect(seen.sort()).toEqual(['2348000000020 otp', '2348000000021 -']);
+    const [c] = await ds.query(`select status, provider_ref, last_error from public.outbox where id = $1`, [code.id]);
+    expect(c).toMatchObject({ status: 'sent', provider_ref: 'c1' });
+    expect(c.last_error).toContain('not approved for the corporate route');
+    const [p2] = await ds.query(`select last_error from public.outbox where id = $1`, [plain.id]);
+    expect(p2.last_error).toBeNull();
+    await useProviders(ds, {});
+  });
+
+  it('automatic SMS are off unless the client turns them on: skipped, not sent; codes always go', async () => {
+    await useProviders(ds, { BULKSMSNIGERIA_TOKEN: 'bsn', BULKSMSNIGERIA_SENDER: 'ALAWA' }, { sms: ['bulksmsnigeria'], topups: ['vtpass'], smsNight: { mode: 'off' } } as any);
+    await ds.query(`update public.outbox set status = 'sent' where status = 'queued'`);
+    const [{ settings }] = await ds.query(`select settings from public.tenants where id = $1`, [T_A]);
+    const [v] = await ds.query(`select id from public.volunteers where tenant_id = $1 and phone is not null and role = 'agent' limit 1`, [T_A]);
+    await ds.query(`delete from public.device_tokens where volunteer_id = $1`, [v.id]);   // the app can't be reached
+    const sent: string[] = [];
+    global.fetch = (async (_u: any, init: any) => { sent.push(JSON.parse(init.body).body); return new Response(JSON.stringify({ status: 'success', data: { id: 'x' } })); }) as any;
+    try {
+      const add = async (channel: string, template: string, data: object) =>
+        (await ds.query(`insert into public.outbox (tenant_id, channel, to_volunteer, template, data) values ($1, $2, $3, $4, $5) returning id`,
+          [T_A, channel, v.id, template, JSON.stringify(data)]))[0].id;
+      const task = await add('sms', 'case_task_sms', { case_id: null, body: 'Go to PU 003' });
+      const req = await add('push', 'callback_request', { callback_id: null });
+      const code = await add('sms', 'activation_code', { text: 'Code 111222' });
+      await drainOutbox();
+      const st = async (id: string) => (await ds.query(`select status, last_error from public.outbox where id = $1`, [id]))[0];
+      expect(await st(task)).toMatchObject({ status: 'skipped' });
+      expect((await st(task)).last_error).toContain('Automatic SMS');
+      expect((await st(req)).status).toBe('queued');            // the push failed; no SMS instead
+      expect((await st(code)).status).toBe('sent');              // codes always go
+      expect(sent).toEqual(['Code 111222']);
+      // The client turns task SMS on
+      await ds.query(`update public.tenants set settings = coalesce(settings, '{}') || jsonb_build_object('rules', coalesce(settings->'rules', '{}') || '{"sms": {"tasks": true}}') where id = $1`, [T_A]);
+      forgetSmsRules();                                          // the worker reads the switches every 30 s
+      const task2 = await add('sms', 'case_task_sms', { case_id: null, body: 'Go to PU 004' });
+      await drainOutbox();
+      expect((await st(task2)).status).toBe('sent');
+    } finally {
+      global.fetch = realFetch;
+      await ds.query(`update public.tenants set settings = $2 where id = $1`, [T_A, settings]);
+      await ds.query(`update public.outbox set status = 'sent' where status = 'queued'`);
+      await useProviders(ds, {});
+    }
   });
 });

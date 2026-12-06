@@ -1,13 +1,13 @@
 import { BadRequestException, Body, Controller, Get, HttpCode, Post, Put } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiProperty, ApiPropertyOptional, ApiTags } from '@nestjs/swagger';
-import { IsArray, IsIn, IsObject, IsOptional, IsString, MaxLength } from 'class-validator';
+import { IsArray, IsBoolean, IsIn, IsObject, IsOptional, IsString, MaxLength } from 'class-validator';
 import { Db } from '../database/db.service';
 import { CurrentStaff, Platform } from '../auth/decorators';
 import type { PlatformUser } from '../auth/auth.types';
 import { normaliseNgPhone } from '../shared';
 import {
   VENDORS, africasTalkingBalance, africasTalkingSms, airtimeNigeriaBalance, bulkSmsNigeriaBalance, bulkSmsNigeriaSend, callbackUrl,
-  checkNight, checkOrder, forgetProviderOrder, isConfigured, isNight, missingEnv, savedNight, savedOrder, smsRoute,
+  bsnOtpGateway, checkNight, checkOrder, forgetProviderOrder, isConfigured, isNight, missingEnv, savedNight, savedOrder, smsRoute,
 } from '../common/vendors';
 import { audit } from './audit';
 
@@ -21,6 +21,7 @@ class TestSmsDto {
   @ApiProperty() @IsString() phone: string;
   @ApiPropertyOptional({ enum: ['bulksmsnigeria', 'africastalking'] }) @IsOptional() @IsIn(['bulksmsnigeria', 'africastalking']) provider?: string;
   @ApiPropertyOptional({ description: 'The text to send (up to 3 SMS pages); empty: the standard test text' }) @IsOptional() @IsString() @MaxLength(459) message?: string;
+  @ApiPropertyOptional({ description: 'Send it the way sign-in codes go (BulkSMSNigeria: its OTP route)' }) @IsOptional() @IsBoolean() asCode?: boolean;
 }
 
 export const TEST_SMS_TEXT = 'Rumfa: test SMS from the Rumfa Console. No reply needed.';
@@ -52,7 +53,9 @@ export class PlatformProvidersController {
       smsNight: night, nightNow: isNight(night),
       updatedAt: row?.updated_at ?? null, updatedBy: row?.updated_by ?? null,
       providers: VENDORS.map((v) => ({ id: v.id, name: v.name, services: v.services, does: v.does,
-        configured: isConfigured(v.id), missing: missingEnv(v.id), hasBalance: !!BALANCE[v.id] })),
+        configured: isConfigured(v.id), missing: missingEnv(v.id), hasBalance: !!BALANCE[v.id],
+        // per service, where one needs more (Africa's Talking SMS: an approved sender ID)
+        missingFor: Object.fromEntries(v.services.map((s) => [s, missingEnv(v.id, s)])) })),
       deliveryReports: !!callbackUrl('x'),
     };
   }
@@ -87,15 +90,16 @@ export class PlatformProvidersController {
   async testSms(@CurrentStaff() s: PlatformUser, @Body() d: TestSmsDto) {
     const phone = normaliseNgPhone(d.phone);
     if (!phone) throw new BadRequestException('Enter a Nigerian mobile number');
-    const provider = d.provider ?? (await savedOrder(this.q)).sms.find(isConfigured);
-    if (!provider || !isConfigured(provider)) throw new BadRequestException('That provider is not set up on the server');
+    const provider = d.provider ?? (await savedOrder(this.q)).sms.find((id) => isConfigured(id, 'sms'));
+    if (!provider || !isConfigured(provider, 'sms')) throw new BadRequestException('That provider is not set up on the server');
     const text = d.message?.trim() || TEST_SMS_TEXT;
     try {
-      // The route it would take now (BulkSMSNigeria's night route at night)
-      const gateway = smsRoute([provider], await savedNight(this.q), phone).find((x) => x.provider === provider)?.gateway;
+      // The route it would take now: a code always on the OTP route; otherwise BulkSMSNigeria's night route at night
+      const gateway = d.asCode && provider === 'bulksmsnigeria' ? bsnOtpGateway()
+        : smsRoute([provider], await savedNight(this.q), phone).find((x) => x.provider === provider)?.gateway;
       const r = provider === 'bulksmsnigeria' ? await bulkSmsNigeriaSend(phone, text, `test-${Date.now()}`, gateway) : await africasTalkingSms(phone, text);
-      await audit(this.q, s, 'providers.test_sms', 'provider', null, { provider, phone, message: text });
-      return { ok: true, provider, ref: r.ref, cost: r.cost, gateway: gateway ?? null };
+      await audit(this.q, s, 'providers.test_sms', 'provider', null, { provider, phone, message: text, asCode: !!d.asCode });
+      return { ok: true, provider, ref: r.ref, cost: r.cost, gateway: gateway ?? null, notice: (r as { notice?: string }).notice ?? null };
     } catch (e) {
       throw new BadRequestException((e as Error).message);
     }

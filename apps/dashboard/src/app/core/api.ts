@@ -57,6 +57,8 @@ export class Api {
   readonly liveElection = signal<{ name: string; election_type: string; status: string; election_date: string } | null>(null);
   /** Settings → Shifts and assigning */
   readonly staffing = signal<{ useShifts: boolean; autoAssign: boolean }>({ useShifts: true, autoAssign: true });
+  /** Written announcements also go by SMS to people not in the app (Settings → Automatic SMS; off by default) */
+  readonly smsAnnouncements = signal(false);
   readonly resultRules = signal<{ estimateMinUnits: number; estimatePct: number }>({ estimateMinUnits: 20, estimatePct: 5 });
   readonly callOptions = signal<{ phone: boolean; bridged: boolean; webrtc: boolean; inapp: boolean }>({ phone: true, bridged: true, webrtc: false, inapp: false });
 
@@ -99,6 +101,7 @@ export class Api {
     this.addons.set({ voice: false, airtime: false, liveVideo: true, sheetReading: true, ...(ctx.addons ?? {}) });
     if (ctx.rules?.results) this.resultRules.set(ctx.rules.results);
     if (ctx.rules?.staffing) this.staffing.set(ctx.rules.staffing);
+    this.smsAnnouncements.set(!!ctx.rules?.sms?.announcements);
     this.connectLive();
   }
 

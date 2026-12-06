@@ -34,7 +34,24 @@ export interface Rules {
   /** useShifts: cases go to people on shift for the queue (off: to anyone whose role fits it).
    *  autoAssign: new cases go straight to someone free (off: they wait for a supervisor or someone to take them). */
   staffing: { useShifts: boolean; autoAssign: boolean };
+  /** Automatic SMS (each costs money; on election day thousands add up). Off: in the app and by push only.
+   *  tasks: a situation room task to an agent (it also arrives in the app); requests: a callback request, live view
+   *  request or case assignment when the push can't reach the phone; callbacks: "your coordinator tried to call you";
+   *  messages: a direct chat message when the app hasn't been seen for a while (alerts.smsAfterMin);
+   *  announcements: a written announcement (My field team) to people not seen in the app for that long.
+   *  Never switched off here: sign-in and activation codes, replies to people who reported by SMS, "airtime sent". */
+  sms: { tasks: boolean; requests: boolean; callbacks: boolean; messages: boolean; announcements: boolean };
 }
+export const SMS_KINDS = ['tasks', 'requests', 'callbacks', 'messages', 'announcements'] as const;
+export type SmsKind = (typeof SMS_KINDS)[number];
+/** Which switch an automatic SMS belongs to (by outbox template); anything else is always sent */
+export const SMS_KIND_OF: Record<string, SmsKind> = {
+  case_task_sms: 'tasks',
+  callback_request: 'requests', case_task: 'requests', live_view_request: 'requests', case_assigned: 'requests',
+  callback_missed: 'callbacks', callback_missed_retry: 'callbacks',
+  new_message_sms: 'messages',
+  announcement_sms: 'announcements',
+};
 
 export const DEFAULT_RULES: Rules = {
   cases: {
@@ -50,6 +67,7 @@ export const DEFAULT_RULES: Rules = {
   alerts: { smsAfterMin: 30 },
   results: { estimateMinUnits: 20, estimatePct: 5 },
   staffing: { useShifts: true, autoAssign: true },
+  sms: { tasks: false, requests: false, callbacks: false, messages: false, announcements: false },
 };
 
 /** Allowed range for each number, by path. */
@@ -92,7 +110,8 @@ export function rulesOf(settings: any): Rules {
     Object.fromEntries(Object.entries(DEFAULT_RULES[k]).map(([f, d]) => [f, num(r[k]?.[f], d as number, `${k}.${f}`)])) as Rules[K];
   const bool = (v: any, d: boolean) => (typeof v === 'boolean' ? v : d);
   const staffing = { useShifts: bool(r.staffing?.useShifts, true), autoAssign: bool(r.staffing?.autoAssign, true) };
-  return { cases, routing, team: group('team'), callbacks: group('callbacks'), alerts: group('alerts'), results: group('results'), staffing };
+  const sms = Object.fromEntries(SMS_KINDS.map((k) => [k, bool(r.sms?.[k], false)])) as Rules['sms'];
+  return { cases, routing, team: group('team'), callbacks: group('callbacks'), alerts: group('alerts'), results: group('results'), staffing, sms };
 }
 
 /**
@@ -130,6 +149,8 @@ export function rulesProblems(r: any): string[] {
   for (const k of ['useShifts', 'autoAssign']) {
     if (typeof r.staffing?.[k] !== 'boolean') out.push(k === 'useShifts' ? 'Choose whether to use shifts' : 'Choose whether to assign cases automatically');
   }
+  // (rules saved before these switches existed have none: they stay off)
+  for (const k of SMS_KINDS) if (r.sms?.[k] !== undefined && typeof r.sms[k] !== 'boolean') out.push('Choose on or off for each kind of automatic SMS');
   for (const [path, label] of Object.entries(labels)) {
     const [k, f] = path.split('.');
     check(r[k]?.[f], path, label);

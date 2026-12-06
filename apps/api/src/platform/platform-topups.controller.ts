@@ -171,7 +171,7 @@ export class PlatformTopupsController {
     const total = items.reduce((t, i) => t + i.amount, 0);
     if (total > MAX_TOTAL_NGN) throw new BadRequestException(`That is ₦${total.toLocaleString()}; a test send is at most ₦${MAX_TOTAL_NGN.toLocaleString()}`);
     const order = d.provider ? [d.provider] : await providerOrder(this.q, 'topups');
-    if (!order.length || !order.every(isConfigured)) throw new BadRequestException(d.provider ? 'That provider is not set up on the server' : 'No airtime provider is set up');
+    if (!order.length || !order.every((id) => isConfigured(id, 'topups'))) throw new BadRequestException(d.provider ? 'That provider is not set up on the server' : 'No airtime provider is set up');
 
     const out = [];
     for (const i of items) {

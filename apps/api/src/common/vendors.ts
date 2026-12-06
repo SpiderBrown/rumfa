@@ -7,22 +7,32 @@
 type Q = (sql: string, params?: unknown[]) => Promise<any[]>;
 export type Service = 'sms' | 'topups';
 
-export interface VendorInfo { id: string; name: string; services: Service[]; does: string; env: string[] }
+export interface VendorInfo { id: string; name: string; services: Service[]; does: string; env: string[];
+  /** A service that needs more settings than the provider's basics */
+  serviceEnv?: Partial<Record<Service, string[]>> }
 export const VENDORS: VendorInfo[] = [
   { id: 'bulksmsnigeria', name: 'BulkSMSNigeria', services: ['sms'], does: 'SMS, with delivery reports',
     env: ['BULKSMSNIGERIA_TOKEN', 'BULKSMSNIGERIA_SENDER'] },
   { id: 'airtimenigeria', name: 'AirtimeNigeria', services: ['topups'], does: 'Airtime on all four networks; data on MTN, Airtel and Glo (no 9mobile data); delivery reports',
     env: ['AIRTIMENIGERIA_TOKEN'] },
   { id: 'vtpass', name: 'VTpass', services: ['topups'], does: 'Airtime and data on all four networks', env: ['VTPASS_API_KEY', 'VTPASS_SECRET_KEY'] },
-  { id: 'africastalking', name: "Africa's Talking", services: ['sms', 'topups'], does: 'SMS, and airtime (no data)', env: ['AT_API_KEY'] },
+  { id: 'africastalking', name: "Africa's Talking", services: ['sms', 'topups'], does: 'SMS (once AT_SENDER_ID is an approved sender ID), and airtime (no data)',
+    env: ['AT_API_KEY'],
+    // Without an approved sender ID Africa's Talking still answers "Success" but Nigerian networks don't deliver the
+    // SMS, so nothing else would be tried: it is not used for SMS until the sender ID is set
+    serviceEnv: { sms: ['AT_API_KEY', 'AT_SENDER_ID'] } },
 ];
 /** Used when nothing has been chosen in the Console yet */
 export const DEFAULT_ORDER: Record<Service, string[]> = { sms: ['bulksmsnigeria', 'africastalking'], topups: ['airtimenigeria', 'vtpass', 'africastalking'] };
 export const MAX_PROVIDERS = 3;
 
 const env = (k: string) => process.env[k] ?? '';
-export function missingEnv(id: string): string[] { return (VENDORS.find((v) => v.id === id)?.env ?? []).filter((k) => !env(k)); }
-export function isConfigured(id: string) { return !!VENDORS.find((v) => v.id === id) && missingEnv(id).length === 0; }
+/** Settings a provider still needs (for one service, when that service needs more than the provider's basics) */
+export function missingEnv(id: string, service?: Service): string[] {
+  const v = VENDORS.find((x) => x.id === id);
+  return ((service && v?.serviceEnv?.[service]) ?? v?.env ?? []).filter((k) => !env(k));
+}
+export function isConfigured(id: string, service?: Service) { return !!VENDORS.find((v) => v.id === id) && missingEnv(id, service).length === 0; }
 
 /** A valid order for a service (known, able to do it, no repeats, at most 3); throws with the problem in plain words */
 export function checkOrder(service: Service, v: unknown): string[] {
@@ -94,7 +104,7 @@ async function cached(q: Q) {
 }
 /** The providers to use, in order, leaving out those whose keys are not set (cached for 20 s) */
 export async function providerOrder(q: Q, service: Service): Promise<string[]> {
-  return (await cached(q)).order[service].filter(isConfigured);
+  return (await cached(q)).order[service].filter((id) => isConfigured(id, service));
 }
 /** The night rule for SMS (cached for 20 s) */
 export async function smsNight(q: Q): Promise<SmsNight> { return (await cached(q)).night; }
@@ -144,7 +154,14 @@ async function call(url: string, init: RequestInit, who: string): Promise<{ stat
 const bsnBase = () => (env('BULKSMSNIGERIA_BASE_URL') || 'https://www.bulksmsnigeria.com/api/v2').replace(/\/+$/, '');
 const bsnHeaders = () => ({ Authorization: `Bearer ${env('BULKSMSNIGERIA_TOKEN')}`, Accept: 'application/json', 'Content-Type': 'application/json' });
 
-export async function bulkSmsNigeriaSend(to: string, text: string, reference?: string, gateway?: string): Promise<{ ref: string | null; cost: number | null }> {
+/**
+ * BulkSMSNigeria's route for one-time codes (sign-in, activation). Their rules: codes and other transactional messages
+ * must go on the corporate/OTP route (gateway corporate, direct-corporate or otp), which also reaches DND numbers; on
+ * the default route (direct-refund) they are accepted but may never arrive. BULKSMSNIGERIA_OTP_GATEWAY changes it.
+ */
+export const bsnOtpGateway = () => env('BULKSMSNIGERIA_OTP_GATEWAY') || 'otp';
+
+export async function bulkSmsNigeriaSend(to: string, text: string, reference?: string, gateway?: string): Promise<{ ref: string | null; cost: number | null; notice?: string }> {
   const body: Record<string, unknown> = { from: env('BULKSMSNIGERIA_SENDER'), to: intlPhone(to), body: text };
   // Route: the night route when it's night (Console), else BULKSMSNIGERIA_GATEWAY; when left out BulkSMSNigeria
   // picks its regular route (direct-refund for API sends)
@@ -162,7 +179,13 @@ export async function bulkSmsNigeriaSend(to: string, text: string, reference?: s
   if (r.status < 300 && !['error', 'failed', 'fail', 'false'].includes(said) && r.body?.success !== false) {
     const d = r.body?.data ?? r.body ?? {};
     const m = Array.isArray(d) ? d[0] ?? {} : d;
-    return { ref: m.message_id ?? m.id ?? m.messageId ?? null, cost: num(m.cost ?? m.total_cost ?? r.body?.cost) };
+    // The corporate/OTP route skips numbers on networks where the sender ID isn't approved for it, or falls back to
+    // the default route: say so, it explains a code that never arrives
+    const skipped = m.skipped_recipients ?? d.skipped_recipients ?? r.body?.skipped_recipients;
+    const notice = [m.route_notice ?? d.route_notice ?? r.body?.route_notice,
+      Array.isArray(skipped) && skipped.length ? `skipped: ${skipped.length} number(s) (sender ID not approved on that network for this route)` : null]
+      .filter(Boolean).join(' · ') || undefined;
+    return { ref: m.message_id ?? m.id ?? m.messageId ?? null, cost: num(m.cost ?? m.total_cost ?? r.body?.cost), ...(notice ? { notice: String(notice).slice(0, 300) } : {}) };
   }
   const fields = r.body?.data?.errors ? Object.values(r.body.data.errors).flat().join(' ') : '';
   const msg = [r.body?.error?.message ?? r.body?.message ?? (r.body?.raw ? `HTTP ${r.status} ${r.body.raw}` : `HTTP ${r.status}`), fields].filter(Boolean).join(': ');
@@ -258,8 +281,8 @@ function num(v: unknown): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
-export interface SmsSent { provider: string; ref: string | null; cost: number | null }
-const SMS_SENDERS: Record<string, (to: string, text: string, reference?: string, gateway?: string) => Promise<{ ref: string | null; cost: number | null }>> = {
+export interface SmsSent { provider: string; ref: string | null; cost: number | null; notice?: string }
+const SMS_SENDERS: Record<string, (to: string, text: string, reference?: string, gateway?: string) => Promise<{ ref: string | null; cost: number | null; notice?: string }>> = {
   bulksmsnigeria: bulkSmsNigeriaSend,
   africastalking: (to, text) => africasTalkingSms(to, text),
 };
@@ -267,14 +290,17 @@ const SMS_SENDERS: Record<string, (to: string, text: string, reference?: string,
 /**
  * One SMS through the providers chosen in Rumfa Console → Providers, in order: when one refuses (no funds, sender not
  * approved, bad number) the next is tried; at night BulkSMSNigeria's night route, or the next provider first.
- * Used by the worker's outbox and for sign-in codes (sent at once, not queued).
+ * Used by the worker's outbox and for sign-in codes (sent at once, not queued). opts.code: a one-time code (sign-in,
+ * activation), which BulkSMSNigeria must send on its OTP route.
  */
-export async function sendSmsVia(q: Q, to: string, text: string, reference?: string): Promise<SmsSent> {
+export async function sendSmsVia(q: Q, to: string, text: string, reference?: string, opts: { code?: boolean } = {}): Promise<SmsSent> {
   const order = await providerOrder(q, 'sms');
   if (!order.length) throw new Error('No SMS provider is set up (Rumfa Console → Providers)');
   const errors: string[] = [];
   for (const { provider, gateway } of smsRoute(order, await smsNight(q), to)) {
-    try { return { provider, ...(await SMS_SENDERS[provider](to, text, reference, gateway)) }; }
+    // A one-time code: BulkSMSNigeria's OTP route, day and night (its night route is for ordinary messages)
+    const route = opts.code && provider === 'bulksmsnigeria' ? bsnOtpGateway() : gateway;
+    try { return { provider, ...(await SMS_SENDERS[provider](to, text, reference, route)) }; }
     catch (e) {
       errors.push((e as Error).message);
       // Not known whether it went (no answer): don't send it again through another provider

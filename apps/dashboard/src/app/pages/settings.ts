@@ -19,7 +19,17 @@ interface Rules {
   alerts: { smsAfterMin: number };
   results: { estimateMinUnits: number; estimatePct: number };
   staffing: { useShifts: boolean; autoAssign: boolean };
+  sms: Record<SmsKind, boolean>;
 }
+type SmsKind = 'tasks' | 'requests' | 'callbacks' | 'messages' | 'announcements';
+/** Automatic SMS, in the words the room uses (each costs money: off by default) */
+const SMS_SWITCHES: { k: SmsKind; label: string; hint: string }[] = [
+  { k: 'tasks', label: 'Situation room tasks', hint: 'e.g. "Go to PU 003 and get security involved". The task always arrives in the app and as a notification.' },
+  { k: 'requests', label: "Requests when the app can't be reached", hint: "A callback request, live view request or case given to someone, when the notification can't reach their phone (no app, or not signed in)." },
+  { k: 'callbacks', label: 'Missed callbacks', hint: '"Your coordinator tried to call you. They will try again in 5 minutes."' },
+  { k: 'messages', label: 'Direct messages when the app is not open', hint: 'A message from one person to another, when their app has not been seen for the time below.' },
+  { k: 'announcements', label: 'Announcements to people not in the app', hint: 'A written announcement from My field team, to those whose app has not been seen for the time below.' },
+];
 interface Category { code: string; label: string; severity: Sev; queue: Kind; task: TaskType }
 interface CallSettings { phone: boolean; bridged: boolean; webrtc: boolean; inapp: boolean }
 interface CheckinSettings { opens: string; anyDay: boolean }
@@ -37,7 +47,8 @@ const SECTIONS = [
   { id: 'timings', icon: 'timer', text: 'Case timings' },
   { id: 'routing', icon: 'alt_route', text: 'Where reports go' },
   { id: 'team', icon: 'diversity_3', text: 'Field team' },
-  { id: 'callbacks', icon: 'phone_callback', text: 'Callbacks and SMS' },
+  { id: 'callbacks', icon: 'phone_callback', text: 'Callbacks' },
+  { id: 'sms', icon: 'sms', text: 'Automatic SMS' },
   { id: 'results', icon: 'bar_chart', text: 'Results' },
   { id: 'party', icon: 'flag', text: 'Our party' },
   { id: 'calls', icon: 'call', text: 'Calls in the app' },
@@ -164,17 +175,33 @@ const SECTIONS = [
       </section>
 
       <section class="r-card" id="callbacks">
-        <div class="sh"><div><h2>Callbacks and SMS</h2><p class="hint">When someone in the field asks to be called.</p></div>
-          <button mat-button (click)="resetGroup('callbacks'); resetGroup('alerts')">Use Rumfa defaults</button></div>
+        <div class="sh"><div><h2>Callbacks</h2><p class="hint">When someone in the field asks to be called.</p></div>
+          <button mat-button (click)="resetGroup('callbacks')">Use Rumfa defaults</button></div>
         <div class="rows">
           <div class="row"><div><b>Call back about a polling unit problem within</b><p class="hint">Then it goes to the next coordinator up, then the room.</p></div>
             <label class="num"><input type="number" min="1" max="120" aria-label="Polling unit callbacks, minutes" [ngModel]="r.callbacks.unitMin" (ngModelChange)="set('callbacks', 'unitMin', $event)" /><span>min</span></label></div>
           <div class="row"><div><b>Call back about anything else within</b></div>
             <label class="num"><input type="number" min="1" max="120" aria-label="Other callbacks, minutes" [ngModel]="r.callbacks.otherMin" (ngModelChange)="set('callbacks', 'otherMin', $event)" /><span>min</span></label></div>
-          <div class="row"><div><b>Try again after a missed call</b><p class="hint">The person gets an SMS saying when. After two missed calls the request closes.</p></div>
+          <div class="row"><div><b>Try again after a missed call</b><p class="hint">The person is told when (by SMS only if Missed callbacks is on under Automatic SMS). After two missed calls the request closes.</p></div>
             <label class="num"><input type="number" min="1" max="120" aria-label="Retry after, minutes" [ngModel]="r.callbacks.retryMin" (ngModelChange)="set('callbacks', 'retryMin', $event)" /><span>min</span></label></div>
-          <div class="row"><div><b>Also send announcements by SMS when the app hasn't been seen for</b></div>
-            <label class="num"><input type="number" min="5" max="240" aria-label="SMS after, minutes" [ngModel]="r.alerts.smsAfterMin" (ngModelChange)="set('alerts', 'smsAfterMin', $event)" /><span>min</span></label></div>
+        </div>
+      </section>
+
+      <section class="r-card" id="sms">
+        <div class="sh"><div><h2>Automatic SMS</h2>
+            <p class="hint">Messages go in the app and as notifications, free. SMS costs money for every person and every page (about ₦7 an SMS page):
+              on election day thousands add up. Turn on only what must reach people who aren't in the app. Sign-in and activation codes,
+              replies to people who report by SMS, and "airtime sent" always go by SMS.</p></div>
+          <button mat-button (click)="resetGroup('sms'); resetGroup('alerts')">Use Rumfa defaults (all off)</button></div>
+        <div class="rows">
+          @for (x of smsSwitches; track x.k) {
+            <div class="row"><div><b>{{ x.label }}</b><p class="hint">{{ x.hint }}</p></div>
+              <mat-slide-toggle [attr.aria-label]="x.label + ' by SMS'" [checked]="r.sms[x.k]" (change)="setSms(x.k, $event.checked)" /></div>
+          }
+          @if (r.sms.messages || r.sms.announcements) {
+            <div class="row"><div><b>"Not in the app" means not seen for</b><p class="hint">For direct messages and announcements by SMS.</p></div>
+              <label class="num"><input type="number" min="5" max="240" aria-label="SMS after, minutes" [ngModel]="r.alerts.smsAfterMin" (ngModelChange)="set('alerts', 'smsAfterMin', $event)" /><span>min</span></label></div>
+          }
         </div>
       </section>
 
@@ -324,10 +351,11 @@ export class SettingsPage {
       retryMin: 'retry after', smsAfterMin: 'SMS after', estimateMinUnits: 'units for estimate', estimatePct: 'share for estimate',
       national: 'move up', up: 'move up', stay: 'keep and alert', default: 'default',
       useShifts: 'use shifts', autoAssign: 'assign automatically', true: 'on', false: 'off',
+      tasks: 'SMS for tasks', requests: 'SMS for requests', callbacks: 'SMS for missed callbacks', messages: 'SMS for direct messages', announcements: 'SMS for announcements',
     };
     const label = (this.all()?.categories ?? []).reduce((m, x) => ({ ...m, [x.code]: x.label }), {} as Record<string, string>);
     const [path, val] = c.split(': ');
-    const parts = path.split('.').filter((p) => !['cases', 'routing', 'team', 'callbacks', 'alerts', 'results', 'staffing'].includes(p));
+    const parts = path.split('.').filter((p) => !['cases', 'routing', 'team', 'callbacks', 'alerts', 'results', 'staffing', 'sms'].includes(p));
     const v = (val ?? '').split(' → ').map((x) => words[x] ?? x).join(' → ');
     return `${parts.map((p) => label[p] ?? words[p] ?? this.cap(p)).join(', ')}: ${v}`;
   };
@@ -347,6 +375,8 @@ export class SettingsPage {
     });
   }
   setStaffing(k: 'useShifts' | 'autoAssign', on: boolean) { this.edit((r) => { r.staffing[k] = on; }); }
+  readonly smsSwitches = SMS_SWITCHES;
+  setSms(k: SmsKind, on: boolean) { this.edit((r) => { r.sms = { ...(r.sms ?? { tasks: false, requests: false, callbacks: false, messages: false, announcements: false }), [k]: on }; }); }
   unroute(code: string) { this.edit((r) => { delete r.routing[code]; }); }
   resetGroup(g: keyof Rules) { const d = this.all()?.defaults; if (d) this.edit((r) => { (r as any)[g] = structuredClone(d[g]); }); }
   discard() { const a = this.all(); if (a) this.draft.set(structuredClone(a.rules)); }

@@ -835,14 +835,19 @@ describe('API endpoints and webhooks (e2e)', () => {
     rules.cases.medium = { take: 9, resolve: 33, onMiss: 'stay' };
     rules.routing = { vote_buying: { queue: 'state', severity: 'high' } };
     rules.team.silentMin = 45;
+    // Automatic SMS: all off by default; an admin turns one on
+    expect(s.defaults.sms).toEqual({ tasks: false, requests: false, callbacks: false, messages: false, announcements: false });
+    rules.sms.tasks = true;
 
     await http.put(api('/settings/rules')).set(as(SUP)).send(rules).expect(403);
+    await http.put(api('/settings/rules')).set(as(ADMIN)).send({ ...rules, sms: { ...rules.sms, tasks: 'yes' } }).expect(400);
     const bad = await http.put(api('/settings/rules')).set(as(ADMIN)).send({ ...rules, cases: { ...rules.cases, low: { take: 50, resolve: 20, onMiss: 'national' } } }).expect(400);
     expect(bad.body.message).toContain("Low: resolve time can't be shorter than take time");
     await http.put(api('/settings/rules')).set(as(ADMIN)).send({ ...rules, routing: { sos: { severity: 'low' } } }).expect(400);
     expect((await http.put(api('/settings/rules')).set(as(ADMIN)).send(rules).expect(200)).body).toEqual(rules);
     const hist = (await http.get(api('/settings/rules/history')).set(as(ADMIN)).expect(200)).body;
-    expect(hist[0].changes).toEqual(expect.arrayContaining(['cases.high.take: 5 → 4', 'routing.vote_buying.severity: default → high', 'team.silentMin: 60 → 45']));
+    expect(hist[0].changes).toEqual(expect.arrayContaining(['cases.high.take: 5 → 4', 'routing.vote_buying.severity: default → high', 'team.silentMin: 60 → 45',
+      'sms.tasks: false → true']));
 
     // The app is told: vote buying now starts as high, in the state room
     const ctx = (await http.get(api('/me/context')).set(as(AGENT3)).expect(200)).body;

@@ -6,6 +6,7 @@ import { createSign } from 'node:crypto';
 import { workerConfig as config } from '../config';
 import { log, one, q } from '../context';
 import { sendSmsVia, type SmsSent } from '../../common/vendors';
+import { SMS_KIND_OF, rulesOf, type Rules } from '../../common/rules';
 
 interface OutboxRow {
   id: number; tenant_id: string | null; channel: 'push' | 'sms' | 'whatsapp'; to_volunteer: string | null;
@@ -99,13 +100,32 @@ async function sendPush(volunteerId: string, msg: { title: string; body: string 
 }
 
 export type { SmsSent } from '../../common/vendors';
+/** The client's automatic SMS switches (Settings → Automatic SMS; off by default), read every 30 s at most */
+const smsRules = new Map<string, { at: number; sms: Rules['sms'] }>();
+async function smsAllowed(tenantId: string | null, template: string): Promise<boolean> {
+  const kind = SMS_KIND_OF[template];
+  if (!kind) return true;                     // codes, replies to SMS, "airtime sent": always
+  if (!tenantId) return false;
+  const hit = smsRules.get(tenantId);
+  if (hit && Date.now() - hit.at < 30_000) return hit.sms[kind];
+  const t = await one<{ settings: unknown }>(`select settings from public.tenants where id = $1`, [tenantId]);
+  const sms = rulesOf(t?.settings).sms;
+  smsRules.set(tenantId, { at: Date.now(), sms });
+  return sms[kind];
+}
+class SmsOff extends Error {}
+/** Read the switches again on the next message (tests, and right after a change) */
+export function forgetSmsRules() { smsRules.clear(); }
+
+/** SMS that carry a one-time code */
+const CODE_TEMPLATES = new Set(['activation_code', 'sign_in_code']);
 
 /**
  * One SMS through the providers chosen in the Console, in order: when one refuses (no funds, sender not approved,
  * bad number) the next is tried. `reference` comes back with the delivery report.
  */
-export async function sendSms(to: string, text: string, reference?: string): Promise<SmsSent> {
-  return sendSmsVia(q, to, text, reference);
+export async function sendSms(to: string, text: string, reference?: string, opts?: { code?: boolean }): Promise<SmsSent> {
+  return sendSmsVia(q, to, text, reference, opts);
 }
 
 async function sendWhatsApp(to: string, template: string, params: string[]): Promise<void> {
@@ -130,7 +150,7 @@ async function brandOf(tenantId: string | null): Promise<string> {
   return brands.get(tenantId)!;
 }
 
-export type Senders = { push: typeof sendPush; sms: (to: string, text: string, reference?: string) => Promise<SmsSent | void>; whatsapp: typeof sendWhatsApp };
+export type Senders = { push: typeof sendPush; sms: (to: string, text: string, reference?: string, opts?: { code?: boolean }) => Promise<SmsSent | void>; whatsapp: typeof sendWhatsApp };
 const realSenders: Senders = { push: sendPush, sms: sendSms, whatsapp: sendWhatsApp };
 
 export async function drainOutbox(batch = 50, send: Senders = realSenders): Promise<number> {
@@ -146,21 +166,29 @@ export async function drainOutbox(batch = 50, send: Senders = realSenders): Prom
       if (r.channel === 'push') {
         try { await send.push(r.to_volunteer!, msg, { template: r.template, ...r.data }); }
         catch (e) {
-          // No app token or push failed: fall back to SMS for anything important
-          if (phone && ['callback_request', 'case_task', 'live_view_request', 'case_assigned'].includes(r.template)) via = await send.sms(phone, `${brand}: ${msg.title}. ${msg.body}`, `ob-${r.id}`);
-          else throw e;
+          // No app token or push failed: SMS for anything important, if the client allows it (Settings → Automatic SMS)
+          if (phone && ['callback_request', 'case_task', 'live_view_request', 'case_assigned'].includes(r.template) && await smsAllowed(r.tenant_id, r.template)) {
+            via = await send.sms(phone, `${brand}: ${msg.title}. ${msg.body}`, `ob-${r.id}`);
+          } else throw e;
         }
       } else if (r.channel === 'sms') {
+        if (!(await smsAllowed(r.tenant_id, r.template))) throw new SmsOff();
         if (!phone) throw new Error('No phone');
-        via = await send.sms(phone, msg.body, `ob-${r.id}`);
+        // Activation codes are one-time codes: the provider's OTP route (see sendSmsVia)
+        via = await send.sms(phone, msg.body, `ob-${r.id}`, { code: CODE_TEMPLATES.has(r.template) });
       } else {
         if (!phone) throw new Error('No phone');
         await send.whatsapp(phone, r.template, [msg.body]);
       }
-      await q(`update public.outbox set status = 'sent', sent_at = now(), attempts = attempts + 1, provider = $2, provider_ref = $3, cost_ngn = $4 where id = $1`,
-        [r.id, via ? via.provider : null, via ? via.ref : null, via ? via.cost : null]);
+      await q(`update public.outbox set status = 'sent', sent_at = now(), attempts = attempts + 1, provider = $2, provider_ref = $3, cost_ngn = $4,
+                 last_error = $5 where id = $1`,
+        [r.id, via ? via.provider : null, via ? via.ref : null, via ? via.cost : null, via?.notice ?? null]);
       sent++;
     } catch (e) {
+      if (e instanceof SmsOff) {
+        await q(`update public.outbox set status = 'skipped', last_error = 'Automatic SMS of this kind is off (Settings → Automatic SMS)' where id = $1`, [r.id]);
+        continue;
+      }
       await q(`update public.outbox set attempts = attempts + 1, last_error = $2, status = case when attempts + 1 >= 5 then 'failed' else 'queued' end where id = $1`,
         [r.id, (e as Error).message]);
     }

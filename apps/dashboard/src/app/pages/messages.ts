@@ -505,7 +505,7 @@ export class MessagesPage implements OnDestroy {
       outcome = o.trim() || 'Sorted on the call';
     }
     const ok = await this.ui.run(async () => { await this.api.post(`/callbacks/${r.id}/complete`, { answered, outcome }); return true; },
-      answered ? 'Saved. The request is closed.' : 'Saved. They get an SMS, and the request comes back for another try.');
+      answered ? 'Saved. The request is closed.' : 'Saved. They are told, and the request comes back for another try.');
     if (ok) { this.inbox.soon(); await this.loadMsgs(); }
   }
   async toCase(r: CallRequest) {

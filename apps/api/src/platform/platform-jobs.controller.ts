@@ -58,7 +58,8 @@ export class PlatformJobsController {
   async retry(@CurrentStaff() s: PlatformUser, @Body() d: RetryDto) {
     const r = await this.db.system(
       `update public.outbox set status = 'queued', attempts = 0, last_error = null
-        where status = 'failed' and created_at > now() - interval '2 days' and ($1::text is null or template = $1) returning id`, [d.template ?? null]);
+        where status = 'failed' and created_at > now() - interval '2 days' and ($1::text is null or template = $1)
+          and template <> 'sign_in_code' returning id`, [d.template ?? null]);   // a sign-in code is asked for again by the person, never resent
     await audit(this.q, s, 'outbox.retry', 'outbox', null, { template: d.template ?? null, count: r.length });
     return { requeued: r.length };
   }

@@ -71,7 +71,7 @@ const CHILD_NAME: Record<string, string> = { state: 'States', lga: 'LGAs', ward:
           <textarea rows="3" maxlength="480" [(ngModel)]="text" placeholder="e.g. Polls close at 2:30. Send your turnout figure now, then stay at your unit for the count."></textarea>
           <span class="muted sm">{{ text.length }}/480 · signed with your name</span></label>
         <div class="a-foot">
-          <span class="muted sm">Arrives in the app with a sound, and in the area's chat. People not seen in the app for 30 minutes get it by SMS.</span>
+          <span class="muted sm">Arrives in the app with a sound, and in the area's chat.@if (api.smsAnnouncements()) { People not seen in the app for a while also get it by SMS. }</span>
           <button mat-flat-button (click)="send()" [disabled]="text.trim().length < 2 || sending()">Send to {{ audienceCount() }}</button>
         </div>
         @if (sentNote(); as n) { <p class="sent"><mat-icon>check_circle</mat-icon>{{ n }}</p> }
@@ -292,7 +292,7 @@ const CHILD_NAME: Record<string, string> = { state: 'States', lga: 'LGAs', ward:
   `,
 })
 export class TeamPage implements OnDestroy {
-  private api = inject(Api);
+  api = inject(Api);
   private ui = inject(Ui);
   private calls = inject(Calls);
   group = inject(GroupCall);

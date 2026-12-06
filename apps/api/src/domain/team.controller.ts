@@ -147,7 +147,7 @@ export class TeamController {
   }
 
   @Post('announce') @HttpCode(200)
-  @ApiOperation({ summary: 'One message to the team: in the app, and by SMS to those not seen in the app for a while (Settings)' })
+  @ApiOperation({ summary: 'One message to the team: in the app, and by SMS to those not seen in the app for a while when the client allows it (Settings → Automatic SMS)' })
   async announce(@CurrentUser() u: AuthUser, @Body() d: AnnounceDto) {
     const scope = mapScope(u);
     this.check(scope, d.area);
@@ -162,12 +162,13 @@ export class TeamController {
     if (!people.length) throw new BadRequestException('Nobody to send to in that area');
     const [me] = await this.db.system(`select full_name, role from public.volunteers where id = $1`, [u.mid]);
     const text = `${me?.full_name ?? 'Your coordinator'}: ${d.text.trim()}`;
-    const smsAfter = (await this.rules(u)).alerts.smsAfterMin;
-    const stale = (p: any) => !p.seen || Date.now() - new Date(p.seen).getTime() > smsAfter * 60_000;
-    const sms = people.filter(stale);
+    // By SMS too, to those not seen in the app for a while, only when the client turned that on (Settings → Automatic SMS)
+    const rules = await this.rules(u);
+    const stale = (p: any) => !p.seen || Date.now() - new Date(p.seen).getTime() > rules.alerts.smsAfterMin * 60_000;
+    const sms = rules.sms.announcements ? people.filter(stale) : [];
     await this.db.system(
       `insert into public.outbox (tenant_id, channel, to_volunteer, template, data)
-       select $1, ch, x.id, 'raw', jsonb_build_object('text', $2::text)
+       select $1, ch, x.id, case ch when 'sms' then 'announcement_sms' else 'raw' end, jsonb_build_object('text', $2::text)
          from unnest($3::uuid[], $4::text[]) as x(id, ch)`,
       [u.tid, text, [...people.map((p) => p.id), ...sms.map((p) => p.id)], [...people.map(() => 'push'), ...sms.map(() => 'sms')]]);
     // Also in the area's chat, so it stays where the team talks

@@ -8,7 +8,9 @@ import { Ui } from '../core/ui';
 import { NETWORKS } from './data-plans';
 
 type Service = 'sms' | 'topups';
-interface Provider { id: string; name: string; services: Service[]; does: string; configured: boolean; missing: string[]; hasBalance: boolean }
+interface Provider { id: string; name: string; services: Service[]; does: string; configured: boolean; missing: string[]; hasBalance: boolean;
+  /** per service, where one needs more than the basics (Africa's Talking SMS: an approved sender ID) */
+  missingFor?: Partial<Record<Service, string[]>> }
 interface BundleOpt { id: string; provider: string; network: string; code: string; name: string; price_ngn: string; validity: string | null; active: boolean }
 interface TestRow { id: string; phone: string; network: string; kind: string; amount_ngn: string; bundle_name: string | null; status: string; provider: string | null;
   provider_ref: string | null; cost_ngn: string | null; last_error: string | null; created_at: string; sent_by: string | null }
@@ -68,7 +70,7 @@ function localNumber(raw: string): string | null {
               <label><span>{{ slot }}</span>
                 <select [ngModel]="draft()[svc.id][i] ?? ''" (ngModelChange)="pick(svc.id, i, $event)" [disabled]="!api.canEdit || (i > 0 && !draft()[svc.id][i - 1])">
                   @if (i > 0) { <option value="">None</option> }
-                  @for (p of options(svc.id); track p.id) { <option [value]="p.id">{{ p.name }}{{ p.configured ? '' : ' (not set up)' }}</option> }
+                  @for (p of options(svc.id); track p.id) { <option [value]="p.id">{{ p.name }}{{ p.configured && !p.missingFor?.[svc.id]?.length ? '' : ' (not set up)' }}</option> }
                 </select></label>
             }
           </div>
@@ -78,7 +80,9 @@ function localNumber(raw: string): string | null {
               <tr>
                 <td><b>{{ p.name }}</b>@if (rank(svc.id, p.id); as r) { <span class="chip accent">{{ r }}</span> }</td>
                 <td class="hint">{{ p.does }}</td>
-                <td>@if (p.configured) { <span class="chip ok">Set up</span> }
+                <td>@if (p.missingFor?.[svc.id]?.length && p.configured) {
+                    <span class="chip warn">Not used for this</span><div class="hint">Set {{ p.missingFor![svc.id]!.join(', ') }}</div>
+                  } @else if (p.configured) { <span class="chip ok">Set up</span> }
                   @else { <span class="chip warn">Not set up</span><div class="hint">Set {{ p.missing.join(', ') }}</div> }</td>
                 <td class="r">
                   @if (!p.hasBalance) { <span class="hint">—</span> }
@@ -136,6 +140,7 @@ function localNumber(raw: string): string | null {
             </select>
             <button mat-stroked-button (click)="testSms()" [disabled]="!testPhone.trim() || !testText.trim() || testing()"><mat-icon>sms</mat-icon> Send test</button>
           </div>
+          <label class="hint ascode"><input type="checkbox" [(ngModel)]="testAsCode" /> Send it the way sign-in codes go (BulkSMSNigeria's OTP route, which reaches DND numbers)</label>
           <label class="msg"><span>Message</span>
             <textarea [(ngModel)]="testText" rows="3" maxlength="459" aria-label="Test message"></textarea></label>
           <div class="msg-foot">
@@ -225,6 +230,7 @@ function localNumber(raw: string): string | null {
     .hours label { display: inline-flex; gap: 6px; align-items: center; } .chk { font-weight: 400; }
     .test { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 8px; } .test input { width: 180px; }
     .msg { display: flex; flex-direction: column; gap: 4px; font-size: 13px; font-weight: 600; margin-top: 10px; max-width: 560px; }
+    .ascode { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
     .msg textarea { padding: 8px 10px; border: 1px solid var(--r-line); border-radius: 8px; font: inherit; font-size: 13.5px; font-weight: 400; resize: vertical; }
     .msg-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; max-width: 560px; }
     .banner { display: flex; gap: 10px; align-items: flex-start; padding: 12px 14px; border-radius: 10px; margin-bottom: 16px; font-size: 14px; }
@@ -259,6 +265,7 @@ export class ProvidersPage {
   testPhone = '';
   readonly defaultTestText = 'Rumfa: test SMS from the Rumfa Console. No reply needed.';
   testText = this.defaultTestText;
+  testAsCode = false;
   /** Characters outside the basic SMS alphabet (₦, emoji, curly quotes …) make every page shorter */
   hasUnicode(t: string) { return /[^\n\r -~£¥èéùìòÇØøÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ¡ÄÖÑÜ§¿äöñüà]/.test(t); }
   smsPages(t: string) {
@@ -373,9 +380,10 @@ export class ProvidersPage {
   }
   async testSms() {
     this.testing.set(true); this.testResult.set('');
-    const r = await this.ui.run(() => this.api.post<{ provider: string; ref: string | null; cost: number | null; gateway: string | null }>('/platform/providers/test-sms',
-      { phone: this.testPhone, provider: this.testProvider, message: this.testText.trim() }));
-    if (r) this.testResult.set(`Sent through ${r.provider}${r.gateway ? ` (night route ${r.gateway})` : ''}${r.cost != null ? ` · cost ₦${r.cost}` : ''}${r.ref ? ` · ref ${r.ref}` : ''}.`);
+    const r = await this.ui.run(() => this.api.post<{ provider: string; ref: string | null; cost: number | null; gateway: string | null; notice: string | null }>('/platform/providers/test-sms',
+      { phone: this.testPhone, provider: this.testProvider, message: this.testText.trim(), asCode: this.testAsCode || undefined }));
+    if (r) this.testResult.set(`Sent through ${r.provider}${r.gateway ? ` (${this.testAsCode ? 'route' : 'night route'} ${r.gateway})` : ''}${r.cost != null ? ` · cost ₦${r.cost}` : ''}${r.ref ? ` · ref ${r.ref}` : ''}.`
+      + (r.notice ? ` BulkSMSNigeria says: ${r.notice}` : ''));
     this.testing.set(false);
   }
 }

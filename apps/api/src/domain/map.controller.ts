@@ -25,8 +25,8 @@ const OPEN = ['queued', 'assigned', 'in_progress', 'escalated'];
 type Votes = Record<string, number>;
 const add = (a: Votes, b: Votes) => { for (const [k, v] of Object.entries(b ?? {})) a[k] = (a[k] ?? 0) + Number(v); return a; };
 /**
- * Expected final votes per party: what is confirmed (EC8A, IReV) and counted (agents' sorting and live counts)
- * so far, scaled up from the units that have either to all units. A plain ratio estimate, shown as one.
+ * Expected final votes per party: our result so far (our final, and the live sorting count where the final isn't in
+ * yet), scaled up from the units that have either to all units. A plain ratio estimate, shown as one.
  */
 export function estimate(confirmed: Votes, counted: Votes, units: number, known: number): Votes {
   if (!known || !units) return {};
@@ -35,14 +35,16 @@ export function estimate(confirmed: Votes, counted: Votes, units: number, known:
 }
 /** The area as a whole (sums of its sub-areas), with its own estimate */
 function totalsOf(rows: any[]) {
-  const t = { units: 0, registered: 0, reported: 0, ec8a: 0, irev: 0, quick: 0, live: 0, verified: 0, mismatch: 0, open: 0, critical: 0,
-    agents: 0, checked_in: 0, turnout_units: 0, accredited: 0, turnout_registered: 0, confirmed: {} as Votes, counted: {} as Votes, estimate: {} as Votes };
+  const t = { units: 0, registered: 0, reported: 0, ec8a: 0, irev: 0, quick: 0, live: 0, verified: 0, mismatch: 0, review: 0, open: 0, critical: 0,
+    agents: 0, checked_in: 0, turnout_units: 0, accredited: 0, turnout_registered: 0,
+    final: {} as Votes, ahead: {} as Votes, irev_votes: {} as Votes, estimate: {} as Votes };
   for (const r of rows) {
-    for (const f of ['units', 'registered', 'reported', 'ec8a', 'irev', 'quick', 'live', 'verified', 'mismatch', 'open', 'critical', 'agents',
+    for (const f of ['units', 'registered', 'reported', 'ec8a', 'irev', 'quick', 'live', 'verified', 'mismatch', 'review', 'open', 'critical', 'agents',
       'checked_in', 'turnout_units', 'accredited', 'turnout_registered'] as const) t[f] += Number(r[f] ?? 0);
-    add(t.confirmed, r.confirmed); add(t.counted, r.counted);
+    add(t.final, r.final); add(t.ahead, r.ahead); add(t.irev_votes, r.irev_votes);
   }
-  t.estimate = estimate(t.confirmed, t.counted, t.units, t.reported);
+  // all units, if the rest vote like the ones in so far (our final and live counts)
+  t.estimate = estimate(t.final, t.ahead, t.units, t.reported);
   return t;
 }
 const LEVEL_OF_LEN: Record<number, string> = { 2: 'state', 5: 'lga', 8: 'ward', 12: 'pu' };
@@ -145,33 +147,40 @@ export class MapController {
        units as (
          select ${key('pu.code')} as k, count(*)::int as units, coalesce(sum(pu.registered_voters), 0)::int as registered
            from public.polling_units pu where pu.code like $3 group by 1),
-       best as (
-         select distinct on (pu) pu, votes, src from (
-           select pu_code as pu, votes, 'ec8a' as src, 1 as pr from public.v_latest_results
-            where tenant_id = $1 and election_id = $2 and pu_code like $3
-           union all
-           (select distinct on (pu_code) pu_code, votes, 'irev', 2 from public.irev_sheet_results
-             where election_id = $2 and pu_code like $3 and (ocr_status = 'confirmed' or (ocr_status = 'read' and min_confidence >= 0.85))
-             order by pu_code, sheet_version desc)
-           union all
-           (select distinct on (pu_code) pu_code, votes, 'quick', 3 from public.quick_tallies
-             where tenant_id = $1 and election_id = $2 and pu_code like $3
-             order by pu_code, at desc)
-           union all
-           select pu_code, counts, 'live', 4 from public.live_counts
-            where tenant_id = $1 and election_id = $2 and pu_code like $3) x
-          order by pu, pr),
+       -- Our result per unit: our final (the agent's input, or the room's decision after a review), else the
+       -- agent's live sorting count leading the way until the final comes in. IReV is kept apart (irevs).
+       ours as (
+         select f.pu_code as pu, f.votes, 'final' as src from public.final_results f
+          where f.tenant_id = $1 and f.election_id = $2 and f.pu_code like $3
+         union all
+         select l.pu_code, l.counts, 'live' from public.live_counts l
+          where l.tenant_id = $1 and l.election_id = $2 and l.pu_code like $3
+            and not exists (select 1 from public.final_results f where f.tenant_id = $1 and f.election_id = $2 and f.pu_code = l.pu_code)
+         union all
+         (select distinct on (q.pu_code) q.pu_code, q.votes, 'live' from public.quick_tallies q
+           where q.tenant_id = $1 and q.election_id = $2 and q.pu_code like $3
+             and not exists (select 1 from public.final_results f where f.tenant_id = $1 and f.election_id = $2 and f.pu_code = q.pu_code)
+             and not exists (select 1 from public.live_counts l where l.tenant_id = $1 and l.election_id = $2 and l.pu_code = q.pu_code)
+           order by q.pu_code, q.at desc)),
+       irevs as (
+         select distinct on (pu_code) pu_code as pu, votes from public.irev_sheet_results
+          where election_id = $2 and pu_code like $3 and (ocr_status = 'confirmed' or (ocr_status = 'read' and min_confidence >= 0.85))
+          order by pu_code, sheet_version desc),
        reported as (
          select ${key('pu')} as k, count(*)::int as n,
-                count(*) filter (where src = 'ec8a')::int as ec8a, count(*) filter (where src = 'irev')::int as irev,
-                count(*) filter (where src = 'quick')::int as quick, count(*) filter (where src = 'live')::int as live
-           from best group by 1),
+                count(*) filter (where src = 'final')::int as ec8a, count(*) filter (where src = 'live')::int as live
+           from ours group by 1),
+       irev_units as (select ${key('pu')} as k, count(*)::int as n from irevs group by 1),
        votes as (
-         select k, jsonb_object_agg(party, n) as votes, jsonb_object_agg(party, c) as confirmed, jsonb_object_agg(party, q) as counted from (
-           select ${key('b.pu')} as k, v.key as party, sum(v.value::int)::int as n,
-                  coalesce(sum(v.value::int) filter (where b.src in ('ec8a', 'irev')), 0)::int as c,
-                  coalesce(sum(v.value::int) filter (where b.src in ('quick', 'live')), 0)::int as q
-             from best b, jsonb_each_text(b.votes) v group by 1, 2) t group by k),
+         select k, jsonb_object_agg(party, n) as votes, jsonb_object_agg(party, f) as final, jsonb_object_agg(party, a) as ahead from (
+           select ${key('o.pu')} as k, v.key as party, sum(v.value::int)::int as n,
+                  coalesce(sum(v.value::int) filter (where o.src = 'final'), 0)::int as f,
+                  coalesce(sum(v.value::int) filter (where o.src = 'live'), 0)::int as a
+             from ours o, jsonb_each_text(o.votes) v group by 1, 2) t group by k),
+       irev_votes as (
+         select k, jsonb_object_agg(party, n) as votes from (
+           select ${key('i.pu')} as k, v.key as party, sum(v.value::int)::int as n
+             from irevs i, jsonb_each_text(i.votes) v group by 1, 2) t group by k),
        -- Election day: agents in place, and turnout from the accredited figures agents send through the day
        checked as (
          select ${key('pu_code')} as k, count(distinct pu_code)::int as n from public.checkins
@@ -188,7 +197,7 @@ export class MapController {
           where f.accredited is not null and coalesce(f.registered, pu.registered_voters) > 0 group by 1),
        verified as (
          select ${key('pu_code')} as k, count(*) filter (where status = 'verified')::int as verified,
-                count(*) filter (where status = 'mismatch')::int as mismatch
+                count(*) filter (where status = 'mismatch')::int as mismatch, count(*) filter (where review = 'needed')::int as review
            from public.verifications where tenant_id = $1 and election_id = $2 and pu_code like $3 group by 1),
        issues as (
          select ${key('area_code')} as k, count(*)::int as open,
@@ -212,9 +221,10 @@ export class MapController {
        select kids.code, kids.name, $4::text as parent, sh.geometry as shape,
               coalesce(sh.center_lat, pu.lat, sp.lat) as lat, coalesce(sh.center_lng, pu.lng, sp.lng) as lng,
               coalesce(un.units, 0) as units, coalesce(un.registered, pu.registered_voters, 0) as registered,
-              coalesce(r.n, 0) as reported, coalesce(r.ec8a, 0) as ec8a, coalesce(r.irev, 0) as irev, coalesce(r.quick, 0) as quick, coalesce(r.live, 0) as live,
-              coalesce(vf.verified, 0) as verified, coalesce(vf.mismatch, 0) as mismatch,
-              coalesce(vo.votes, '{}'::jsonb) as votes, coalesce(vo.confirmed, '{}'::jsonb) as confirmed, coalesce(vo.counted, '{}'::jsonb) as counted,
+              coalesce(r.n, 0) as reported, coalesce(r.ec8a, 0) as ec8a, coalesce(iu.n, 0) as irev, 0 as quick, coalesce(r.live, 0) as live,
+              coalesce(vf.verified, 0) as verified, coalesce(vf.mismatch, 0) as mismatch, coalesce(vf.review, 0) as review,
+              coalesce(vo.votes, '{}'::jsonb) as votes, coalesce(vo.final, '{}'::jsonb) as final, coalesce(vo.ahead, '{}'::jsonb) as ahead,
+              coalesce(iv.votes, '{}'::jsonb) as irev_votes,
               coalesce(ck.n, 0) as checked_in, coalesce(tu.units, 0) as turnout_units, coalesce(tu.accredited, 0) as accredited,
               coalesce(tu.registered, 0) as turnout_registered,
               coalesce(i.open, 0) as open, coalesce(i.critical, 0) as critical, coalesce(i.high, 0) as high,
@@ -227,6 +237,8 @@ export class MapController {
          left join units un on un.k = kids.code
          left join reported r on r.k = kids.code
          left join votes vo on vo.k = kids.code
+         left join irev_units iu on iu.k = kids.code
+         left join irev_votes iv on iv.k = kids.code
          left join checked ck on ck.k = kids.code
          left join turnout tu on tu.k = kids.code
          left join verified vf on vf.k = kids.code
@@ -298,7 +310,7 @@ export class MapController {
       approxArea,
       areaWide: wide ?? { open: 0, critical: 0 },
       children: rows.map((r) => ({ ...r, approx: !!r.approx, radius_m: r.radius_m ?? null, leader: leader(r.votes),
-        estimate: estimate(r.confirmed, r.counted, r.units, r.reported) })),
+        estimate: estimate(r.final, r.ahead, r.units, r.reported) })),
       totals: totalsOf(rows),
     };
   }

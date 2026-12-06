@@ -13,13 +13,14 @@ import type { CaseRow } from './room/queue';
 
 type Votes = Record<string, number>;
 interface DayArea extends MapArea {
-  confirmed: Votes; counted: Votes; estimate: Votes;
+  /** our final (agent input or the room's decision), the live sorting count where the final isn't in yet, IReV */
+  final: Votes; ahead: Votes; irev_votes: Votes; estimate: Votes; review: number;
   checked_in: number; turnout_units: number; accredited: number; turnout_registered: number;
 }
 interface Totals {
   units: number; reported: number; ec8a: number; irev: number; quick: number; live: number; mismatch: number; open: number; critical: number;
-  agents: number; checked_in: number; turnout_units: number; accredited: number; turnout_registered: number;
-  confirmed: Votes; counted: Votes; estimate: Votes;
+  agents: number; checked_in: number; turnout_units: number; accredited: number; turnout_registered: number; review: number;
+  final: Votes; ahead: Votes; irev_votes: Votes; estimate: Votes;
 }
 interface DayData extends MapData { children: DayArea[]; totals: Totals }
 type StageId = 'checkin' | 'accreditation' | 'count' | 'ec8a' | 'irev';
@@ -137,14 +138,16 @@ const SEV_ORDER: Record<string, number> = { critical: 0, high: 1, medium: 2, low
       </section>
 
       <div class="side">
-        <!-- Votes: solid is confirmed from result sheets, hatched is the estimate for units not confirmed yet -->
-        
+        <!-- Votes: our result, with the live sorting count running ahead of our final (like a stream buffered ahead of
+             where you are watching); IReV under it, apart, to see if anything was changed -->
           <div class="r-card card votes">
             <div class="card-head">
-              <h2>Votes so far</h2><span class="muted sm">{{ t().ec8a + t().irev | number }} of {{ t().units | number }} units confirmed{{ canEstimate() ? ' · estimate shown' : '' }}</span>
+              <h2>Votes so far</h2>
+              <span class="muted sm">{{ t().ec8a | number }} final · {{ t().live | number }} still on the live count · of {{ t().units | number }} units</span>
               <div class="key sm">
-                <span><i class="solid" aria-hidden="true"></i>Confirmed (EC8A, IReV)</span>
-                <span><i class="hatch" aria-hidden="true"></i>@if (canEstimate()) { Estimate for units not confirmed yet } @else { Agents’ counts, not confirmed yet }</span>
+                <span><i class="solid" aria-hidden="true"></i>Our final (agent's EC8A, or decided after a review)</span>
+                <span><i class="hatch" aria-hidden="true"></i>Live sorting count, final not in yet</span>
+                <span><i class="thin" aria-hidden="true"></i>IReV</span>
               </div>
             </div>
             @if (parties().length) {
@@ -153,27 +156,27 @@ const SEV_ORDER: Record<string, number> = { critical: 0, high: 1, medium: 2, low
                   <div class="bar-row">
                     <span class="pname"><i [style.background]="p.colour" aria-hidden="true"></i>{{ p.party }}</span>
                     <div>
-                      <div class="track" role="img" [attr.aria-label]="p.party + ': ' + p.conf + ' confirmed, about ' + p.est + ' expected'">
-                        <div class="est" [style.width.%]="p.estW" [style.--c]="p.colour"></div>
-                        <div class="conf" [style.width.%]="p.confW" [style.background]="p.colour"></div>
+                      <div class="track" role="img" [attr.aria-label]="p.party + ': ' + p.final + ' final, ' + p.ahead + ' more on the live count'">
+                        <div class="est" [style.width.%]="p.oursW" [style.--c]="p.colour"></div>
+                        <div class="conf" [style.width.%]="p.finalW" [style.background]="p.colour"></div>
                       </div>
-                      <div class="xs"><b>{{ p.conf | number }}</b> confirmed ·
-                        @if (canEstimate()) { ~<b>{{ p.share }}%</b> estimate ({{ p.est | number }}) }
-                        @else { {{ p.est | number }} with agents' counts · <b>{{ p.share }}%</b> so far }</div>
+                      @if (t().irev) {
+                        <div class="track irev" role="img" [attr.aria-label]="p.party + ' on IReV: ' + p.irev">
+                          <div class="conf" [style.width.%]="p.irevW" [style.background]="p.colour"></div>
+                        </div>
+                      }
+                      <div class="xs"><b>{{ p.share }}%</b> · {{ p.ours | number }} votes ({{ p.final | number }} final@if (p.ahead) { + {{ p.ahead | number }} live })
+                        @if (t().irev) { · IReV {{ p.irev | number }} }</div>
                     </div>
                   </div>
                 }
               </div>
-              @if (canEstimate()) {
-                <p class="muted sm note">Confirmed from result sheets for <b>{{ share(t().ec8a + t().irev, t().units) }}</b> of units.
-                  The estimate adds our agents' counts ({{ share(t().quick + t().live, t().units) }} of units) and scales up to all {{ t().units | number }} units.
-                  As sheets arrive, the hatched part fills in.</p>
-              } @else {
-                <p class="muted sm note">Only <b>{{ t().reported | number }}</b> of {{ t().units | number }} units have votes in, too few to estimate the final result.
-                  The estimate appears once {{ neededForEstimate() | number }} units are in. Go into a smaller area to see it sooner.</p>
-              }
+              <p class="muted sm note">The live count is what agents tap while ballots are sorted: it shows where the result is heading before
+                the official count. Each unit's final replaces its live count when the agent sends the EC8A figures.
+                @if (t().irev) { IReV has {{ t().irev | number }} units so far@if (t().mismatch) {; <b>{{ t().mismatch | number }}</b> differ from our final}. }
+                @if (t().review) { <a routerLink="/results/review"><b>{{ t().review | number }}</b> results to review</a>: the sheet reading differs from what the agent typed. }</p>
             } @else {
-              <p class="muted empty">No votes yet. They appear as agents send their sorting counts and result sheets.</p>
+              <p class="muted empty">No votes yet. They appear as agents tap the live count while ballots are sorted.</p>
             }
           </div>
         
@@ -263,6 +266,8 @@ const SEV_ORDER: Record<string, number> = { critical: 0, high: 1, medium: 2, low
     .est { position: absolute; inset: 0 auto 0 0; border: 1.5px solid var(--c); border-radius: 6px; box-sizing: border-box; opacity: .55;
       background: repeating-linear-gradient(135deg, var(--c) 0 2px, transparent 2px 7px); }
     .conf { position: absolute; inset: 0 auto 0 0; border-radius: 6px 0 0 6px; box-shadow: inset 0 0 0 1px rgba(20, 23, 31, .18); }
+    .track.irev { height: 8px; border-radius: 4px; margin-top: -2px; } .track.irev .conf { border-radius: 4px; opacity: .7; }
+    .key .thin { height: 4px !important; align-self: center; background: var(--r-ink-2); opacity: .7; }
     .note { line-height: 1.5; } .empty { padding: 16px 0; }
 
     .table-card { padding: 16px 0 6px; } .pad { padding: 0 20px; }
@@ -322,7 +327,7 @@ export class ElectionDayPage implements AfterViewInit, OnDestroy {
   private timers: ReturnType<typeof setInterval>[] = [];
 
   t = computed(() => this.data()?.totals ?? ({ units: 0, reported: 0, ec8a: 0, irev: 0, quick: 0, live: 0, mismatch: 0, open: 0, critical: 0, agents: 0,
-    checked_in: 0, turnout_units: 0, accredited: 0, turnout_registered: 0, confirmed: {}, counted: {}, estimate: {} } as Totals));
+    checked_in: 0, turnout_units: 0, accredited: 0, turnout_registered: 0, review: 0, final: {}, ahead: {}, irev_votes: {}, estimate: {} } as Totals));
   areaName = computed(() => this.data()?.breadcrumb.at(-1)?.name ?? '…');
   stale = computed(() => { this.tick(); const at = this.loadedAt(); return !!at && Date.now() - new Date(at).getTime() > 3 * 60_000; });
 
@@ -331,16 +336,16 @@ export class ElectionDayPage implements AfterViewInit, OnDestroy {
     switch (id) {
       case 'checkin': return this.pct(x.checked_in, x.units);
       case 'accreditation': return this.pct(x.accredited, x.turnout_registered);
-      case 'count': return this.pct(x.quick + x.live + x.ec8a + x.irev, x.units);
-      case 'ec8a': return this.pct(x.ec8a + x.irev, x.units);
+      case 'count': return this.pct(x.live + x.ec8a, x.units);
+      case 'ec8a': return this.pct(x.ec8a, x.units);
       case 'irev': return this.pct(x.irev, x.units);
     }
   }
   /** The exact share (for labels: "<1%" when something has started but rounds to 0) */
   private stageRaw(id: StageId, x: Totals) {
     const r = (a: number, b: number) => (b ? a / b : 0);
-    return { checkin: r(x.checked_in, x.units), accreditation: r(x.accredited, x.turnout_registered), count: r(x.quick + x.live + x.ec8a + x.irev, x.units),
-      ec8a: r(x.ec8a + x.irev, x.units), irev: r(x.irev, x.units) }[id];
+    return { checkin: r(x.checked_in, x.units), accreditation: r(x.accredited, x.turnout_registered), count: r(x.live + x.ec8a, x.units),
+      ec8a: r(x.ec8a, x.units), irev: r(x.irev, x.units) }[id];
   }
   pctLabel(share: number) { return share > 0 && share < 0.005 ? '<1%' : Math.round(Math.min(1, share) * 100) + '%'; }
   stage = computed<StageId>(() => {
@@ -359,8 +364,8 @@ export class ElectionDayPage implements AfterViewInit, OnDestroy {
     const caption: Record<StageId, string> = {
       checkin: `${n(t.checked_in)} of ${n(t.units)} units have an agent in place`,
       accreditation: t.turnout_units ? `turnout so far, from ${n(t.turnout_units)} unit${t.turnout_units === 1 ? '' : 's'}` : 'no accreditation figures yet',
-      count: `${n(t.quick + t.live + t.ec8a + t.irev)} of ${n(t.units)} units counted`,
-      ec8a: `${n(t.ec8a + t.irev)} of ${n(t.units)} units with a result sheet`,
+      count: `${n(t.live + t.ec8a)} of ${n(t.units)} units counted`,
+      ec8a: `${n(t.ec8a)} of ${n(t.units)} units with our final result` + (t.review ? ` · ${n(t.review)} to review` : ''),
       irev: `${n(t.irev)} units on IReV` + (t.mismatch ? ` · ${n(t.mismatch)} differ from ours` : ''),
     };
     return STAGES.map((s) => ({ ...s, pct: this.stageValue(s.id, t), label: this.pctLabel(this.stageRaw(s.id, t)), caption: caption[s.id] }));
@@ -381,26 +386,25 @@ export class ElectionDayPage implements AfterViewInit, OnDestroy {
   });
 
   /** An estimate means something only once enough units are in: at least 20, and 5% of the area */
-  // When the estimate may be shown: the client's rule (Settings → Results), by default 20 units and 5% of them
-  neededForEstimate = computed(() => { const r = this.api.resultRules(); return Math.max(r.estimateMinUnits, Math.ceil(this.t().units * r.estimatePct / 100)); });
-  canEstimate = computed(() => this.t().reported >= this.neededForEstimate());
+  /** Per party: our final, the live count ahead of it, and IReV, on the same scale */
   parties = computed(() => {
     const d = this.data(), t = this.t();
     if (!d) return [];
-    const names = [...new Set([...Object.keys(t.estimate), ...Object.keys(t.confirmed), ...Object.keys(t.counted)])];
-    // Early in the count the hatched part is only agents' counts not confirmed yet; later, the estimate
-    const est = (p: string) => this.canEstimate() ? Math.max(t.estimate[p] ?? 0, t.confirmed[p] ?? 0) : (t.confirmed[p] ?? 0) + (t.counted[p] ?? 0);
-    const max = Math.max(1, ...names.map(est));
-    const total = names.reduce((a, p) => a + est(p), 0) || 1;
-    return names.sort((a, b) => est(b) - est(a)).slice(0, 8).map((p) => ({
-      party: p, colour: partyColour(p, d.parties, d.partyColours), conf: t.confirmed[p] ?? 0, est: est(p),
-      confW: ((t.confirmed[p] ?? 0) / max) * 100, estW: (est(p) / max) * 100, share: Math.round((est(p) / total) * 100),
+    const names = [...new Set([...Object.keys(t.final), ...Object.keys(t.ahead), ...Object.keys(t.irev_votes)])];
+    const ours = (p: string) => (t.final[p] ?? 0) + (t.ahead[p] ?? 0);
+    const max = Math.max(1, ...names.map((p) => Math.max(ours(p), t.irev_votes[p] ?? 0)));
+    const total = names.reduce((a, p) => a + ours(p), 0) || 1;
+    return names.sort((a, b) => ours(b) - ours(a) || (t.irev_votes[b] ?? 0) - (t.irev_votes[a] ?? 0)).slice(0, 8).map((p) => ({
+      party: p, colour: partyColour(p, d.parties, d.partyColours),
+      final: t.final[p] ?? 0, ahead: t.ahead[p] ?? 0, ours: ours(p), irev: t.irev_votes[p] ?? 0,
+      finalW: ((t.final[p] ?? 0) / max) * 100, oursW: (ours(p) / max) * 100, irevW: ((t.irev_votes[p] ?? 0) / max) * 100,
+      share: Math.round((ours(p) / total) * 100),
     }));
   });
 
   cols = computed(() => ({
     checkin: ['Agents in place', 'Agents'], accreditation: ['Turnout', 'Accredited'], count: ['Units counted', 'Leading (estimate)'],
-    ec8a: ['Units confirmed', 'Leading'], irev: ['Units on IReV', 'Differ from our EC8A'],
+    ec8a: ['Units with our final', 'Leading'], irev: ['Units on IReV', 'Differ from our final'],
   } as Record<StageId, [string, string]>)[this.layer() === 'issues' ? 'checkin' : this.stage()].map((x, i) =>
     this.layer() === 'issues' ? ['Open cases', 'Urgent'][i] : x));
 
@@ -420,7 +424,7 @@ export class ElectionDayPage implements AfterViewInit, OnDestroy {
       else if (st === 'accreditation') { pct = this.pct(a.accredited, a.turnout_registered); aText = a.turnout_units ? this.share(a.accredited, a.turnout_registered) : '—'; b = a.accredited ? a.accredited.toLocaleString() : '—'; }
       else if (st === 'irev') { pct = this.pct(a.irev, a.units); aText = this.share(a.irev, a.units); b = a.mismatch ? `${a.mismatch} units` : '—'; }
       else {
-        const done = st === 'count' ? a.quick + a.live + a.ec8a + a.irev : a.ec8a + a.irev;
+        const done = st === 'count' ? a.live + a.ec8a : a.ec8a;
         pct = this.pct(done, a.units); aText = this.share(done, a.units); const l = lead(a); b = l?.p ?? '—'; leadColour = l?.c ?? '';
       }
       return { code: a.code, name: a.name, pct, a: aText, b, leadColour, open: a.open, critical: a.critical };
@@ -560,7 +564,7 @@ export class ElectionDayPage implements AfterViewInit, OnDestroy {
     if (!d || !this.areaMap) return;
     const st = this.stage();
     const reported = (a: DayArea) => st === 'checkin' ? a.checked_in : st === 'accreditation' ? a.turnout_units
-      : st === 'irev' ? a.irev : st === 'ec8a' ? a.ec8a + a.irev : a.reported;
+      : st === 'irev' ? a.irev : st === 'ec8a' ? a.ec8a : a.reported;
     const shown: MapData = this.layer() === 'reporting' ? { ...d, children: d.children.map((a) => ({ ...a, reported: reported(a) })) } : d;
     this.areaMap.render(shown, this.layer(), (a) => { if (d.childLevel !== 'pu') this.open(a.code); });
   }

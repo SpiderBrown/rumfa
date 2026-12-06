@@ -38,6 +38,15 @@ class ConfirmSheetDto {
   @ApiPropertyOptional({ description: 'Item 8: used ballot papers, as written on the sheet' }) @IsOptional() @IsInt() @Min(0) used?: number;
 }
 
+class ResolveDto {
+  @ApiProperty() @IsUUID() electionId: string;
+  @ApiProperty() @Matches(/^\d{2}-\d{2}-\d{2}-\d{3}$/) pu: string;
+  @ApiProperty({ enum: ['agent', 'sheet', 'custom'], description: "Which figures are right: the agent's input, the sheet reading, or figures typed here" })
+  @IsIn(['agent', 'sheet', 'custom']) choice: 'agent' | 'sheet' | 'custom';
+  @ApiPropertyOptional({ description: 'With custom: registered, accredited, rejected, totalValid, votes' }) @IsOptional() @IsObject() figures?: Record<string, unknown>;
+  @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(500) note?: string;
+}
+
 /** Results and IReV are visible to room staff; the election must be one the tenant follows. */
 @ApiTags('Results and IReV')
 @ApiBearerAuth()
@@ -93,12 +102,19 @@ export class ResultsController {
          from public.irev_sheet_results where election_id = $1 and pu_code = $2 order by sheet_version desc limit 1`, [e, pu]);
     const [avail] = await this.db.system(
       `select status, storage_path is not null as stored, sheet_url is not null as linked, irev_updated_at, replaced_count from public.irev_availability where election_id = $1 and pu_code = $2`, [e, pu]);
-    const [ver] = await this.db.system(`select status, diff from public.verifications where tenant_id = $1 and election_id = $2 and pu_code = $3`, [u.tid, e, pu]);
+    const [ver] = await this.db.system(`select status, diff, ocr_diff, review from public.verifications where tenant_id = $1 and election_id = $2 and pu_code = $3`, [u.tid, e, pu]);
+    const [final] = await this.db.system(
+      `select f.registered, f.accredited, f.rejected, f.total_valid, f.votes, f.source, f.choice, f.note, f.updated_at, p.full_name as by
+         from public.final_results f left join public.volunteers p on p.id = f.decided_by
+        where f.tenant_id = $1 and f.election_id = $2 and f.pu_code = $3`, [u.tid, e, pu]);
+    const [live] = await this.db.system(
+      `select counts as votes, invalid, total, status, updated_at from public.live_counts where tenant_id = $1 and election_id = $2 and pu_code = $3`, [u.tid, e, pu]);
     const [check] = await this.db.system(
       `select status, note, case_id from public.irev_unit_checks where tenant_id = $1 and election_id = $2 and pu_code = $3 order by answered_at desc nulls last limit 1`, [u.tid, e, pu]);
     const [place] = await this.db.system(
       `select p.name, w.name as ward, l.name as lga, p.registered_voters from public.polling_units p join public.wards w on w.code = p.ward_code join public.lgas l on l.code = w.lga_code where p.code = $1`, [pu]);
-    return { pu, place: place ?? null, ours: ours ?? null, irev: irev ?? null, availability: avail ?? null, verification: ver ?? null, agentCheck: check ?? null };
+    return { pu, place: place ?? null, ours: ours ?? null, final: final ?? null, live: live ?? null, irev: irev ?? null, availability: avail ?? null,
+      verification: ver ?? null, agentCheck: check ?? null };
   }
 
   @Get('results/tallies')
@@ -208,6 +224,53 @@ export class ResultsController {
     // No ballot list set for this election: all registered parties, alphabetically (INEC's ballot order), when asked
     if (!ballot.length && fallback === 'registered') return (await this.db.system(`select acronym from public.parties order by acronym`)).map((r) => r.acronym);
     return ballot;
+  }
+
+  /**
+   * Results to review: units where the sheet reading of the agent's EC8A photo says something else than the agent
+   * typed. Oldest first. Each with both sets of figures, the fields that differ, and the photo to look at.
+   */
+  @Get('results/review')
+  async toReview(@CurrentUser() u: AuthUser, @Query('election', ParseUUIDPipe) e: string) {
+    await this.election(u, e);
+    return this.db.asUser(u, (q) => q(
+      `select v.pu_code, v.ocr_diff as diff, v.review_since, v.status as irev_status,
+              pu.name as pu_name, w.name as ward_name, l.name as lga_name,
+              (select json_build_object('id', x.id, 'version', x.version, 'registered', x.registered, 'accredited', x.accredited, 'rejected', x.rejected,
+                        'totalValid', x.total_valid, 'votes', x.votes, 'by', p.full_name, 'phone', p.phone, 'submitted_at', x.submitted_at)
+                 from public.result_submissions x left join public.volunteers p on p.id = x.volunteer_id
+                where x.tenant_id = v.tenant_id and x.election_id = v.election_id and x.pu_code = v.pu_code order by x.version desc limit 1) as agent,
+              (select json_build_object('figures', o.figures, 'confidence', o.min_confidence, 'photo', o.submission_id, 'read_at', o.created_at)
+                 from public.ocr_extractions o
+                where o.tenant_id = v.tenant_id and o.election_id = v.election_id and o.pu_code = v.pu_code and o.source = 'agent_photo'
+                order by o.created_at desc limit 1) as sheet
+         from public.verifications v
+         join public.polling_units pu on pu.code = v.pu_code
+         join public.wards w on w.code = pu.ward_code
+         join public.lgas l on l.code = w.lga_code
+        where v.tenant_id = $1 and v.election_id = $2 and v.review = 'needed' and app.in_my_area(v.pu_code)
+        order by v.review_since nulls last, v.pu_code limit 500`, [u.tid, e]));
+  }
+
+  /** Decide a review: those figures become our final result for the unit (the agent's input and the reading stay) */
+  @Post('results/review/resolve') @HttpCode(200) @Roles('supervisor', 'analyst', 'admin', 'operator', 'legal', 'agent', 'coordinator')
+  async resolve(@CurrentUser() u: AuthUser, @Body() d: ResolveDto) {
+    await this.election(u, d.electionId);
+    if (d.choice === 'custom' && !d.figures) throw new BadRequestException('Give the right figures');
+    const figures = await this.db.asUser(u, (q) => callFn(q, 'resolve_result', {
+      p_election: d.electionId, p_pu: d.pu, p_choice: d.choice, p_figures: d.figures ? JSON.stringify(d.figures) : null, p_note: d.note ?? null }));
+    return { pu: d.pu, final: figures };
+  }
+
+  /** Every record that made a unit's final result, newest first (the agent's input, reviews) */
+  @Get('results/final-history')
+  async finalHistory(@CurrentUser() u: AuthUser, @Query('election', ParseUUIDPipe) e: string, @Query('pu') pu: string) {
+    if (!/^\d{2}-\d{2}-\d{2}-\d{3}$/.test(pu ?? '')) throw new BadRequestException('Give a polling unit code');
+    await this.election(u, e);
+    return this.db.asUser(u, (q) => q(
+      `select h.figures, h.source, h.choice, h.note, h.at, p.full_name as by from public.final_result_history h
+         left join public.volunteers p on p.id = h.decided_by
+        where h.tenant_id = $1 and h.election_id = $2 and h.pu_code = $3 order by h.at desc limit 50`, [u.tid, e, pu]));
   }
 
   @Get('irev/review')

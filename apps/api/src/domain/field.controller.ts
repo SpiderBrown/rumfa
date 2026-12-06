@@ -73,6 +73,12 @@ function votesOk(v: Record<string, number>) {
     throw new BadRequestException('Votes must be whole numbers per party code');
   }
 }
+class ResolveMineDto {
+  @ApiProperty({ enum: ['agent', 'sheet'], description: "agent: my figures are right; sheet: the sheet reading is right (to correct, send the result again)" })
+  @IsIn(['agent', 'sheet']) choice: 'agent' | 'sheet';
+  @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(500) note?: string;
+}
+
 /** Files referenced in a report must be ones this tenant uploaded. */
 function ownFile(user: AuthUser, path?: string) {
   if (path && !path.startsWith(`${user.tid}/`)) throw new BadRequestException('Unknown file');
@@ -180,11 +186,32 @@ export class FieldController {
   @Get('results/mine') @Roles('agent')
   async myResult(@CurrentUser() user: AuthUser) {
     const [r] = await this.db.system(
-      `select id, version, source, registered, accredited, rejected, total_valid, votes, submitted_at, processed_at, review_needed, outcome,
+      `select id, election_id, version, source, registered, accredited, rejected, total_valid, votes, submitted_at, processed_at, review_needed, outcome,
               sheet_photo_path is not null as has_photo
          from public.result_submissions where tenant_id = $1 and volunteer_id = $2 and pu_code = $3 order by version desc limit 1`,
       [user.tid, user.mid, user.area]);
-    return r ?? null;
+    if (!r) return null;
+    // The sheet reading of my EC8A photo, when it differs from what I typed, and what was decided (by me or the room)
+    const [v] = await this.db.system(
+      `select v.review, v.ocr_diff as diff,
+              (select o.figures from public.ocr_extractions o where o.tenant_id = v.tenant_id and o.election_id = v.election_id and o.pu_code = v.pu_code
+                  and o.source = 'agent_photo' order by o.created_at desc limit 1) as sheet,
+              f.source as final_source, f.choice as final_choice, f.updated_at as decided_at, f.note,
+              case when f.decided_by = $4 then 'you' when p.role in ('agent', 'volunteer') then 'agent' when p.id is not null then 'room' end as decided_by
+         from public.verifications v
+         left join public.final_results f on f.tenant_id = v.tenant_id and f.election_id = v.election_id and f.pu_code = v.pu_code
+         left join public.volunteers p on p.id = f.decided_by
+        where v.tenant_id = $1 and v.election_id = $2 and v.pu_code = $3 and v.review is not null`,
+      [user.tid, r.election_id, user.area, user.mid]);
+    const { election_id: _e, ...mine } = r;
+    return { ...mine, review: v ?? null };
+  }
+
+  /** The sheet reading of my EC8A differs from what I typed: say which is right (it becomes our final result) */
+  @Post('results/mine/resolve') @HttpCode(200) @Roles('agent')
+  async resolveMine(@CurrentUser() user: AuthUser, @Body() d: ResolveMineDto) {
+    return this.db.asUser(user, async (q) => callFn(q, 'resolve_result', {
+      p_election: await this.live(q, user), p_pu: user.area, p_choice: d.choice, p_figures: null, p_note: d.note ?? null }));
   }
 
   // ---- Full-resolution sheet photos ---------------------------------------------------------------------

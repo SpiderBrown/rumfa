@@ -142,7 +142,7 @@ describe('API endpoints and webhooks (e2e)', () => {
     expect(d.incidents.find((i: any) => i.client_id === oops)).toMatchObject({ is_sos: false, severity: 'low' });
   });
 
-  it('election day figures on the map: check-ins, turnout, confirmed and counted votes, and an estimate', async () => {
+  it('election day figures on the map: check-ins, turnout, our final and live votes, and an estimate', async () => {
     const pu = '19-28-02-005';
     await http.post(api('/quick-tallies')).set(as(AGENT3)).send({ pu: '19-28-02-003', votes: { APC: 40, PDP: 20 }, clientId: uuid() });
     const [ck] = await ds.query(`insert into public.checkins (tenant_id, election_id, volunteer_id, pu_code) select tenant_id, $2, id, area_code from public.volunteers where id = $1 returning id`, [AGENT3, LIVE]);
@@ -150,15 +150,102 @@ describe('API endpoints and webhooks (e2e)', () => {
     const t = d.totals;
     expect(t.units).toBe(d.children.reduce((a: number, c: any) => a + c.units, 0));
     for (const c of d.children) {
-      // A unit counts once: confirmed (EC8A/IReV) or counted (agents' counts), never both
-      expect(Object.keys(c.votes).every((p) => (c.confirmed[p] ?? 0) + (c.counted[p] ?? 0) === c.votes[p])).toBe(true);
+      // A unit counts once in our result: our final, or its live count until the final comes in (IReV is apart)
+      expect(Object.keys(c.votes).every((p) => (c.final[p] ?? 0) + (c.ahead[p] ?? 0) === c.votes[p])).toBe(true);
       expect(c.checked_in).toBeGreaterThanOrEqual(0);
     }
     const party = Object.keys(t.estimate)[0];
-    if (party) expect(t.estimate[party]).toBeGreaterThanOrEqual((t.confirmed[party] ?? 0) + (t.counted[party] ?? 0));
+    if (party) expect(t.estimate[party]).toBeGreaterThanOrEqual((t.final[party] ?? 0) + (t.ahead[party] ?? 0));
     expect(t.checked_in).toBeGreaterThan(0);
     expect(d.children.find((c: any) => c.code === pu)).toBeDefined();
     await ds.query(`delete from public.checkins where id = $1`, [ck.id]); // later tests start without check-ins
+  });
+
+  it('the agent sees the check on their result, is notified, and can settle it themselves', async () => {
+    const pu = '19-28-02-004';
+    const sent = await http.post(api('/results')).set(as(AGENT4)).send({
+      pu, registered: 400, accredited: 230, rejected: 3, totalValid: 220, votes: { APC: 120, PDP: 100 }, clientId: uuid() }).expect(200);
+    try {
+      await ds.query(
+        `insert into public.ocr_extractions (tenant_id, election_id, pu_code, source, submission_id, figures, min_confidence, provider)
+         values ($1, $2, $3, 'agent_photo', $4, $5, 0.96, 'test')`,
+        [T_A, LIVE, pu, sent.body.submission_id, JSON.stringify({ registered: 400, accredited: 230, rejected: 3, totalValid: 220, votes: { APC: 112, PDP: 108 } })]);
+      await ds.query(`select public.svc_verify_unit($1, $2)`, [LIVE, pu]);
+      const mine = (await http.get(api('/results/mine')).set(as(AGENT4)).expect(200)).body;
+      expect(mine.review).toMatchObject({ review: 'needed', diff: ['votes.APC', 'votes.PDP'], sheet: { votes: { APC: 112, PDP: 108 } } });
+      expect(mine.election_id).toBeUndefined();
+      const [push] = await ds.query(`select data from public.outbox where to_volunteer = $1 and template = 'result_review' order by created_at desc limit 1`, [AGENT4]);
+      expect(push.data).toMatchObject({ pu, diff: ['votes.APC', 'votes.PDP'] });
+      // checking again doesn't notify again
+      await ds.query(`select public.svc_verify_unit($1, $2)`, [LIVE, pu]);
+      const [{ n }] = await ds.query(`select count(*)::int as n from public.outbox where to_volunteer = $1 and template = 'result_review'`, [AGENT4]);
+      expect(n).toBe(1);
+      // only "mine" or "the sheet" from the app (to correct, the agent sends the result again)
+      await http.post(api('/results/mine/resolve')).set(as(AGENT4)).send({ choice: 'custom' }).expect(400);
+      await http.post(api('/results/mine/resolve')).set(as(AGENT4)).send({ choice: 'agent' }).expect(200);
+      const [f] = await ds.query(`select source, choice, votes from public.final_results where election_id = $1 and pu_code = $2`, [LIVE, pu]);
+      expect(f).toMatchObject({ source: 'review', choice: 'agent', votes: { APC: 120, PDP: 100 } });
+      const after = (await http.get(api('/results/mine')).set(as(AGENT4)).expect(200)).body;
+      expect(after.review).toMatchObject({ review: 'resolved', final_choice: 'agent', decided_by: 'you' });
+    } finally {
+      await ds.query(`delete from public.outbox where to_volunteer = $1 and template = 'result_review'`, [AGENT4]);
+      await ds.query(`delete from public.ocr_extractions where election_id = $1 and pu_code = $2 and provider = 'test'`, [LIVE, pu]);
+      await ds.query(`delete from public.final_result_history where election_id = $1 and pu_code = $2`, [LIVE, pu]);
+      await ds.query(`delete from public.final_results where election_id = $1 and pu_code = $2`, [LIVE, pu]);
+      await ds.query(`delete from public.verifications where election_id = $1 and pu_code = $2`, [LIVE, pu]);
+      await ds.query(`delete from public.result_submissions where election_id = $1 and pu_code = $2`, [LIVE, pu]);
+    }
+  });
+
+  it('our final: the agent input, a differing sheet reading is flagged, the decision becomes our final, every record kept', async () => {
+    const pu = '19-28-02-004';
+    const sent = await http.post(api('/results')).set(as(AGENT4)).send({
+      pu, registered: 400, accredited: 230, rejected: 3, totalValid: 220, votes: { APC: 120, PDP: 100 }, clientId: uuid() }).expect(200);
+    try {
+      // the agent's input is our final at once
+      const [f1] = await ds.query(`select source, votes from public.final_results where election_id = $1 and pu_code = $2`, [LIVE, pu]);
+      expect(f1).toMatchObject({ source: 'agent', votes: { APC: 120, PDP: 100 } });
+      // the sheet reading says APC 102: the unit needs a review
+      await ds.query(
+        `insert into public.ocr_extractions (tenant_id, election_id, pu_code, source, submission_id, figures, min_confidence, provider)
+         values ($1, $2, $3, 'agent_photo', $4, $5, 0.97, 'test')`,
+        [T_A, LIVE, pu, sent.body.submission_id, JSON.stringify({ registered: 400, accredited: 230, rejected: 3, totalValid: 202, votes: { APC: 102, PDP: 100 } })]);
+      await ds.query(`select public.svc_verify_unit($1, $2)`, [LIVE, pu]);
+      const list = (await http.get(api('/results/review')).set(as(SUP)).query({ election: LIVE }).expect(200)).body;
+      const item = list.find((x: any) => x.pu_code === pu);
+      expect(item.diff).toEqual(expect.arrayContaining(['votes.APC', 'totalValid']));
+      expect(item.agent.votes).toMatchObject({ APC: 120, PDP: 100 });
+      expect(item.sheet.figures.votes).toEqual({ APC: 102, PDP: 100 });
+      // another unit's agent can't decide it
+      await http.post(api('/results/review/resolve')).set(as(AGENT3)).send({ electionId: LIVE, pu, choice: 'sheet' }).expect(400);
+      // the room says the sheet is right: that is our final; the agent's input stays as typed
+      const r = (await http.post(api('/results/review/resolve')).set(as(SUP)).send({ electionId: LIVE, pu, choice: 'sheet', note: 'Photo is clear' }).expect(200)).body;
+      expect(r.final.votes).toEqual({ APC: 102, PDP: 100 });
+      expect((await http.get(api('/results/review')).set(as(SUP)).query({ election: LIVE })).body.some((x: any) => x.pu_code === pu)).toBe(false);
+      const [v] = await ds.query(`select review from public.verifications where election_id = $1 and pu_code = $2`, [LIVE, pu]);
+      expect(v.review).toBe('resolved');
+      const [mine] = await ds.query(`select votes from public.result_submissions where id = $1`, [sent.body.submission_id]);
+      expect(mine.votes).toMatchObject({ APC: 120, PDP: 100 });
+      const hist = (await http.get(api('/results/final-history')).set(as(SUP)).query({ election: LIVE, pu }).expect(200)).body;
+      expect(hist.map((h: any) => `${h.source}:${h.choice ?? ''}`)).toEqual(['review:sheet', 'agent:']);
+      // Election day: the unit is in our result with the decided figures
+      const d = (await http.get(api('/map')).set(as(SUP)).query({ parent: '19-28-02' }).expect(200)).body;
+      expect(d.children.find((c: any) => c.code === pu).final).toMatchObject({ APC: 102 });
+      // a corrected input from the agent later is our final again, and checked against the sheet again
+      await http.post(api('/results')).set(as(AGENT4)).send({
+        pu, registered: 400, accredited: 230, rejected: 3, totalValid: 202, votes: { APC: 102, PDP: 100 }, clientId: uuid() }).expect(200);
+      await ds.query(`select public.svc_verify_unit($1, $2)`, [LIVE, pu]);
+      const [f2] = await ds.query(`select source, votes from public.final_results where election_id = $1 and pu_code = $2`, [LIVE, pu]);
+      expect(f2).toMatchObject({ source: 'agent', votes: { APC: 102, PDP: 100 } });
+      const [v2] = await ds.query(`select review from public.verifications where election_id = $1 and pu_code = $2`, [LIVE, pu]);
+      expect(v2.review).toBeNull();
+    } finally {
+      await ds.query(`delete from public.ocr_extractions where election_id = $1 and pu_code = $2 and provider = 'test'`, [LIVE, pu]);
+      await ds.query(`delete from public.final_result_history where election_id = $1 and pu_code = $2`, [LIVE, pu]);
+      await ds.query(`delete from public.final_results where election_id = $1 and pu_code = $2`, [LIVE, pu]);
+      await ds.query(`delete from public.verifications where election_id = $1 and pu_code = $2`, [LIVE, pu]);
+      await ds.query(`delete from public.result_submissions where election_id = $1 and pu_code = $2`, [LIVE, pu]);
+    }
   });
 
   it('my field team: who needs following up in an area, Done hides them for an hour, and an announcement', async () => {
@@ -335,6 +422,8 @@ describe('API endpoints and webhooks (e2e)', () => {
     // later tests count the results on the map
     await ds.query(`delete from public.verifications where pu_code = $1`, [PU]);
     await ds.query(`delete from public.result_submissions where pu_code = $1`, [PU]);
+    await ds.query(`delete from public.final_result_history where pu_code = $1`, [PU]);   // our final is kept apart from the inputs
+    await ds.query(`delete from public.final_results where pu_code = $1`, [PU]);
   });
 
   it('coded SMS: key required, the agent code picks the client, retries are ignored', async () => {

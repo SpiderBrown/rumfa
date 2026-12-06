@@ -35,6 +35,7 @@ export const routes: Routes = [
       { path: 'callbacks', redirectTo: 'messages?f=requests' },
       { path: 'results', canActivate: [roles('analyst', 'supervisor', 'admin', 'legal', 'operator')], loadComponent: () => import('./pages/results').then((m) => m.ResultsPage) },
       { path: 'irev', canActivate: [roles('analyst', 'supervisor', 'admin')], loadComponent: () => import('./pages/irev').then((m) => m.IrevPage) },
+      { path: 'results/review', canActivate: [roles('analyst', 'supervisor', 'admin', 'legal', 'operator')], loadComponent: () => import('./pages/results-review').then((m) => m.ResultsReviewPage) },
       { path: 'irev/review', canActivate: [roles('analyst', 'supervisor', 'admin', 'legal')], loadComponent: () => import('./pages/irev-review').then((m) => m.IrevReviewPage) },
       { path: 'contacts', loadComponent: () => import('./pages/contacts').then((m) => m.ContactsPage) },
       { path: 'people', loadComponent: () => import('./pages/people').then((m) => m.PeoplePage) },

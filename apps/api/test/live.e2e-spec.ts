@@ -134,7 +134,7 @@ describe('Live updates (e2e)', () => {
                                                   where v.id = $1 and te.purpose = 'live'`, [AGENT3]);
     const got: any[] = [];
     sup.on('summary', (x) => got.push(x));
-    const apc = (d: any) => Number(d?.totals?.counted?.APC ?? 0) + Number(d?.totals?.confirmed?.APC ?? 0);
+    const apc = (d: any) => Number(d?.totals?.ahead?.APC ?? 0) + Number(d?.totals?.final?.APC ?? 0);
     const quick = (d: any) => Number(d?.tallies?.find((x: any) => x.stage === 'quick' && x.party === 'APC')?.votes ?? 0);
     const wait = async (ok: () => boolean) => { for (let i = 0; i < 50 && !ok(); i++) await new Promise((r) => setTimeout(r, 100)); return ok(); };
     try {

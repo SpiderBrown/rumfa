@@ -34,6 +34,7 @@ const NAV: NavGroup[] = [
   ] },
   { title: 'Results data', items: [
     { path: '/irev', icon: 'cloud_download', text: 'IReV data', roles: ['analyst', 'supervisor', 'admin'], exact: true },
+    { path: '/results/review', icon: 'rule', text: 'Results to review', roles: ['analyst', 'supervisor', 'admin', 'legal', 'operator'] },
     { path: '/irev/review', icon: 'fact_check', text: 'Sheet review', roles: ['analyst', 'supervisor', 'admin', 'legal'] },
   ] },
   { title: 'Organisation', items: [

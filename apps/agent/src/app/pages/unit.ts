@@ -15,7 +15,7 @@ import { DayJourney } from '../core/day';
 import { IrevChecks } from '../core/irev-checks';
 import { TASK_TYPES, Tasks, type FieldTask } from '../core/tasks';
 import { LiveCount } from '../core/live-count';
-import { ResultStatus } from '../core/result-status';
+import { ResultStatus, diffLines, type MyResult } from '../core/result-status';
 import { type Stage, UnitFiguresService } from '../core/unit-figures';
 
 const ITEM = Object.fromEntries(UNIT_FIGURE_ITEMS.map((i) => [i.key, i]));
@@ -169,6 +169,24 @@ const ITEM = Object.fromEntries(UNIT_FIGURE_ITEMS.map((i) => [i.key, i]));
                           <ion-icon [name]="!r.processed_at ? 'time-outline' : r.review_needed ? 'alert-circle' : 'checkmark-circle'" />
                           <span>{{ r.processed_at ? r.outcome : t('Saved. Checking it now…') }}</span>
                         </div>
+                        @if (r.review?.review === 'needed') {
+                          <!-- The reading of the EC8A photo differs from what was typed: the agent can settle it here -->
+                          <div class="check">
+                            <b><ion-icon name="alert-circle" /> {{ t('The photo of your sheet shows different figures') }}</b>
+                            <table>
+                              <tr><th></th><th>{{ t('You typed') }}</th><th>{{ t('Sheet shows') }}</th></tr>
+                              @for (d of lines(r); track d.key) { <tr><td>{{ t(d.label) }}</td><td>{{ d.mine ?? '–' }}</td><td>{{ d.sheet ?? '–' }}</td></tr> }
+                            </table>
+                            <span class="hint">{{ t('Look at the signed sheet. Which figures are right?') }}</span>
+                            <div class="two">
+                              <ion-button size="small" (click)="settle('agent')">{{ t('Mine are right') }}</ion-button>
+                              <ion-button size="small" fill="outline" (click)="settle('sheet')">{{ t('The sheet is right') }}</ion-button>
+                            </div>
+                            <ion-button size="small" fill="clear" routerLink="/result">{{ t('Neither: correct my figures') }}</ion-button>
+                          </div>
+                        } @else if (r.review?.review === 'resolved') {
+                          <div class="outcome"><ion-icon name="checkmark-circle" /><span>{{ settledText(r) }}</span></div>
+                        }
                       }
                       <ion-button expand="block" [fill]="resultSent() ? 'outline' : 'solid'" routerLink="/result">
                         <ion-icon slot="start" name="document-text" />{{ resultSent() ? t('Correct the result') : t('Fill in the result sheet') }}</ion-button>
@@ -278,6 +296,10 @@ const ITEM = Object.fromEntries(UNIT_FIGURE_ITEMS.map((i) => [i.key, i]));
     .warn { color: #b45309; font-size: 14px; margin: 6px 0; } .hint { color: var(--ion-color-medium); font-size: 13px; margin: 0 0 6px; }
     .outcome { display: flex; gap: 8px; align-items: flex-start; margin: 6px 0 8px; padding: 8px 10px; border-radius: 12px; background: #ecfdf3; color: #14532d; font-size: 13.5px; }
     .outcome ion-icon { font-size: 18px; flex: none; margin-top: 1px; }
+    .check { margin: 6px 0 8px; padding: 10px 12px; border-radius: 12px; background: #fff7ed; color: #7c2d12; font-size: 13.5px; display: flex; flex-direction: column; gap: 6px; }
+    .check b { display: flex; gap: 6px; align-items: center; } .check table { border-collapse: collapse; width: 100%; }
+    .check th { font-size: 12px; font-weight: 600; text-align: left; color: #9a3412; } .check td, .check th { padding: 3px 6px; border-bottom: 1px solid #fed7aa; }
+    .check td:nth-child(n+2) { font-weight: 800; } .check .two { display: flex; gap: 6px; flex-wrap: wrap; } .check .hint { font-size: 12.5px; }
     .outcome.review { background: #fff7ed; color: #7c2d12; } .outcome.wait { background: #f1f5f9; color: var(--r-ink-2); }
     .acc-now { display: flex; align-items: baseline; gap: 8px; margin: 6px 0 8px; } .acc-now b { font-size: 30px; } .acc-now span { color: var(--r-muted); font-size: 13px; }
     .center { text-align: center; }
@@ -314,6 +336,22 @@ export default class UnitPage {
   taskIcon(k: FieldTask) { return (TASK_TYPES[k.task_type] ?? TASK_TYPES.go_there).icon; }
   openTask(id: string) { void this.router.navigate(['/task', id]); }
   resultStatus = inject(ResultStatus);
+  lines = diffLines;
+  /** The agent settles a check: their figures, or the sheet reading's, become our final result */
+  async settle(choice: 'agent' | 'sheet') {
+    const ok = await this.ui.confirm(choice === 'agent' ? 'Keep your figures?' : 'Use the figures on the sheet?',
+      choice === 'agent' ? 'Your figures become the final result for your unit. The situation room can still see both.'
+        : 'The figures read from the sheet photo become the final result for your unit.', 'Yes', 'Cancel');
+    if (!ok) return;
+    try { await this.resultStatus.resolve(choice); await this.ui.toast('Saved as the final result'); }
+    catch (e) { await this.ui.error(e); }
+  }
+  settledText(r: MyResult) {
+    const who = r.review?.decided_by === 'you' ? this.t('You') : r.review?.decided_by === 'room' ? this.t('The situation room') : this.t('Your team');
+    const what = r.review?.final_choice === 'sheet' ? this.t('kept the sheet figures') : r.review?.final_choice === 'custom' ? this.t('entered the checked figures')
+      : this.t('kept your figures');
+    return `${who} ${what}.`;
+  }
   constructor() { this.tasks.start(); if (this.api.isAgent()) { void this.lc.open(); this.irev.watch(() => this.resultSent()); this.resultStatus.start(); } }
 
   /** The Report button shrinks to an icon while scrolling down, so it never covers what the agent is reading */

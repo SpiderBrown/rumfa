@@ -12,6 +12,13 @@ interface OutboxRow {
   to_phone: string | null; template: string; data: Record<string, any>; attempts: number;
 }
 
+/** ['votes.APC', 'totalValid'] → "APC votes, total valid" (what differs between the agent's figures and the sheet) */
+const FIELD_NAME: Record<string, string> = { registered: 'registered', accredited: 'accredited', rejected: 'rejected', totalValid: 'total valid' };
+function fieldNames(diff: unknown): string {
+  const list = Array.isArray(diff) ? diff.map(String) : [];
+  const names = list.map((f) => f.startsWith('votes.') ? `${f.slice(6)} votes` : FIELD_NAME[f] ?? f);
+  return names.length ? names.slice(0, 4).join(', ') + (names.length > 4 ? '…' : '') : 'some figures';
+}
 const REASON: Record<string, string> = { form: 'question about a form', unit: 'problem at the unit', app: 'app problem', other: 'other' };
 
 export const DEFAULT_BRAND = 'Rumfa';
@@ -41,6 +48,7 @@ export function render(t: string, d: Record<string, any>, brand = DEFAULT_BRAND)
     case 'full_photo_request': return { title: 'Your sheet photo is needed', body: 'The situation room needs the full photo of your result sheet. Open the app on Wi-Fi or data to send it.' };
     case 'activation_code': return { title: b, body: d.text ?? '' };
     case 'result_processed': return { title: d.review ? 'Your result needs a check' : 'Your result is in', body: d.outcome ?? '' };
+    case 'result_review': return { title: 'Check your result', body: `The photo of your EC8A sheet shows different figures (${fieldNames(d.diff)}). Open the app and say which is right.` };
     case 'irev_check': return { title: d.replaced ? 'IReV sheet replaced' : 'Your result is on IReV', body: `${d.replaced ? 'INEC changed the sheet for' : 'INEC uploaded the sheet for'} your polling unit. Check it against the sheet you signed.` };
     case 'app_call': return { title: 'Incoming call', body: `${d.name || 'Someone'} is calling you in the app. Open it to answer.` };
     case 'live_view_request': return { title: 'Live view request', body: 'The situation room asks to see your unit. Open the app to accept.' };

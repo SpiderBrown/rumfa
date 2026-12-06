@@ -81,6 +81,7 @@ export class App {
       if (d.template === 'app_call' && d.call_id) void this.calls.incoming(d.call_id);
       else if (d.template === 'live_view_request') void this.router.navigate(['/live', d.request_id]);
       else if (d.template === 'callback_request') void this.router.navigateByUrl('/tabs/chats');
+      else if (d.template === 'announcement') void this.router.navigateByUrl('/announcements');
       else if (d.template === 'field_task' && d.task_id) void this.router.navigate(['/task', d.task_id]);
       else if (d.template === 'irev_check') void this.router.navigateByUrl('/irev-check');
       else if (d.template === 'result_processed' || d.template === 'result_review') void this.router.navigateByUrl('/tabs/today');

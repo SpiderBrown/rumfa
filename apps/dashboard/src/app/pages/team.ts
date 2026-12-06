@@ -3,6 +3,7 @@ import { FormsModule } from '@angular/forms';
 import { MatButtonModule } from '@angular/material/button';
 import { MatIconModule } from '@angular/material/icon';
 import { MatTooltipModule } from '@angular/material/tooltip';
+import { DatePipe } from '@angular/common';
 import { Api } from '../core/api';
 import { Calls } from '../core/calls';
 import { GroupCall, type GroupPerson } from '../core/group-call';
@@ -37,7 +38,7 @@ const CHILD_NAME: Record<string, string> = { state: 'States', lga: 'LGAs', ward:
  */
 @Component({
   selector: 'app-team',
-  imports: [FormsModule, MatButtonModule, MatIconModule, MatTooltipModule, AgoPipe],
+  imports: [DatePipe, FormsModule, MatButtonModule, MatIconModule, MatTooltipModule, AgoPipe],
   template: `
   <div class="page">
     <header class="head">
@@ -71,10 +72,31 @@ const CHILD_NAME: Record<string, string> = { state: 'States', lga: 'LGAs', ward:
           <textarea rows="3" maxlength="480" [(ngModel)]="text" placeholder="e.g. Polls close at 2:30. Send your turnout figure now, then stay at your unit for the count."></textarea>
           <span class="muted sm">{{ text.length }}/480 · signed with your name</span></label>
         <div class="a-foot">
-          <span class="muted sm">Arrives in the app with a sound, and in the area's chat.@if (api.smsAnnouncements()) { People not seen in the app for a while also get it by SMS. }</span>
+          <span class="muted sm">Arrives in each person's Announcements (the megaphone in their app) with a notification.@if (api.smsAnnouncements()) { People not seen in the app for a while also get it by SMS. }</span>
           <button mat-flat-button (click)="send()" [disabled]="text.trim().length < 2 || sending()">Send to {{ audienceCount() }}</button>
         </div>
         @if (sentNote(); as n) { <p class="sent"><mat-icon>check_circle</mat-icon>{{ n }}</p> }
+        <!-- What was sent lately, and who has seen it: those who haven't can be called -->
+        @if (sentList().length) {
+          <div class="sentlist">
+            <h3>Recent announcements</h3>
+            @for (x of sentList(); track x.id) {
+              <div class="sx">
+                <div class="sx-main"><span class="sx-body">@if (x.kind === 'voice') { 🎤 }{{ x.body }}</span>
+                  <span class="muted xs">{{ x.created_at | date: 'd MMM, HH:mm' }} · {{ x.sender }} · to {{ x.area_code }}</span></div>
+                <button class="seen" (click)="toggleUnseen(x.id)" [attr.aria-expanded]="openUnseen() === x.id"
+                  [matTooltip]="x.seen < x.sent ? 'Show who has not seen it' : 'Everyone has seen it'">
+                  <b>{{ x.seen }}</b>/{{ x.sent }} seen</button>
+              </div>
+              @if (openUnseen() === x.id) {
+                <div class="unseen">
+                  @for (p of unseen(); track p.id) { <span>{{ p.full_name }} · {{ p.role }} · {{ p.area_code }}@if (p.phone) { · <a [href]="'tel:' + p.phone">{{ p.phone }}</a> }</span> }
+                  @empty { <span class="muted">Everyone has seen it.</span> }
+                </div>
+              }
+            }
+          </div>
+        }
       </section>
     }
 
@@ -240,6 +262,11 @@ const CHILD_NAME: Record<string, string> = { state: 'States', lga: 'LGAs', ward:
     textarea { font: inherit; font-size: 15px; font-weight: 400; padding: 10px 12px; border: 1px solid #c9d1dc; border-radius: 10px; resize: vertical; }
     textarea:focus { outline: 2px solid var(--r-accent); outline-offset: 0; border-color: transparent; }
     .sent { display: flex; align-items: center; gap: 8px; background: #eaf5f3; color: var(--r-accent-strong); font-weight: 600; border-radius: 10px; padding: 10px 12px; }
+    .sentlist { margin-top: 14px; border-top: 1px solid var(--r-line); padding-top: 10px; } .sentlist h3 { margin: 0 0 6px; font-size: 14px; }
+    .sx { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 7px 0; border-bottom: 1px solid var(--r-line); }
+    .sx-main { display: flex; flex-direction: column; min-width: 0; } .sx-body { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; }
+    .seen { flex: none; border: 1px solid var(--r-line); background: #fff; border-radius: 999px; padding: 4px 10px; font: inherit; font-size: 13px; cursor: pointer; }
+    .unseen { display: flex; flex-direction: column; gap: 3px; padding: 6px 0 8px 10px; font-size: 13px; }
 
     .needs { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; }
     .need { display: flex; flex-direction: column; gap: 3px; text-align: left; font: inherit; color: var(--r-ink); cursor: pointer;
@@ -319,6 +346,17 @@ export class TeamPage implements OnDestroy {
   audience = signal<'all' | 'list' | 'coordinators'>('all');
   sending = signal(false);
   sentNote = signal<string | null>(null);
+  /** Announcements sent lately (mine; supervisors and admins: all), with seen counts */
+  sentList = signal<{ id: string; kind: string; body: string; area_code: string; created_at: string; sender: string | null; sent: number; seen: number }[]>([]);
+  openUnseen = signal<string | null>(null);
+  unseen = signal<{ id: string; full_name: string; phone: string | null; role: string; area_code: string }[]>([]);
+  async loadSent() { const r = await this.api.get<any[]>('/announcements/sent').catch(() => null); if (r) this.sentList.set(r); }
+  async toggleUnseen(id: string) {
+    if (this.openUnseen() === id) { this.openUnseen.set(null); return; }
+    this.unseen.set([]); this.openUnseen.set(id);
+    const r = await this.api.get<any[]>(`/announcements/${id}/unseen`).catch(() => null);
+    if (r) this.unseen.set(r);
+  }
   text = '';
   private stopLive: () => void;
   private timer = setInterval(() => void this.load(), 60_000);
@@ -491,17 +529,18 @@ export class TeamPage implements OnDestroy {
     return t === 'in the app' || t === 'on the phone' ? 'in' : t.includes('ringing') ? 'ring' : t === 'left' ? '' : 'miss';
   }
 
-  openAnnounce() { this.announcing.set(true); this.sentNote.set(null); }
+  openAnnounce() { this.announcing.set(true); this.sentNote.set(null); void this.loadSent(); }
   async send() {
     const a = this.audience(), area = this.stack().at(-1)?.code ?? this.t()?.area;
     if (!area) return;
     this.sending.set(true);
     const ids = a === 'list' ? this.rows().filter((p) => p.needs.length).map((p) => p.id) : undefined;
-    const r = await this.ui.run(() => this.api.post<{ sent: number; sms: number; chat: boolean }>('/team/announce', { area, audience: a, ids, text: this.text.trim() }));
+    const r = await this.ui.run(() => this.api.post<{ sent: number; sms: number }>('/team/announce', { area, audience: a, ids, text: this.text.trim() }));
     this.sending.set(false);
     if (r) {
-      this.sentNote.set(`Sent to ${r.sent} ${r.sent === 1 ? 'person' : 'people'} in the app` + (r.sms ? `, ${r.sms} also by SMS` : '') + (r.chat ? ', and posted in the area chat.' : '.'));
+      this.sentNote.set(`Sent to ${r.sent} ${r.sent === 1 ? 'person' : 'people'}: in their Announcements, with a notification` + (r.sms ? `, ${r.sms} also by SMS.` : '.'));
       this.text = '';
+      void this.loadSent();
     }
   }
 }

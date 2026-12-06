@@ -81,7 +81,15 @@ export class MediaController {
           if (!['voice_ops', 'admin'].includes(u.role)) throw new ForbiddenException();
           return { bucket: 'voice-recordings' as Bucket, path: (await one(`select storage_path p from public.voice_recordings where id = $1 and tenant_id = $2`, [b.id, u.tid]))?.p };
         }
-        case 'announcement': return { bucket: 'voice-notes' as Bucket, path: (await this.db.system(`select audio_path p from public.voice_announcements where id = $1 and tenant_id = $2`, [b.id, u.tid]))[0]?.p };
+        case 'announcement': {
+          // From the announcements inbox: the people it went to, its sender, room staff; else a voice message by its own id
+          const [a] = await this.db.system(
+            `select a.media_path p from public.announcements a where a.id = $1 and a.tenant_id = $2
+                and (a.sender_id = $3 or $4 or exists (select 1 from public.announcement_recipients r where r.announcement_id = a.id and r.volunteer_id = $3))`,
+            [b.id, u.tid, u.mid, ROOM.includes(u.role)]);
+          if (a) return { bucket: 'voice-notes' as Bucket, path: a.p };
+          return { bucket: 'voice-notes' as Bucket, path: (await this.db.system(`select audio_path p from public.voice_announcements where id = $1 and tenant_id = $2`, [b.id, u.tid]))[0]?.p };
+        }
         case 'live': return { bucket: 'live-clips' as Bucket, path: (await one(`select media_path p from public.live_view_requests where id = $1`, [b.id]))?.p };
         case 'irev': {
           // The room, or an agent looking at their own unit's sheet (to check it against theirs)

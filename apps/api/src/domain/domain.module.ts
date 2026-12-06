@@ -3,6 +3,7 @@ import { MessageAlerts } from './message-alerts';
 import { SearchController } from './search.controller';
 import { GeotagsController } from './geotags.controller';
 import { AnnouncementsController } from './announcements.controller';
+import { AnnouncementsInbox, AnnouncementsInboxController } from './announcements-inbox';
 import { AppCallsService } from './app-calls.service';
 import { ShiftsController, TopupsController, VoiceController } from './admin.controller';
 import { CallbacksController } from './callbacks.controller';
@@ -28,11 +29,11 @@ import { SettingsController } from './settings.controller';
 import { WebhooksController } from '../webhooks/webhooks.controller';
 
 @Module({
-  controllers: [AnnouncementsController, SearchController, GeotagsController, 
+  controllers: [AnnouncementsInboxController, AnnouncementsController, SearchController, GeotagsController, 
     ContextController, PeopleController, CasesController, FieldController, ResultsController, CallbacksController,
     ContactsController, MessagesController, ChatToolsController, RuntimeController, ShiftsController, TopupsController, VoiceController, MediaController,
     LiveViewController, CallsController, SettingsController, MapController, TeamController, TasksController, LiveCountsController, CheckinsController, UnitFiguresController, WebhooksController,
   ],
-  providers: [AppCallsService, MessageAlerts],
+  providers: [AppCallsService, MessageAlerts, AnnouncementsInbox],
 })
 export class DomainModule {}

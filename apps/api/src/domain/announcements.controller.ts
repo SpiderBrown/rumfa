@@ -6,7 +6,7 @@ import type { AuthUser } from '../auth/auth.types';
 import { Db } from '../database/db.service';
 import { ProvidersService } from '../common/providers.service';
 import { AppCallsService, GROUP_CALLERS } from './app-calls.service';
-import { MessageAlerts } from './message-alerts';
+import { AnnouncementsInbox } from './announcements-inbox';
 
 /** How many people one voice message can go to */
 export const ANNOUNCE_MAX = 3000;
@@ -33,7 +33,7 @@ class AnnounceDto extends AudienceDto {
 @Roles(...GROUP_CALLERS)
 export class AnnouncementsController {
   constructor(private readonly db: Db, private readonly appCalls: AppCallsService, private readonly providers: ProvidersService,
-              private readonly alerts: MessageAlerts) {}
+              private readonly inbox: AnnouncementsInbox) {}
 
   @Post('preview') @HttpCode(200)
   @ApiOperation({ summary: 'Who a voice message to these roles in this area would call' })
@@ -62,38 +62,12 @@ export class AnnouncementsController {
         [m.id, u.tid, a.people.map((p) => p.id)]);
       return { id: m.id as string, people: a.people.length, canCall };
     });
-    // In the app: a voice note in each listener's own team chat (an agent's ward team, a coordinator's team above
-    // them), so it arrives where they look, with a notification. One message per team, whoever is in it.
-    const title = `${d.title?.trim() || 'Voice message'}${d.durationS ? ` (${d.durationS}s)` : ''}`;
-    const posted = await this.db.systemTx(async (q) => {
-      const teams = await q<{ kind: string; code: string }>(
-        `select distinct t.kind, t.code from public.volunteers v cross join lateral app.member_team(v.role, v.level, v.area_code, v.tenant_id) t
-          where v.id = any($1) and t.kind is not null`, [a.people.map((p) => p.id)]);
-      if (!teams.length) return [];
-      await q(`insert into public.channels (tenant_id, kind, area_code, name)
-               select $1, k, c, initcap(k) || ' ' || c from unnest($2::text[], $3::text[]) x(k, c)
-               on conflict (tenant_id, kind, area_code) do nothing`, [u.tid, teams.map((t) => t.kind), teams.map((t) => t.code)]);
-      return q<{ id: string; channel_id: string }>(
-        `insert into public.messages (tenant_id, channel_id, sender_id, kind, body, media_path)
-         select $1, c.id, $2, 'voice', $3, $4 from public.channels c join unnest($5::text[], $6::text[]) x(k, code) on c.kind = x.k and c.area_code = x.code
-          where c.tenant_id = $1 returning id, channel_id`,
-        [u.tid, u.mid, title, d.audioPath, teams.map((t) => t.kind), teams.map((t) => t.code)]);
-    });
-    // A notification to each listener (not to everyone else in those teams)
-    if (posted.length) {
-      const [me] = await this.db.system(`select full_name from public.volunteers where id = $1`, [u.mid]);
-      await this.db.system(
-        `insert into public.outbox (tenant_id, channel, to_volunteer, template, data)
-         select $1, 'push', v.id, 'new_message', jsonb_build_object('channel_id', c.id, 'message_id', m.id, 'sender', $3::text, 'text', $4::text, 'kind', c.kind)
-           from public.volunteers v cross join lateral app.member_team(v.role, v.level, v.area_code, v.tenant_id) t
-           join public.channels c on c.tenant_id = v.tenant_id and c.kind = t.kind and c.area_code = t.code
-           join unnest($5::uuid[], $6::uuid[]) m(id, ch) on m.ch = c.id
-          where v.id = any($2)`,
-        [u.tid, a.people.map((p) => p.id), me?.full_name ?? 'Your coordinator', `🎤 ${title}`.slice(0, 140),
-          posted.map((m) => m.id), posted.map((m) => m.channel_id)]).catch(() => undefined);
-    }
-    const inApp = posted.length > 0;
-    return { ...r, inApp };
+    // In the app: in each listener's announcements inbox (any level, not a chat group they may not be in), with a
+    // notification; the phone calls above, when voice is set up
+    const title = d.title?.trim() || 'Voice message';
+    await this.inbox.deliver(u, { kind: 'voice', body: title, mediaPath: d.audioPath, durationS: d.durationS ?? null, area: d.area,
+      voiceAnnouncementId: r.id, to: a.people.map((p) => p.id) });
+    return { ...r, inApp: true };
   }
 
   /** Recent voice messages (mine; supervisors and admins see all) with how many have heard it */

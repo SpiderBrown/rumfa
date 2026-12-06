@@ -2,6 +2,7 @@ import { Component, OnDestroy, computed, inject, input, signal } from '@angular/
 import { Router } from '@angular/router';
 import { IonBackButton, IonButtons, IonHeader, IonIcon, IonTitle, IonToolbar } from '@ionic/angular';
 import { Api } from './api';
+import { Announcements } from './announcements';
 import { Badges } from './badges';
 import { I18n } from './i18n';
 import { Outbox } from './outbox';
@@ -32,6 +33,12 @@ const HOLD_MS = 1500;
         } @else if (!back()) {
           <span class="online"><ion-icon name="wifi" /> {{ t('Online') }}</span>
         }
+        @if (!back()) {
+          <!-- Announcements from coordinators and the situation room: one way, with an unread count -->
+          <button class="ann" (click)="openAnnouncements()" [attr.aria-label]="t('Announcements') + (ann.unread() ? ', ' + ann.unread() + ' ' + t('new') : '')">
+            <ion-icon name="megaphone" />@if (ann.unread()) { <span class="dot">{{ ann.unread() > 9 ? '9+' : ann.unread() }}</span> }
+          </button>
+        }
         @if (sos()) {
           <button class="sos" [class.holding]="holding()" (pointerdown)="start($event)" (pointerup)="cancel(true)" (pointerleave)="cancel(false)"
             (pointercancel)="cancel(false)" (contextmenu)="$event.preventDefault()" [attr.aria-label]="t('Hold for SOS')">
@@ -58,6 +65,10 @@ const HOLD_MS = 1500;
     .ring { position: absolute; inset: -5px -2px; width: calc(100% + 4px); height: calc(100% + 10px); pointer-events: none; }
     .ring circle { fill: none; stroke: var(--r-urgent); stroke-width: 3; stroke-dasharray: 101; transform: rotate(-90deg); transform-origin: center; transition: stroke-dashoffset .05s linear; }
     .sos span { position: relative; }
+    .ann { position: relative; width: 40px; height: 40px; margin-right: 6px; border: 0; border-radius: 50%; background: #e8eefb; color: #1f4e8c;
+      display: grid; place-items: center; } .ann ion-icon { font-size: 22px; }
+    .ann .dot { position: absolute; top: -3px; right: -3px; min-width: 18px; height: 18px; padding: 0 4px; border-radius: 9px; background: var(--r-urgent);
+      color: #fff; font-size: 11px; font-weight: 800; display: grid; place-items: center; box-shadow: 0 0 0 2px #f3f4f6; }
   `,
 })
 export class AppBar implements OnDestroy {
@@ -68,11 +79,16 @@ export class AppBar implements OnDestroy {
   sos = input(true);
   outbox = inject(Outbox);
   badges = inject(Badges);
+  ann = inject(Announcements);
   private api = inject(Api);
   private router = inject(Router);
   private ui = inject(Ui);
   private sheet = inject(OutboxSheet);
   t = inject(I18n).t;
+
+  /** The unread count starts with the first top bar shown */
+  private startAnn = this.ann.start();
+  openAnnouncements() { void this.router.navigateByUrl('/announcements'); }
 
   holding = signal(false);
   private progress = signal(0);

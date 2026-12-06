@@ -187,6 +187,9 @@ export class LiveGateway implements OnGatewayConnection, OnApplicationBootstrap,
       case 'field_tasks':
         if (e.assignee_id) to.add(rooms.member(e.assignee_id));
         break;
+      case 'announcements':
+        for (const m of (e.recipients as string[] | undefined) ?? []) to.add(rooms.member(m));
+        break;
       case 'result_processed':
         if (e.volunteer_id) to.add(rooms.member(e.volunteer_id));
         break;

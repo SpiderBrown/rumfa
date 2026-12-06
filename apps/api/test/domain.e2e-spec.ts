@@ -265,12 +265,14 @@ describe('API endpoints and webhooks (e2e)', () => {
     // Only within your own area
     await http.get(api('/team')).set(as(WARD)).query({ area: '20' }).expect(403);
     await http.post(api('/team/follow-ups')).set(as('adminB')).send({ volunteerId: AGENT4, need: 'notin' }).expect(403);
-    // Announcement: in the app for everyone picked, by SMS for those not seen in the app lately
+    // Announcement: in the announcements inbox of everyone picked, with a notification (SMS only if the client turns it on)
     const r = (await http.post(api('/team/announce')).set(as(SUP)).send({ area: '19-28-02', audience: 'list', ids: [AGENT3, AGENT4], text: 'Test announcement: send turnout now' }).expect(200)).body;
-    expect(r.sent).toBe(2);
-    const out = await ds.query(`select channel, count(*)::int n from public.outbox where data->>'text' like '%Test announcement%' group by 1 order by 1`);
-    expect(out.find((o: any) => o.channel === 'push').n).toBe(2);
+    expect(r).toMatchObject({ sent: 2, sms: 0 });
+    const out = await ds.query(`select channel, template, count(*)::int n from public.outbox where data->>'text' like '%Test announcement%' group by 1, 2 order by 1`);
+    expect(out).toEqual([{ channel: 'push', template: 'announcement', n: 2 }]);
+    expect(await ds.query(`select 1 from public.messages where body like '%Test announcement%'`)).toEqual([]);   // not in a chat group
     await ds.query(`delete from public.outbox where data->>'text' like '%Test announcement%'`); // the worker tests count the outbox
+    await ds.query(`delete from public.announcements where body like 'Test announcement%'`);
     await http.post(api('/team/announce')).set(as(SUP)).send({ area: '19-28-02', audience: 'list', text: 'x y' }).expect(400);
   });
 
@@ -1282,30 +1284,50 @@ describe('API endpoints and webhooks (e2e)', () => {
     await ds.query(`update public.cases set status = 'closed', closed_at = now() where id = $1`, [caseId]);
     await ds.query(`delete from public.irev_availability where election_id = $1 and pu_code = $2`, [LIVE, PU]);
   });
+  it('announcements inbox: a state-wide announcement reaches every agent at their unit, with who sent it; seen by; no one else sees it', async () => {
+    // A supervisor of Kano (19) to everyone in the state: an agent at a polling unit gets it (not only the state chat's members)
+    const sent = (await http.post(api('/team/announce')).set(as(SUP)).send({ area: '19', audience: 'all', text: 'Polls close at 2:30 pm. Stay at your unit.' }).expect(200)).body;
+    expect(sent.sent).toBeGreaterThanOrEqual(2);
+    const mine = (await http.get(api('/announcements/inbox')).set(as(AGENT4)).expect(200)).body;
+    const item = mine.items.find((x: any) => x.id === sent.id);
+    expect(item).toMatchObject({ kind: 'text', body: 'Polls close at 2:30 pm. Stay at your unit.', sender: 'Supervisor Kano', sender_role: 'supervisor', seen_at: null });
+    expect(mine.unread).toBeGreaterThanOrEqual(1);
+    // The sender sees who it went to and who has seen it
+    let stats = (await http.get(api('/announcements/sent')).set(as(SUP)).expect(200)).body.find((x: any) => x.id === sent.id);
+    expect(stats).toMatchObject({ sent: sent.sent, seen: 0 });
+    // The agent opens the inbox: seen
+    expect((await http.post(api('/announcements/inbox/seen')).query({ ids: sent.id }).set(as(AGENT4)).expect(200)).body.unread).toBe(mine.unread - 1);
+    stats = (await http.get(api('/announcements/sent')).set(as(SUP)).expect(200)).body.find((x: any) => x.id === sent.id);
+    expect(stats.seen).toBe(1);
+    const unseen = (await http.get(api(`/announcements/${sent.id}/unseen`)).set(as(SUP)).expect(200)).body;
+    expect(unseen.some((p: any) => p.id === AGENT4)).toBe(false);
+    expect(unseen.some((p: any) => p.id === AGENT3)).toBe(true);
+    // Another client's people never see it; an agent can't see who has seen it
+    expect((await http.get(api('/announcements/inbox')).set(as('adminB')).expect(200)).body.items.some((x: any) => x.id === sent.id)).toBe(false);
+    await http.get(api(`/announcements/${sent.id}/unseen`)).set(as(AGENT3)).expect(404);
+    await ds.query(`delete from public.outbox where template = 'announcement'`);
+    await ds.query(`delete from public.announcements where id = $1`, [sent.id]);
+  });
+
   it('voice messages: recorded once, every agent chosen gets a call that plays it; missed calls are tried again', async () => {
     const pre = (await http.post(api('/announcements/voice/preview')).set(as(SUP)).send({ area: '19-28-02', roles: ['agent'] }).expect(200)).body;
     expect(pre.count).toBe(2);
     await http.post(api('/announcements/voice/preview')).set(as(AGENT3)).send({ area: '19-28-02', roles: ['agent'] }).expect(403);
     await http.post(api('/announcements/voice')).set(as(SUP)).send({ area: '19-28-02', roles: ['agent'], audioPath: 'elsewhere/x.wav' }).expect(400);
     const up = (await http.post(api('/media/upload-url')).set(as(SUP)).send({ kind: 'announcement', ext: 'wav' }).expect((r) => expect(r.status).toBeLessThan(300))).body;
-    // Without Africa's Talking voice: it arrives in the app only (a voice note in the ward chat), nothing left "sending"
+    // Without Africa's Talking voice: it arrives in the app only (each agent's announcements inbox), nothing left "sending"
     const inApp = (await http.post(api('/announcements/voice')).set(as(SUP)).send({ area: '19-28-02', roles: ['agent'], audioPath: up.path, durationS: 12, title: 'Check in now' }).expect(200)).body;
     expect(inApp).toMatchObject({ people: 2, canCall: false, inApp: true });
-    const [note] = await ds.query(`select m.id, m.kind, m.body, c.area_code from public.messages m join public.channels c on c.id = m.channel_id
-      where m.media_path = $1`, [up.path]);
-    expect(note).toMatchObject({ kind: 'voice', body: 'Check in now (12s)', area_code: '19-28-02' });
+    expect(await ds.query(`select 1 from public.messages where media_path = $1`, [up.path])).toEqual([]);   // not in a chat group
     expect((await ds.query(`select status from public.voice_announcements where id = $1`, [inApp.id]))[0].status).toBe('done');
     expect(await ds.query(`select 1 from public.voice_announcement_calls where announcement_id = $1`, [inApp.id])).toEqual([]);
-    // An agent in the ward plays it from the chat
-    await http.post(api('/media/view-url')).set(as(AGENT3)).send({ kind: 'message', id: note.id }).expect((r) => expect(r.status).toBeLessThan(300));
-    await ds.query(`delete from public.messages where id = $1`, [note.id]);
-    // To the ward coordinators of an LGA: into the LGA team they are in (not the agents' ward chat)
-    const toCoords = (await http.post(api('/announcements/voice')).set(as(SUP)).send({ area: '19-28', roles: ['coordinator'], audioPath: up.path, title: 'Briefing' }).expect(200)).body;
-    expect(toCoords.inApp).toBe(true);
-    const notes = await ds.query(`select c.kind, c.area_code from public.messages m join public.channels c on c.id = m.channel_id where m.media_path = $1 order by c.kind`, [up.path]);
-    expect(notes).toEqual([{ kind: 'lga', area_code: '19-28' }, { kind: 'state', area_code: '19' }]);
-    await ds.query(`delete from public.messages where media_path = $1`, [up.path]);
-    await ds.query(`delete from public.outbox where template = 'new_message'`);
+    // An agent in the ward plays it from their inbox
+    const box = (await http.get(api('/announcements/inbox')).set(as(AGENT3)).expect(200)).body;
+    const note = box.items.find((x: any) => x.body === 'Check in now');
+    expect(note).toMatchObject({ kind: 'voice', duration_s: 12, sender: 'Supervisor Kano', seen_at: null });
+    await http.post(api('/media/view-url')).set(as(AGENT3)).send({ kind: 'announcement', id: note.id }).expect((r) => expect(r.status).toBeLessThan(300));
+    await ds.query(`delete from public.announcements where media_path = $1`, [up.path]);
+    await ds.query(`delete from public.outbox where template = 'announcement'`);
 
     // With voice set up, everyone chosen also gets a phone call that plays it
     const voice = jest.spyOn(app.get(ProvidersService), 'atVoiceReady').mockReturnValue(true);

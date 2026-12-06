@@ -11,6 +11,7 @@ import { elections } from '../common/fn';
 import { tenantSettings } from '../common/tenant-settings';
 import { rulesOf } from '../common/rules';
 import { ROOM } from './roles';
+import { AnnouncementsInbox } from './announcements-inbox';
 import { childLength, inScope, mapScope } from './map.controller';
 
 export const NEEDS = ['callback', 'notin', 'silent', 'trouble', 'turnout'] as const;
@@ -38,7 +39,7 @@ const FIELD = ['agent', 'volunteer', 'coordinator'];
 @Controller('team')
 @Roles(...ROOM, 'coordinator')
 export class TeamController {
-  constructor(private readonly db: Db) {}
+  constructor(private readonly db: Db, private readonly inbox: AnnouncementsInbox) {}
 
   @Get()
   @ApiOperation({ summary: 'People in an area who need following up, and its sub-areas with their coordinators' })
@@ -147,7 +148,7 @@ export class TeamController {
   }
 
   @Post('announce') @HttpCode(200)
-  @ApiOperation({ summary: 'One message to the team: in the app, and by SMS to those not seen in the app for a while when the client allows it (Settings → Automatic SMS)' })
+  @ApiOperation({ summary: "One message to the team: in each person's announcements inbox with a notification, and by SMS to those not seen in the app for a while when the client allows it (Settings → Automatic SMS)" })
   async announce(@CurrentUser() u: AuthUser, @Body() d: AnnounceDto) {
     const scope = mapScope(u);
     this.check(scope, d.area);
@@ -160,22 +161,13 @@ export class TeamController {
           and v.id <> $5 and ($6::text <> 'coordinators' or v.role = 'coordinator') and ($7::uuid[] is null or v.id = any($7))`,
       [u.tid, FIELD, prefix, d.area, u.mid, d.audience, d.audience === 'list' ? d.ids : null]);
     if (!people.length) throw new BadRequestException('Nobody to send to in that area');
-    const [me] = await this.db.system(`select full_name, role from public.volunteers where id = $1`, [u.mid]);
-    const text = `${me?.full_name ?? 'Your coordinator'}: ${d.text.trim()}`;
-    // By SMS too, to those not seen in the app for a while, only when the client turned that on (Settings → Automatic SMS)
+    // In everyone's announcements inbox (any level, not a chat group they may not be in), with a notification;
+    // by SMS too, to those not seen in the app for a while, only when the client turned that on (Settings → Automatic SMS)
     const rules = await this.rules(u);
     const stale = (p: any) => !p.seen || Date.now() - new Date(p.seen).getTime() > rules.alerts.smsAfterMin * 60_000;
-    const sms = rules.sms.announcements ? people.filter(stale) : [];
-    await this.db.system(
-      `insert into public.outbox (tenant_id, channel, to_volunteer, template, data)
-       select $1, ch, x.id, case ch when 'sms' then 'announcement_sms' else 'raw' end, jsonb_build_object('text', $2::text)
-         from unnest($3::uuid[], $4::text[]) as x(id, ch)`,
-      [u.tid, text, [...people.map((p) => p.id), ...sms.map((p) => p.id)], [...people.map(() => 'push'), ...sms.map(() => 'sms')]]);
-    // Also in the area's chat, so it stays where the team talks
-    const [ch] = await this.db.system(`select id from public.channels where tenant_id = $1 and area_code = $2 and kind in ('ward', 'lga', 'state')`, [u.tid, d.area]);
-    if (ch) await this.db.system(`insert into public.messages (tenant_id, channel_id, sender_id, kind, body) values ($1, $2, $3, 'text', $4)`,
-      [u.tid, ch.id, u.mid, d.text.trim()]);
-    return { sent: people.length, sms: sms.length, chat: !!ch };
+    const r = await this.inbox.deliver(u, { kind: 'text', body: d.text.trim(), area: d.area, audience: d.audience,
+      to: people.map((p) => p.id), sms: rules.sms.announcements ? people.filter(stale).map((p) => p.id) : [] });
+    return { id: r.id, sent: r.sent, sms: r.sms, chat: false };
   }
 
   /**

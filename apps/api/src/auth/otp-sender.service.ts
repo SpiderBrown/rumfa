@@ -19,6 +19,8 @@ export class OtpSender {
     const text = `${brand}: your sign-in code is ${code}. It expires in ${minutes} minutes. Do not share it.`;
     if (mode === 'console') { this.log.warn(`[OTP_MODE=console] ${channel} to ${phone}: ${text}`); return; }
     if (mode === 'fixed') return;
+    // Testing while SMS is slow (OTP_LOG_CODES): the code in the log too, before it is sent
+    if (this.config.get<AppConfig['auth']>('auth')!.otpLogCodes) this.log.warn(`[OTP_LOG_CODES] ${channel} code for ${phone}: ${code}`);
     try {
       if (channel === 'sms') await this.sms(phone, text);
       else await this.whatsapp(phone, code);

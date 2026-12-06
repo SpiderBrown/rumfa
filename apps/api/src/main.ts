@@ -15,5 +15,6 @@ async function bootstrap() {
   log.log(`Rumfa API on http://localhost:${port}/api/v1 (${config.get('env')})`);
   if (config.get('env') !== 'production') log.log(`API docs: http://localhost:${port}/api/docs`);
   if (config.get('auth.otpMode') !== 'sms') log.warn(`OTP_MODE=${config.get('auth.otpMode')}: codes are not sent by SMS`);
+  if (config.get('auth.otpLogCodes')) log.warn('OTP_LOG_CODES=true: sign-in codes are written to this log. Anyone who can read it can sign in as those people. Turn it off before real users sign in.');
 }
 void bootstrap();

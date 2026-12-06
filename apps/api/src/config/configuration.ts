@@ -51,6 +51,9 @@ export default function configuration() {
       refreshTtlDays: int(process.env.REFRESH_TOKEN_TTL_DAYS, 30),
       otpMode,
       fixedOtp: process.env.FIXED_OTP ?? '123456',
+      /** Also write each sign-in code to the API log when it is sent (testing while SMS is slow). Anyone who can read
+       *  the log can then sign in as that person: never on a server with real users. */
+      otpLogCodes: process.env.OTP_LOG_CODES === 'true',
       otpTtlMinutes: 10,
       activationCodeTtlHours: 48,
       /** Where field people get the Rumfa Agent app (Play Store or APK link), sent with activation codes */

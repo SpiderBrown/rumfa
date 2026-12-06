@@ -35,13 +35,13 @@ export function estimate(confirmed: Votes, counted: Votes, units: number, known:
 }
 /** The area as a whole (sums of its sub-areas), with its own estimate */
 function totalsOf(rows: any[]) {
-  const t = { units: 0, registered: 0, reported: 0, ec8a: 0, irev: 0, quick: 0, live: 0, verified: 0, mismatch: 0, review: 0, open: 0, critical: 0,
+  const t = { units: 0, registered: 0, reported: 0, ec8a: 0, irev: 0, quick: 0, live: 0, live_units: 0, verified: 0, mismatch: 0, review: 0, open: 0, critical: 0,
     agents: 0, checked_in: 0, turnout_units: 0, accredited: 0, turnout_registered: 0,
-    final: {} as Votes, ahead: {} as Votes, irev_votes: {} as Votes, estimate: {} as Votes };
+    final: {} as Votes, ahead: {} as Votes, irev_votes: {} as Votes, live_votes: {} as Votes, estimate: {} as Votes };
   for (const r of rows) {
-    for (const f of ['units', 'registered', 'reported', 'ec8a', 'irev', 'quick', 'live', 'verified', 'mismatch', 'review', 'open', 'critical', 'agents',
+    for (const f of ['units', 'registered', 'reported', 'ec8a', 'irev', 'quick', 'live', 'live_units', 'verified', 'mismatch', 'review', 'open', 'critical', 'agents',
       'checked_in', 'turnout_units', 'accredited', 'turnout_registered'] as const) t[f] += Number(r[f] ?? 0);
-    add(t.final, r.final); add(t.ahead, r.ahead); add(t.irev_votes, r.irev_votes);
+    add(t.final, r.final); add(t.ahead, r.ahead); add(t.irev_votes, r.irev_votes); add(t.live_votes, r.live_votes);
   }
   // all units, if the rest vote like the ones in so far (our final and live counts)
   t.estimate = estimate(t.final, t.ahead, t.units, t.reported);
@@ -162,6 +162,15 @@ export class MapController {
              and not exists (select 1 from public.final_results f where f.tenant_id = $1 and f.election_id = $2 and f.pu_code = q.pu_code)
              and not exists (select 1 from public.live_counts l where l.tenant_id = $1 and l.election_id = $2 and l.pu_code = q.pu_code)
            order by q.pu_code, q.at desc)),
+       -- Every live count, also where the final is in (to see how close the live count came)
+       live_units as (
+         select ${key('pu_code')} as k, count(*)::int as n from public.live_counts
+          where tenant_id = $1 and election_id = $2 and pu_code like $3 group by 1),
+       live_all as (
+         select k, jsonb_object_agg(party, n) as votes from (
+           select ${key('lc.pu_code')} as k, e.key as party, sum(e.value::int)::int as n
+             from public.live_counts lc, jsonb_each_text(lc.counts) e
+            where lc.tenant_id = $1 and lc.election_id = $2 and lc.pu_code like $3 group by 1, 2) t group by k),
        irevs as (
          select distinct on (pu_code) pu_code as pu, votes from public.irev_sheet_results
           where election_id = $2 and pu_code like $3 and (ocr_status = 'confirmed' or (ocr_status = 'read' and min_confidence >= 0.85))
@@ -224,7 +233,7 @@ export class MapController {
               coalesce(r.n, 0) as reported, coalesce(r.ec8a, 0) as ec8a, coalesce(iu.n, 0) as irev, 0 as quick, coalesce(r.live, 0) as live,
               coalesce(vf.verified, 0) as verified, coalesce(vf.mismatch, 0) as mismatch, coalesce(vf.review, 0) as review,
               coalesce(vo.votes, '{}'::jsonb) as votes, coalesce(vo.final, '{}'::jsonb) as final, coalesce(vo.ahead, '{}'::jsonb) as ahead,
-              coalesce(iv.votes, '{}'::jsonb) as irev_votes,
+              coalesce(iv.votes, '{}'::jsonb) as irev_votes, coalesce(la.votes, '{}'::jsonb) as live_votes, coalesce(lu.n, 0) as live_units,
               coalesce(ck.n, 0) as checked_in, coalesce(tu.units, 0) as turnout_units, coalesce(tu.accredited, 0) as accredited,
               coalesce(tu.registered, 0) as turnout_registered,
               coalesce(i.open, 0) as open, coalesce(i.critical, 0) as critical, coalesce(i.high, 0) as high,
@@ -239,6 +248,8 @@ export class MapController {
          left join votes vo on vo.k = kids.code
          left join irev_units iu on iu.k = kids.code
          left join irev_votes iv on iv.k = kids.code
+         left join live_all la on la.k = kids.code
+         left join live_units lu on lu.k = kids.code
          left join checked ck on ck.k = kids.code
          left join turnout tu on tu.k = kids.code
          left join verified vf on vf.k = kids.code

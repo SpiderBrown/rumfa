@@ -152,6 +152,10 @@ describe('Live updates (e2e)', () => {
       await agent.emitWithAck('live-count', { pu: '19-28-02-003', seq: 930001, counts: { APC: 30 }, invalid: 0 });
       await agent.emitWithAck('live-count', { pu: '19-28-02-003', seq: 930002, counts: { APC: 31 }, invalid: 0 });
       expect(await wait(() => got.some((x) => x.summary === 'election-day' && apc(x.data) >= day0 + 31))).toBe(true);
+      // the live count of every unit that tapped, also where the final is in
+      const last = got.filter((x) => x.summary === 'election-day').at(-1).data;
+      expect(last.totals.live_votes.APC).toBeGreaterThanOrEqual(31);
+      expect(last.totals.live_units).toBeGreaterThanOrEqual(1);
       expect(await wait(() => got.some((x) => x.summary === 'results' && quick(x.data) >= res0 + 31))).toBe(true);
       expect(got.find((x) => x.summary === 'results').data).toMatchObject({ rows: expect.any(Array) });
       expect(changes).toBe(0);   // a tap sends no event to anyone

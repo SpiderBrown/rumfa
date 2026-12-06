@@ -14,13 +14,15 @@ import type { CaseRow } from './room/queue';
 type Votes = Record<string, number>;
 interface DayArea extends MapArea {
   /** our final (agent input or the room's decision), the live sorting count where the final isn't in yet, IReV */
-  final: Votes; ahead: Votes; irev_votes: Votes; estimate: Votes; review: number;
+  final: Votes; ahead: Votes; irev_votes: Votes; live_votes: Votes; live_units: number; estimate: Votes; review: number;
   checked_in: number; turnout_units: number; accredited: number; turnout_registered: number;
 }
 interface Totals {
   units: number; reported: number; ec8a: number; irev: number; quick: number; live: number; mismatch: number; open: number; critical: number;
   agents: number; checked_in: number; turnout_units: number; accredited: number; turnout_registered: number; review: number;
   final: Votes; ahead: Votes; irev_votes: Votes; estimate: Votes;
+  /** every live count, also where the final is in (to see how close the live count came) */
+  live_votes: Votes; live_units: number;
 }
 interface DayData extends MapData { children: DayArea[]; totals: Totals }
 type StageId = 'checkin' | 'accreditation' | 'count' | 'ec8a' | 'irev';
@@ -143,11 +145,13 @@ const SEV_ORDER: Record<string, number> = { critical: 0, high: 1, medium: 2, low
           <div class="r-card card votes">
             <div class="card-head">
               <h2>Votes so far</h2>
-              <span class="muted sm">{{ t().ec8a | number }} final · {{ t().live | number }} still on the live count · of {{ t().units | number }} units</span>
+              <span class="muted sm">{{ t().ec8a | number }} final · {{ t().live | number }} still on the live count · of {{ t().units | number }} units
+                @if (t().live_units) { · live count from {{ t().live_units | number }} units }</span>
               <div class="key sm">
                 <span><i class="solid" aria-hidden="true"></i>Our final (agent's EC8A, or decided after a review)</span>
                 <span><i class="hatch" aria-hidden="true"></i>Live sorting count, final not in yet</span>
                 <span><i class="thin" aria-hidden="true"></i>IReV</span>
+                @if (t().live_units) { <span><i class="tick" aria-hidden="true"></i>Live count, all units that tapped</span> }
               </div>
             </div>
             @if (parties().length) {
@@ -159,6 +163,7 @@ const SEV_ORDER: Record<string, number> = { critical: 0, high: 1, medium: 2, low
                       <div class="track" role="img" [attr.aria-label]="p.party + ': ' + p.final + ' final, ' + p.ahead + ' more on the live count'">
                         <div class="est" [style.width.%]="p.oursW" [style.--c]="p.colour"></div>
                         <div class="conf" [style.width.%]="p.finalW" [style.background]="p.colour"></div>
+                        @if (p.live) { <div class="tick" [style.left.%]="p.liveW" [attr.title]="'Live count: ' + p.live"></div> }
                       </div>
                       @if (t().irev) {
                         <div class="track irev" role="img" [attr.aria-label]="p.party + ' on IReV: ' + p.irev">
@@ -166,6 +171,7 @@ const SEV_ORDER: Record<string, number> = { critical: 0, high: 1, medium: 2, low
                         </div>
                       }
                       <div class="xs"><b>{{ p.share }}%</b> · {{ p.ours | number }} votes ({{ p.final | number }} final@if (p.ahead) { + {{ p.ahead | number }} live })
+                        @if (p.live) { · live count {{ p.live | number }} }
                         @if (t().irev) { · IReV {{ p.irev | number }} }</div>
                     </div>
                   </div>
@@ -267,6 +273,9 @@ const SEV_ORDER: Record<string, number> = { critical: 0, high: 1, medium: 2, low
       background: repeating-linear-gradient(135deg, var(--c) 0 2px, transparent 2px 7px); }
     .conf { position: absolute; inset: 0 auto 0 0; border-radius: 6px 0 0 6px; box-shadow: inset 0 0 0 1px rgba(20, 23, 31, .18); }
     .track.irev { height: 8px; border-radius: 4px; margin-top: -2px; } .track.irev .conf { border-radius: 4px; opacity: .7; }
+    .track .tick { position: absolute; top: -2px; bottom: -2px; width: 3px; margin-left: -1px; background: #14171f; border-radius: 2px;
+      box-shadow: 0 0 0 1.5px #fff; }
+    .key .tick { width: 3px !important; background: #14171f; }
     .key .thin { height: 4px !important; align-self: center; background: var(--r-ink-2); opacity: .7; }
     .note { line-height: 1.5; } .empty { padding: 16px 0; }
 
@@ -326,8 +335,15 @@ export class ElectionDayPage implements AfterViewInit, OnDestroy {
   private stopLive: () => void = () => undefined;
   private timers: ReturnType<typeof setInterval>[] = [];
 
-  t = computed(() => this.data()?.totals ?? ({ units: 0, reported: 0, ec8a: 0, irev: 0, quick: 0, live: 0, mismatch: 0, open: 0, critical: 0, agents: 0,
-    checked_in: 0, turnout_units: 0, accredited: 0, turnout_registered: 0, review: 0, final: {}, ahead: {}, irev_votes: {}, estimate: {} } as Totals));
+  t = computed(() => {
+    const t = this.data()?.totals as (Totals & { confirmed?: Votes; counted?: Votes }) | undefined;
+    if (!t) return { units: 0, reported: 0, ec8a: 0, irev: 0, quick: 0, live: 0, mismatch: 0, open: 0, critical: 0, agents: 0,
+      checked_in: 0, turnout_units: 0, accredited: 0, turnout_registered: 0, review: 0, final: {}, ahead: {}, irev_votes: {}, live_votes: {}, live_units: 0, estimate: {} } as Totals;
+    // An API from before our final (while the two are being deployed): its sheets and agents' counts, read the same way
+    if (!t.final) return { ...t, final: t.confirmed ?? {}, ahead: t.counted ?? {}, irev_votes: {}, live_votes: {}, live_units: 0, review: 0, live: (t.live ?? 0) + (t.quick ?? 0) };
+    if (!t.live_votes) return { ...t, live_votes: {}, live_units: 0 };
+    return t;
+  });
   areaName = computed(() => this.data()?.breadcrumb.at(-1)?.name ?? '…');
   stale = computed(() => { this.tick(); const at = this.loadedAt(); return !!at && Date.now() - new Date(at).getTime() > 3 * 60_000; });
 
@@ -390,13 +406,14 @@ export class ElectionDayPage implements AfterViewInit, OnDestroy {
   parties = computed(() => {
     const d = this.data(), t = this.t();
     if (!d) return [];
-    const names = [...new Set([...Object.keys(t.final), ...Object.keys(t.ahead), ...Object.keys(t.irev_votes)])];
+    const names = [...new Set([...Object.keys(t.final), ...Object.keys(t.ahead), ...Object.keys(t.irev_votes), ...Object.keys(t.live_votes)])];
     const ours = (p: string) => (t.final[p] ?? 0) + (t.ahead[p] ?? 0);
-    const max = Math.max(1, ...names.map((p) => Math.max(ours(p), t.irev_votes[p] ?? 0)));
+    const max = Math.max(1, ...names.map((p) => Math.max(ours(p), t.irev_votes[p] ?? 0, t.live_votes[p] ?? 0)));
     const total = names.reduce((a, p) => a + ours(p), 0) || 1;
-    return names.sort((a, b) => ours(b) - ours(a) || (t.irev_votes[b] ?? 0) - (t.irev_votes[a] ?? 0)).slice(0, 8).map((p) => ({
+    return names.sort((a, b) => ours(b) - ours(a) || (t.live_votes[b] ?? 0) - (t.live_votes[a] ?? 0) || (t.irev_votes[b] ?? 0) - (t.irev_votes[a] ?? 0)).slice(0, 8).map((p) => ({
       party: p, colour: partyColour(p, d.parties, d.partyColours),
-      final: t.final[p] ?? 0, ahead: t.ahead[p] ?? 0, ours: ours(p), irev: t.irev_votes[p] ?? 0,
+      final: t.final[p] ?? 0, ahead: t.ahead[p] ?? 0, ours: ours(p), irev: t.irev_votes[p] ?? 0, live: t.live_votes[p] ?? 0,
+      liveW: Math.min(99.4, ((t.live_votes[p] ?? 0) / max) * 100),
       finalW: ((t.final[p] ?? 0) / max) * 100, oursW: (ours(p) / max) * 100, irevW: ((t.irev_votes[p] ?? 0) / max) * 100,
       share: Math.round((ours(p) / total) * 100),
     }));

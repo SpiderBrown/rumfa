@@ -1,4 +1,4 @@
-import { Component, computed, inject, signal } from '@angular/core';
+import { Component, computed, effect, inject, signal, untracked } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { MatButtonModule } from '@angular/material/button';
 import { MatFormFieldModule } from '@angular/material/form-field';
@@ -34,6 +34,12 @@ interface Form {
           <mat-option value="">All of Nigeria</mat-option>
           <mat-option value="NG">National only</mat-option>
           @for (s of states(); track s.code) { <mat-option [value]="s.code">{{ s.name }}</mat-option> }
+        </mat-select></mat-form-field>
+      <mat-form-field class="narrow" subscriptSizing="dynamic"><mat-label>Phone</mat-label>
+        <mat-select [ngModel]="phoneFilter()" (ngModelChange)="phoneFilter.set($event)">
+          <mat-option value="">Any</mat-option>
+          <mat-option value="with">Has a phone number</mat-option>
+          <mat-option value="without">No phone number</mat-option>
         </mat-select></mat-form-field>
       <mat-form-field class="narrow" subscriptSizing="dynamic"><mat-label>Search</mat-label>
         <input matInput [(ngModel)]="q" (ngModelChange)="search.set($event)" placeholder="Agency, title, name, place" /></mat-form-field>
@@ -93,10 +99,24 @@ interface Form {
       </div>
     }
 
+    @if (picked().size) {
+      <!-- Ticked contacts: removed together -->
+      <div class="bulk" role="status">
+        <b>{{ picked().size }} selected</b>
+        <button mat-button (click)="pickAll(false)">Clear</button>
+        <span class="spacer"></span>
+        <button mat-flat-button class="danger" (click)="removePicked()" [disabled]="busy()"><mat-icon>delete</mat-icon> Remove {{ picked().size }}</button>
+      </div>
+    }
     <table class="grid">
-      <tr><th>Contact</th><th>Covers</th><th>Phone</th><th>Status</th><th></th></tr>
+      <tr>
+        <th class="ck">@if (api.canEdit && shown().length) {
+          <input type="checkbox" [checked]="allPicked()" [indeterminate]="picked().size > 0 && !allPicked()" (change)="pickAll($any($event.target).checked)"
+            [attr.aria-label]="'Select all ' + shown().length + ' shown'" [title]="'Select all shown (' + shown().length + ')'" /> }</th>
+        <th>Contact</th><th>Covers</th><th>Phone</th><th>Status</th><th></th></tr>
       @for (k of shown(); track k.id) {
-        <tr>
+        <tr [class.picked]="picked().has(k.id)">
+          <td class="ck">@if (api.canEdit) { <input type="checkbox" [checked]="picked().has(k.id)" (change)="pick(k.id, $any($event.target).checked)" [attr.aria-label]="'Select ' + k.agency + ' ' + k.title" /> }</td>
           <td><b>{{ k.agency }}</b> · {{ k.title }}
             <div class="hint">{{ k.person_name }}{{ k.person_name && k.address ? ' · ' : '' }}{{ k.address }}</div>
             @if (k.source_type === 'official' && k.source_url) { <a class="hint" [href]="k.source_url" target="_blank" rel="noopener">source</a> }</td>
@@ -110,12 +130,17 @@ interface Form {
             }
           </td>
         </tr>
-      } @empty { <tr><td colspan="5" class="hint">{{ loaded() ? 'No official contacts here yet.' : 'Loading…' }}</td></tr> }
+      } @empty { <tr><td colspan="6" class="hint">{{ loaded() ? 'No official contacts here yet.' : 'Loading…' }}</td></tr> }
     </table>
     @if (shown().length) { <p class="hint">{{ shown().length }} contact(s)</p> }
   </div>`,
   styles: `.narrow { width: 200px; } .row { display: flex; gap: 12px; flex-wrap: wrap; } .row mat-form-field { flex: 1; min-width: 180px; }
-    .row .wide { flex: 2; } .acts { white-space: nowrap; text-align: right; }`,
+    .row .wide { flex: 2; } .acts { white-space: nowrap; text-align: right; }
+    th.ck, td.ck { width: 30px; padding-right: 0; } .ck input { width: 16px; height: 16px; cursor: pointer; accent-color: var(--r-accent); }
+    tr.picked td { background: #f0f7f5; }
+    .bulk { display: flex; align-items: center; gap: 8px; padding: 8px 14px; margin-bottom: 8px; background: #fff4f2; border: 1px solid #f5d0cb; border-radius: 10px; }
+    .bulk .spacer { flex: 1; }
+    .bulk button.danger { --mat-button-filled-container-color: #b42318; --mdc-filled-button-container-color: #b42318; background-color: #b42318; color: #fff; }`,
 })
 export class ContactsPage {
   api = inject(Api);
@@ -132,10 +157,28 @@ export class ContactsPage {
   stateFilter = '';
   q = '';
   search = signal('');
+  /** '' any, 'with' or 'without' a phone number (seeded ones often have none) */
+  phoneFilter = signal<'' | 'with' | 'without'>('');
   shown = computed(() => {
-    const f = this.search().trim().toLowerCase();
-    return f ? this.items().filter((k) => [k.agency, k.title, k.person_name, k.area_name, k.area_code, k.phone].join(' ').toLowerCase().includes(f)) : this.items();
+    const f = this.search().trim().toLowerCase(), ph = this.phoneFilter();
+    return this.items().filter((k) => (!ph || (ph === 'with') === !!k.phone)
+      && (!f || [k.agency, k.title, k.person_name, k.area_name, k.area_code, k.phone].join(' ').toLowerCase().includes(f)));
   });
+  /** Ticked contacts; only ones still shown stay ticked when the filters change */
+  picked = signal(new Set<string>());
+  allPicked = computed(() => this.shown().length > 0 && this.shown().every((k) => this.picked().has(k.id)));
+  private keepShown = effect(() => { const ids = new Set(this.shown().map((k) => k.id)); untracked(() => this.picked.update((p) => new Set([...p].filter((x) => ids.has(x))))); });
+  pick(id: string, on: boolean) { this.picked.update((p) => { const n = new Set(p); if (on) n.add(id); else n.delete(id); return n; }); }
+  pickAll(on: boolean) { this.picked.set(on ? new Set(this.shown().map((k) => k.id)) : new Set()); }
+  async removePicked() {
+    const ids = [...this.picked()];
+    if (!ids.length || !(await this.ui.confirm(`Remove ${ids.length} official contact${ids.length === 1 ? '' : 's'}?`,
+      'They disappear from every client\'s dashboard. Any that were already called stay in the call history.', `Remove ${ids.length}`))) return;
+    this.busy.set(true);
+    const r = await this.ui.run(() => this.api.post<{ removed: number }>('/platform/contacts/delete', { ids }));
+    this.busy.set(false);
+    if (r) { this.ui.toast(`Removed ${r.removed}`); this.picked.set(new Set()); await this.load(); }
+  }
 
   constructor() {
     void this.load();

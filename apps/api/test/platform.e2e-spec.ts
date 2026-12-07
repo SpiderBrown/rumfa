@@ -485,6 +485,19 @@ describe('Rumfa Console (e2e)', () => {
     await http.patch(api(`/platform/contacts/${own.id}`)).set(as(owner)).send({ title: 'Changed' }).expect(404);
     await http.delete(api(`/platform/contacts/${c.id}`)).set(as(owner)).expect(204);
     expect((await http.get(api('/contacts')).set(as(clientAdmin)).expect(200)).body.some((k: any) => k.id === c.id)).toBe(false);
+
+    // Many at once (seeded ones without phones): never-called ones are erased, a called one is kept for its call
+    const mk = async (title: string) => (await http.post(api('/platform/contacts')).set(as(owner))
+      .send({ agency: 'INEC', title, level: 'state', areaCode: '19', address: 'INEC office, Kano' }).expect(201)).body.id;
+    const ids = [await mk('Bulk A'), await mk('Bulk B'), await mk('Bulk C')];
+    await ds.query(`insert into public.calls (tenant_id, route, contact_id) select tenant_id, 'bridged', $2 from public.volunteers where id = $1`, [ADMIN, ids[2]]);
+    await http.post(api('/platform/contacts/delete')).set(as(clientAdmin)).send({ ids }).expect(401);
+    await http.post(api('/platform/contacts/delete')).set(as(owner)).send({ ids: ['nope'] }).expect(400);
+    const bulk = (await http.post(api('/platform/contacts/delete')).set(as(owner)).send({ ids: [...ids, own.id] }).expect(200)).body;
+    expect(bulk).toEqual({ removed: 3, erased: 2, keptForCalls: 1 });   // a client's own contact is not the Console's to remove
+    expect((await http.get(api('/platform/contacts')).set(as(owner)).expect(200)).body.items.some((k: any) => ids.includes(k.id))).toBe(false);
+    expect((await ds.query(`select status from public.authority_contacts where id = any($1)`, [ids])).map((r: any) => r.status)).toEqual(['deleted']);
+    expect(await ds.query(`select 1 from public.authority_contacts where id = $1`, [own.id])).toHaveLength(1);
   });
 
   it('staff: owners invite and manage staff; support cannot change clients; suspended staff lose their session', async () => {

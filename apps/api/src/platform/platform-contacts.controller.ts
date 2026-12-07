@@ -2,7 +2,7 @@
 // no tenant. Every client's dashboard shows them next to the contacts its own people add.
 import { BadRequestException, Body, Controller, Delete, Get, HttpCode, NotFoundException, Param, ParseUUIDPipe, Patch, Post, Query } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiProperty, ApiPropertyOptional, ApiTags, PartialType } from '@nestjs/swagger';
-import { IsIn, IsOptional, IsString, Length, Matches, MaxLength } from 'class-validator';
+import { ArrayMaxSize, ArrayMinSize, IsArray, IsIn, IsOptional, IsString, IsUUID, Length, Matches, MaxLength } from 'class-validator';
 import { Db } from '../database/db.service';
 import { CurrentStaff, Platform } from '../auth/decorators';
 import type { PlatformUser } from '../auth/auth.types';
@@ -13,6 +13,11 @@ import { AREA_NAME } from './platform-clients.controller';
 export const AGENCIES = ['INEC', 'Police', 'Army', 'NSCDC', 'DSS', 'Party legal team', 'Traditional ruler', 'Local government', 'Other'];
 const LEVELS = ['national', 'state', 'lga', 'ward'] as const;
 const AREA = { national: /^NG$/, state: /^\d{2}$/, lga: /^\d{2}-\d{2}$/, ward: /^\d{2}-\d{2}-\d{2}$/ };
+
+class DeleteManyDto {
+  @ApiProperty({ type: [String], description: 'Official contacts to remove (up to 5000)' })
+  @IsArray() @ArrayMinSize(1) @ArrayMaxSize(5000) @IsUUID('4', { each: true }) ids!: string[];
+}
 
 class ContactDto {
   @ApiProperty({ enum: AGENCIES }) @IsIn(AGENCIES) agency: string;
@@ -43,7 +48,7 @@ export class PlatformContactsController {
       `select c.id, c.agency, c.title, c.person_name, c.phone, c.email, c.address, c.level, c.area_code, ${AREA_NAME('c.area_code')} as area_name,
               c.status, c.notes, c.source_type, c.source_url, c.last_call_ok_at, c.last_call_failed_at, c.updated_at
          from public.authority_contacts c
-        where c.tenant_id is null and ($1::text is null or c.area_code = $1 or c.area_code like $1 || '-%')
+        where c.tenant_id is null and c.status <> 'deleted' and ($1::text is null or c.area_code = $1 or c.area_code like $1 || '-%')
         order by c.area_code, c.agency, c.title limit 3000`, [state || null]);
     return { items, agencies: AGENCIES };
   }
@@ -76,9 +81,36 @@ export class PlatformContactsController {
 
   @Delete(':id') @HttpCode(204) @Platform('owner', 'staff')
   async remove(@CurrentStaff() s: PlatformUser, @Param('id', ParseUUIDPipe) id: string) {
-    const gone = await this.db.system(`delete from public.authority_contacts where id = $1 and tenant_id is null returning agency, title, area_code`, [id]);
-    if (!gone.length) throw new NotFoundException('Contact not found');
-    await audit((sql, p) => this.db.system(sql, p), s, 'contact.remove', 'contact', id, gone[0]);
+    const r = await this.removeMany([id]);
+    if (!r.removed) throw new NotFoundException('Contact not found');
+    await audit((sql, p) => this.db.system(sql, p), s, 'contact.remove', 'contact', id, r.first ?? {});
+  }
+
+  @Post('delete') @HttpCode(200) @Platform('owner', 'staff')
+  @ApiOperation({ summary: 'Remove many official contacts at once (those already called are kept for the call history, marked deleted)' })
+  async removeSome(@CurrentStaff() s: PlatformUser, @Body() d: DeleteManyDto) {
+    const r = await this.removeMany([...new Set(d.ids)]);
+    await audit((sql, p) => this.db.system(sql, p), s, 'contact.remove_many', 'contact', `${r.removed}`, { asked: d.ids.length, erased: r.erased, kept_for_calls: r.kept });
+    return { removed: r.removed, erased: r.erased, keptForCalls: r.kept };
+  }
+
+  /**
+   * Official contacts go from every dashboard. Ones never called are erased; ones with calls are marked deleted, so
+   * the calls still say who they were to (a call keeps its contact).
+   */
+  private async removeMany(ids: string[]) {
+    return this.db.systemTx(async (q) => {
+      const kept = await q<{ agency: string; title: string; area_code: string }>(
+        `update public.authority_contacts c set status = 'deleted', updated_at = now()
+          where c.id = any($1::uuid[]) and c.tenant_id is null and c.status <> 'deleted'
+            and exists (select 1 from public.calls k where k.contact_id = c.id)
+          returning c.agency, c.title, c.area_code`, [ids]);
+      const erased = await q<{ agency: string; title: string; area_code: string }>(
+        `delete from public.authority_contacts c
+          where c.id = any($1::uuid[]) and c.tenant_id is null and not exists (select 1 from public.calls k where k.contact_id = c.id)
+          returning c.agency, c.title, c.area_code`, [ids]);
+      return { removed: kept.length + erased.length, erased: erased.length, kept: kept.length, first: erased[0] ?? kept[0] };
+    });
   }
 
   /** Checks the area and phone; empty text becomes null */

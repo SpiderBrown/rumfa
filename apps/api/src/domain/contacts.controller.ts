@@ -51,9 +51,10 @@ export class ContactsController {
     if (!/^(NG|\d{2}(-\d{2}){0,2})$/.test(area)) throw new BadRequestException('Unknown area');
     if (!inScope(scope, area)) throw new ForbiddenException('That area is outside yours');
     const len = childLength(area);
-    const kids = len === 2 ? `select code, name from public.states`
-      : len === 5 ? `select code, name from public.lgas where state_code = $2`
-      : len === 8 ? `select code, name from public.wards where lga_code = $2` : null;
+    // ($2 is typed in every branch: the states list doesn't use it, and an untyped unused parameter is an error)
+    const kids = len === 2 ? `select code, name from public.states where $2::text = 'NG'`
+      : len === 5 ? `select code, name from public.lgas where state_code = $2::text`
+      : len === 8 ? `select code, name from public.wards where lga_code = $2::text` : null;
     const rows = kids ? await this.db.system(
       `with kids as (${kids})
        select k.code, k.name, coalesce(jsonb_object_agg(c.agency, c.n) filter (where c.agency is not null), '{}'::jsonb) as by_agency,

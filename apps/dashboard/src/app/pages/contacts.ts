@@ -1,4 +1,4 @@
-import { Component, computed, inject, signal } from '@angular/core';
+import { Component, computed, effect, inject, signal, untracked } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { MatButtonModule } from '@angular/material/button';
 import { MatIconModule } from '@angular/material/icon';
@@ -105,6 +105,11 @@ const STATUS: Record<string, { text: string; cls: string; hint: string }> = {
         }
       </div>
       <div class="right">
+        <div class="r-seg" role="tablist" aria-label="Whose contacts">
+          @for (o of sources; track o.id) {
+            <button role="tab" [class.on]="source() === o.id" (click)="source.set(o.id)" [matTooltip]="o.hint">{{ o.label }} <b class="sn">{{ sourceCount()[o.id] }}</b></button>
+          }
+        </div>
         <div class="r-seg" role="tablist" aria-label="State">
           @for (s of states; track s.id) {
             <button role="tab" [class.on]="state() === s.id" (click)="setState(s.id)">{{ s.label }}</button>
@@ -115,11 +120,25 @@ const STATUS: Record<string, { text: string; cls: string; hint: string }> = {
     </div>
 
     <section class="r-card tbl" aria-label="Contacts">
+      @if (picked().size) {
+        <!-- Contacts ticked: delete them together -->
+        <div class="bulk" role="status">
+          <b>{{ picked().size }} selected</b>
+          <button mat-button (click)="pickAll(false)">Clear</button>
+          <span class="grow"></span>
+          <button mat-flat-button class="danger" (click)="removePicked()" [disabled]="deleting()"><mat-icon>delete</mat-icon> Delete {{ picked().size }}</button>
+        </div>
+      }
       <table>
-        <thead><tr><th>Name</th><th>Office</th><th>Area</th><th>Phone</th><th>State</th><th>Source</th><th>Last checked</th><th class="r"><span class="visually-hidden">Actions</span></th></tr></thead>
+        <thead><tr>
+          <th class="ck">@if (deletable().length) {
+            <input type="checkbox" [checked]="allPicked()" [indeterminate]="picked().size > 0 && !allPicked()" (change)="pickAll($any($event.target).checked)"
+              [attr.aria-label]="'Select all ' + deletable().length + ' contacts you can delete'" [title]="'Select all you can delete (' + deletable().length + ')'" /> }</th>
+          <th>Name</th><th>Office</th><th>Area</th><th>Phone</th><th>State</th><th>Source</th><th>Last checked</th><th class="r"><span class="visually-hidden">Actions</span></th></tr></thead>
         <tbody>
           @for (k of rows(); track k.id) {
-            <tr>
+            <tr [class.picked]="picked().has(k.id)">
+              <td class="ck">@if (canDelete(k)) { <input type="checkbox" [checked]="picked().has(k.id)" (change)="pick(k.id, $any($event.target).checked)" [attr.aria-label]="'Select ' + (k.person_name || k.title)" /> }</td>
               <td><b>{{ k.person_name || k.title }}</b></td>
               <td [matTooltip]="k.address ?? ''">{{ k.person_name ? k.title + ' · ' : '' }}{{ k.agency }}@if (k.address) { <mat-icon class="addr" aria-hidden="true">location_on</mat-icon> }</td>
               <td>{{ k.where?.name ?? k.area_code }}<div class="muted xs">{{ label(k.level) }}{{ k.where?.parents?.length ? ' · ' + k.where!.parents[0] : '' }}</div></td>
@@ -130,7 +149,7 @@ const STATUS: Record<string, { text: string; cls: string; hint: string }> = {
               <td class="muted">@if (k.last_call_ok_at) { {{ k.last_call_ok_at | ago }} } @else if (k.last_call_failed_at) { <span class="bad">failed {{ k.last_call_failed_at | ago }}</span> } @else { never }</td>
               <td class="r acts">
                 @if (k.phone) { <button mat-stroked-button (click)="call(k)"><mat-icon>call</mat-icon> Call</button> }
-                @if (needsAction(k) || canDelete(k)) {
+                @if (needsAction(k)) {
                   <button mat-icon-button [matMenuTriggerFor]="m" [attr.aria-label]="'More for ' + k.title"><mat-icon>more_horiz</mat-icon></button>
                   <mat-menu #m>
                     @if (k.phone && ['pending','stale','call_tested'].includes(k.status)) {
@@ -141,18 +160,28 @@ const STATUS: Record<string, { text: string; cls: string; hint: string }> = {
                       <button mat-menu-item (click)="approve(k, true)"><mat-icon>verified</mat-icon> Approve</button>
                       <button mat-menu-item (click)="approve(k, false)"><mat-icon>block</mat-icon> Reject</button>
                     }
-                    @if (canDelete(k)) { <button mat-menu-item (click)="remove(k)"><mat-icon>delete</mat-icon> Delete</button> }
                   </mat-menu>
                 }
+                <!-- Delete, in sight, for the organisation's own contacts (Rumfa's official ones are kept by Rumfa) -->
+                @if (k.tenant_id) {
+                  <span [matTooltip]="deleteHint(k)">
+                    <button mat-icon-button class="del" (click)="remove(k)" [disabled]="!canDelete(k)" [attr.aria-label]="'Delete ' + (k.person_name || k.title)"><mat-icon>delete</mat-icon></button>
+                  </span>
+                } @else { <span class="delgap" aria-hidden="true"></span> }
               </td>
             </tr>
-          } @empty { <tr><td colspan="8"><p class="empty muted">{{ loaded() ? 'No contacts here.' : 'Loading…' }}</p></td></tr> }
+          } @empty { <tr><td colspan="9"><p class="empty muted">{{ loaded() ? 'No contacts here.' : 'Loading…' }}</p></td></tr> }
         </tbody>
       </table>
     </section>
     }
   </div>`,
   styles: `
+    th.ck, td.ck { width: 34px; padding-right: 0; } .ck input { width: 16px; height: 16px; cursor: pointer; accent-color: var(--r-accent); }
+    tr.picked td { background: #f0f7f5; }
+    .bulk { display: flex; align-items: center; gap: 8px; padding: 8px 14px; background: #fff4f2; border-bottom: 1px solid #f5d0cb; } .bulk .grow { flex: 1; }
+    .bulk button.danger { --mat-button-filled-container-color: #b42318; --mdc-filled-button-container-color: #b42318; --mat-button-filled-label-text-color: #fff; background-color: #b42318; color: #fff; }
+    td.acts { white-space: nowrap; } .delgap { display: inline-block; width: 40px; } .sn { font-weight: 700; opacity: .65; margin-left: 2px; } .del { color: #b42318; } .del:disabled { color: #c3c9d1; }
     .page { display: flex; flex-direction: column; gap: 16px; max-width: 1400px; }
     .head { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
     .eyebrow { margin: 0 0 4px; font-size: 13px; font-weight: 600; color: var(--r-muted); }
@@ -230,6 +259,13 @@ export class ContactsPage {
   loaded = signal(false);
   q = signal('');
   agency = signal('');
+  /** Whose contacts: everyone's, the organisation's own, or Rumfa's official ones */
+  readonly sources = [{ id: 'all' as const, label: 'All', hint: 'Your team\'s contacts and Rumfa\'s official ones' },
+    { id: 'ours' as const, label: 'Ours', hint: 'Contacts your team added' },
+    { id: 'rumfa' as const, label: 'Rumfa', hint: 'Official contacts Rumfa keeps for every organisation' }];
+  source = signal<'all' | 'ours' | 'rumfa'>('all');
+  private fromSource = computed(() => { const s = this.source(); return this.all().filter((k) => s === 'all' || (s === 'ours') === !!k.tenant_id); });
+  sourceCount = computed(() => ({ all: this.all().length, ours: this.all().filter((k) => k.tenant_id).length, rumfa: this.all().filter((k) => !k.tenant_id).length }));
   state = signal<State>('all');
   adding = signal(false);
   n = { agency: 'Police', title: '', person: '', phone: '', level: 'ward', area: '' };
@@ -238,12 +274,12 @@ export class ContactsPage {
   /** The agencies present, most contacts first */
   agencyTabs = computed(() => {
     const by = new Map<string, number>();
-    for (const k of this.all()) by.set(k.agency, (by.get(k.agency) ?? 0) + 1);
-    return [{ name: '', count: this.all().length }, ...[...by.entries()].sort((a, b) => b[1] - a[1]).map(([name, count]) => ({ name, count }))];
+    for (const k of this.fromSource()) by.set(k.agency, (by.get(k.agency) ?? 0) + 1);
+    return [{ name: '', count: this.fromSource().length }, ...[...by.entries()].sort((a, b) => b[1] - a[1]).map(([name, count]) => ({ name, count }))];
   });
   rows = computed(() => {
     const f = this.q().trim().toLowerCase(), a = this.agency();
-    return this.all().filter((k) => (!a || k.agency === a) && (!f || k.area_code.startsWith(f)
+    return this.fromSource().filter((k) => (!a || k.agency === a) && (!f || k.area_code.startsWith(f)
       || `${k.agency} ${k.title} ${k.person_name ?? ''} ${k.where?.name ?? ''} ${(k.where?.parents ?? []).join(' ')}`.toLowerCase().includes(f)));
   });
 
@@ -287,7 +323,38 @@ export class ContactsPage {
     const me = this.api.me();
     return !!k.tenant_id && (['admin', 'supervisor'].includes(me?.role ?? '') || k.added_by === me?.id);
   }
+  /** Ticked contacts (only ones this person may delete), cleared when the list changes */
+  picked = signal(new Set<string>());
+  deleting = signal(false);
+  deletable = computed(() => this.rows().filter((k) => this.canDelete(k)));
+  allPicked = computed(() => this.deletable().length > 0 && this.deletable().every((k) => this.picked().has(k.id)));
+  private clearPicks = effect(() => { this.rows(); untracked(() => this.picked.update((p) => {
+    const keep = new Set(this.deletable().map((k) => k.id)); return new Set([...p].filter((id) => keep.has(id))); })); });
+  pick(id: string, on: boolean) { this.picked.update((p) => { const n = new Set(p); if (on) n.add(id); else n.delete(id); return n; }); }
+  pickAll(on: boolean) { this.picked.set(on ? new Set(this.deletable().map((k) => k.id)) : new Set()); }
+  async removePicked() {
+    const ids = [...this.picked()];
+    if (!ids.length) return;
+    const one = ids.length === 1 ? this.rows().find((k) => k.id === ids[0]) : null;
+    if (!(await this.ui.confirm(one ? `Delete ${one.person_name || one.title}?` : `Delete ${ids.length} contacts?`,
+      'They leave the contact list and cases; calls already made to them keep their names.', `Delete ${ids.length}`))) return;
+    this.deleting.set(true);
+    let failed = 0;
+    // a few at a time
+    for (let i = 0; i < ids.length; i += 5) {
+      const r = await Promise.allSettled(ids.slice(i, i + 5).map((id) => this.api.del(`/contacts/${id}`)));
+      failed += r.filter((x) => x.status === 'rejected').length;
+    }
+    this.deleting.set(false);
+    this.picked.set(new Set());
+    this.ui.toast(failed ? `Deleted ${ids.length - failed}; ${failed} could not be deleted` : `Deleted ${ids.length}`);
+    await this.load();
+  }
+  deleteHint(k: Contact) {
+    return this.canDelete(k) ? 'Delete' : 'Only the room, or the person who added it, can delete this contact';
+  }
   async remove(k: Contact) {
+    if (!this.canDelete(k)) return;
     if (!(await this.ui.confirm(`Delete ${k.person_name || k.title}?`, `${k.agency} · ${k.where?.name ?? k.area_code}. It leaves the contact list and cases; calls already made to it keep its name.`, 'Delete'))) return;
     await this.ui.run(() => this.api.del(`/contacts/${k.id}`), 'Deleted');
     await this.load();

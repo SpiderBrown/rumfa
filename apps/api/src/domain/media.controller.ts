@@ -15,7 +15,7 @@ const KINDS: Record<string, { bucket: Bucket; roles?: string[]; ext: string[] }>
   ec8a: { bucket: 'ec8a', roles: ['agent', 'coordinator'], ext: ['jpg', 'jpeg', 'png', 'webp'] },
   incident: { bucket: 'incident-media', ext: ['jpg', 'jpeg', 'png', 'webp', 'mp4', 'webm', 'm4a', 'ogg', 'aac'] },
   voice_note: { bucket: 'voice-notes', ext: ['m4a', 'ogg', 'webm', 'aac', 'mp3', 'wav'] },
-  chat: { bucket: 'chat-media', ext: ['jpg', 'jpeg', 'png', 'webp', 'm4a', 'ogg', 'webm', 'aac', 'mp4'] },
+  chat: { bucket: 'chat-media', ext: ['jpg', 'jpeg', 'png', 'webp', 'm4a', 'ogg', 'webm', 'aac', 'mp4', 'wav'] },
   live_clip: { bucket: 'live-clips', roles: ['agent', 'volunteer', 'coordinator'], ext: ['mp4', 'webm'] },
   announcement: { bucket: 'voice-notes', roles: ['coordinator', 'supervisor', 'admin'], ext: ['wav', 'mp3'] },
   voice_recording: { bucket: 'voice-recordings', roles: ['voice_ops', 'admin'], ext: ['mp3', 'wav', 'm4a', 'ogg'] },
@@ -40,7 +40,7 @@ class ViewDto {
 /** File types served from local storage (by extension) */
 const TYPES: Record<string, string> = {
   pdf: 'application/pdf', jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp',
-  mp4: 'video/mp4', webm: 'video/webm', m4a: 'audio/mp4', aac: 'audio/aac', ogg: 'audio/ogg', mp3: 'audio/mpeg', csv: 'text/csv',
+  mp4: 'video/mp4', webm: 'video/webm', m4a: 'audio/mp4', aac: 'audio/aac', ogg: 'audio/ogg', mp3: 'audio/mpeg', wav: 'audio/wav', csv: 'text/csv',
 };
 
 @ApiTags('Files')
@@ -88,7 +88,10 @@ export class MediaController {
                 and (a.sender_id = $3 or $4 or exists (select 1 from public.announcement_recipients r where r.announcement_id = a.id and r.volunteer_id = $3))`,
             [b.id, u.tid, u.mid, ROOM.includes(u.role)]);
           if (a) return { bucket: 'voice-notes' as Bucket, path: a.p };
-          return { bucket: 'voice-notes' as Bucket, path: (await this.db.system(`select audio_path p from public.voice_announcements where id = $1 and tenant_id = $2`, [b.id, u.tid]))[0]?.p };
+          // A voice message by its own id (the room's list of recent voice messages, to listen again): its sender and room staff
+          return { bucket: 'voice-notes' as Bucket, path: (await this.db.system(
+            `select audio_path p from public.voice_announcements where id = $1 and tenant_id = $2 and (created_by = $3 or $4)`,
+            [b.id, u.tid, u.mid, ROOM.includes(u.role)]))[0]?.p };
         }
         case 'live': return { bucket: 'live-clips' as Bucket, path: (await one(`select media_path p from public.live_view_requests where id = $1`, [b.id]))?.p };
         case 'irev': {

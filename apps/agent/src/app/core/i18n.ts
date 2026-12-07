@@ -107,7 +107,7 @@ const DICT: Record<string, Record<string, string>> = {
     'Tap Now, or set the time if you are recording it later.': 'Danna Yanzu, ko saita lokacin idan kana rubutawa daga baya.',
     'Send as often as you can. The final number is sent at the close of poll.': 'Aika duk lokacin da za ka iya. Ana aika adadin ƙarshe a rufe zaɓe.',
     'finished': 'an gama', 'The announced figures, the votes for each party and a photo of the signed sheet': 'Adadin da aka sanar, ƙuri’un kowace jam’iyya da hoton takardar da aka sa hannu',
-    'Result sent': 'An aika sakamako', 'Announcements': 'Sanarwa', 'new': 'sababbi', 'Play': 'Kunna', 'coordinator': 'mai gudanarwa',
+    'Result sent': 'An aika sakamako', 'Recording… up to 2 minutes': 'Ana ɗauka… har minti 2', 'Record a voice note': 'Ɗauki saƙon murya', 'Delete': 'Goge', 'Announcements': 'Sanarwa', 'new': 'sababbi', 'Play': 'Kunna', 'coordinator': 'mai gudanarwa',
     'No announcements yet. Messages from your coordinators and the situation room arrive here.': 'Babu sanarwa tukuna. Saƙonni daga masu gudanarwa da ɗakin sa ido suna zuwa nan.', 'The photo of your sheet shows different figures': 'Hoton takardarka yana nuna alkaluma daban', 'You typed': 'Abin da ka rubuta', 'Sheet shows': 'Takarda ta nuna',
     'Look at the signed sheet. Which figures are right?': 'Duba takardar da aka sa hannu. Wadanne alkaluma ne daidai?', 'Mine are right': 'Nawa ne daidai', 'The sheet is right': 'Takarda ce daidai',
     'Neither: correct my figures': 'Babu: gyara alkaluma na', 'Keep your figures?': 'A riƙe alkalumanka?', 'Use the figures on the sheet?': 'A yi amfani da alkaluman takarda?',

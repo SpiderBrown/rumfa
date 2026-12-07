@@ -1,6 +1,7 @@
 import { Component, OnDestroy, computed, effect, inject, input, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { Router } from '@angular/router';
+import { WavRecorder } from '../core/wav-recorder';
 import { IonBackButton, IonButton, IonButtons, IonContent, IonFooter, IonHeader, IonIcon, IonInput, IonTitle, IonToolbar } from '@ionic/angular';
 import { Api } from '../core/api';
 import { channelSubtitle, channelTitle } from '../core/channel-label';
@@ -100,7 +101,7 @@ const REQ: Record<string, string> = { waiting: 'waiting', calling: 'being called
       }
     }
     @for (q of queued(); track q.id) {
-      <div class="msg mine queued">{{ q.payload['body'] }}<div class="when">{{ q.status === 'sending' ? t('sending…') : q.status === 'sent' ? t('sent') : t('waiting to send') }}</div></div>
+      <div class="msg mine queued">{{ q.payload['kind'] === 'voice' ? '🎤 ' + t('Voice note') : q.payload['kind'] === 'photo' ? '📷 ' + t('Photo') : q.payload['body'] }}<div class="when">{{ q.status === 'sending' ? t('sending…') : q.status === 'sent' ? t('sent') : t('waiting to send') }}</div></div>
     }
   </ion-content>
   <ion-footer>
@@ -129,14 +130,31 @@ const REQ: Record<string, string> = { waiting: 'waiting', calling: 'being called
         }
       </div>
     }
+    @if (recording()) {
+      <!-- Recording a voice note: the bin throws it away, the arrow sends it -->
+      <ion-toolbar class="recbar">
+        <ion-buttons slot="start"><ion-button (click)="cancelNote()" [attr.aria-label]="t('Delete')"><ion-icon slot="icon-only" name="trash" /></ion-button></ion-buttons>
+        <div class="rec"><span class="rdot" aria-hidden="true"></span><b>{{ recClock() }}</b><span class="rhint">{{ t('Recording… up to 2 minutes') }}</span></div>
+        <ion-buttons slot="end"><ion-button class="sendnote" (click)="sendNote()" [attr.aria-label]="t('Send')"><ion-icon slot="icon-only" name="send" /></ion-button></ion-buttons>
+      </ion-toolbar>
+    } @else {
     <ion-toolbar>
     <ion-buttons slot="start">
       @if (lead()) { <ion-button (click)="composing.set(composing() ? null : 'poll')" [attr.aria-label]="t('Poll or team task')"><ion-icon slot="icon-only" name="add-circle" /></ion-button> }
       <ion-button (click)="photo()"><ion-icon slot="icon-only" name="camera" /></ion-button></ion-buttons>
     <ion-input [(ngModel)]="draft" placeholder="Message" (keyup.enter)="send()" aria-label="Message" />
-    <ion-buttons slot="end"><ion-button (click)="send()" [disabled]="!draft.trim()"><ion-icon slot="icon-only" name="send" /></ion-button></ion-buttons>
-  </ion-toolbar></ion-footer>`,
-  styles: `.t { font-size: 17px; line-height: 1.2; overflow: hidden; text-overflow: ellipsis; }
+    <ion-buttons slot="end">
+      @if (draft.trim()) { <ion-button (click)="send()" [attr.aria-label]="t('Send')"><ion-icon slot="icon-only" name="send" /></ion-button> }
+      @else { <ion-button class="micbtn" (click)="startNote()" [attr.aria-label]="t('Record a voice note')"><ion-icon slot="icon-only" name="mic" /></ion-button> }
+    </ion-buttons>
+  </ion-toolbar>
+    }
+  </ion-footer>`,
+  styles: `.recbar { --background: #fff5f5; } .rec { display: flex; align-items: center; gap: 8px; padding: 0 4px; font-size: 15px; }
+    .rdot { width: 10px; height: 10px; border-radius: 50%; background: var(--r-urgent); animation: rp 1s infinite; } @keyframes rp { 50% { opacity: .2; } }
+    .rec b { font-variant-numeric: tabular-nums; } .rhint { color: var(--r-muted); font-size: 13px; }
+    .micbtn { --color: var(--ion-color-primary); } .sendnote { --color: var(--ion-color-primary); }
+    .t { font-size: 17px; line-height: 1.2; overflow: hidden; text-overflow: ellipsis; }
     .st { font-size: 12px; font-weight: 400; opacity: .85; overflow: hidden; text-overflow: ellipsis; }
     .msg { background: #fff; border: 1px solid var(--r-line); border-radius: 18px 18px 18px 6px; padding: 9px 13px; margin: 6px 0; max-width: 82%; font-size: 15px; }
     .msg.mine { margin-left: auto; background: var(--r-accent); color: #fff; border-color: var(--r-accent); border-radius: 18px 18px 6px 18px; }
@@ -238,7 +256,7 @@ export default class ChatPage implements OnDestroy {
         ['messages', 'calls', 'callback_requests']);
     });
   }
-  ngOnDestroy() { this.stopLive(); this.unfollow(); clearTimeout(this.sentTimer); this.audio?.pause(); }
+  ngOnDestroy() { this.stopLive(); this.unfollow(); clearTimeout(this.sentTimer); this.audio?.pause(); this.cancelNote(); }
 
   /** The voice note playing now (one at a time) */
   playing = signal<string | null>(null);
@@ -374,6 +392,28 @@ export default class ChatPage implements OnDestroy {
     if (!this.outbox.online()) { await this.ui.error('No internet. Call them from your contacts.'); return; }
     const people = await this.api.get<Callee[]>(`/channels/${this.id()}/people`).catch(async (e) => { await this.ui.error(e); return null; });
     if (people) await this.calls.fromChat(this.id(), people);
+  }
+
+  // ---- voice notes: recorded on the phone, sent through the outbox (so no signal loses nothing) ----
+  recording = signal(false);
+  private rec: WavRecorder | null = null;
+  private recTimer: ReturnType<typeof setInterval> | null = null;
+  private recSecs = signal(0);
+  recClock = computed(() => `${Math.floor(this.recSecs() / 60)}:${String(this.recSecs() % 60).padStart(2, '0')}`);
+  async startNote() {
+    this.rec = new WavRecorder(16000);
+    try { await this.rec.start(); } catch (e) { this.rec = null; await this.ui.error(e); return; }
+    this.recording.set(true); this.recSecs.set(0);
+    this.recTimer = setInterval(() => { const s = Math.floor(this.rec?.seconds ?? 0); this.recSecs.set(s); if (s >= 120) void this.sendNote(); }, 250);
+  }
+  private stopTimer() { if (this.recTimer) clearInterval(this.recTimer); this.recTimer = null; }
+  cancelNote() { this.stopTimer(); this.rec?.cancel(); this.rec = null; this.recording.set(false); }
+  async sendNote() {
+    if (!this.rec || !this.recording()) return;
+    this.stopTimer(); this.recording.set(false);
+    const r = await this.rec.stop(); this.rec = null;
+    if (r.seconds < 1) { await this.ui.toast('Too short: hold on and speak, then send', 'medium'); return; }
+    await this.outbox.add('message', { channel: this.id(), kind: 'voice', body: null }, 'Voice note', r.blob);
   }
 
   async photo() {

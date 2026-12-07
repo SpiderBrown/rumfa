@@ -334,7 +334,8 @@ export class Outbox {
         await this.api.post('/quick-tallies', { pu: p['pu'], votes: p['votes'], clientId });
         return;
       case 'message': {
-        const mediaPath = i.photo ? await this.uploadPhoto(i, 'chat', i.photo, 0) : undefined;
+        // a voice note (WAV) goes up as it is; a photo with its EXIF
+        const mediaPath = !i.photo ? undefined : p['kind'] === 'voice' ? await this.api.upload('chat', i.photo, 'wav') : await this.uploadPhoto(i, 'chat', i.photo, 0);
         await this.api.post(`/channels/${p['channel']}/messages`, { kind: p['kind'] ?? undefined, body: p['body'] ?? undefined, mediaPath, clientId });
         return;
       }

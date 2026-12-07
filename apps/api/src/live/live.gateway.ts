@@ -161,7 +161,7 @@ export class LiveGateway implements OnGatewayConnection, OnApplicationBootstrap,
         to.add(rooms.case(e.id));
         break;
       case 'case_events': to.add(rooms.case(e.case_id)); break;
-      case 'messages':
+      case 'messages': case 'receipts':   // receipts: someone's app got, or read, a chat (the senders' ticks)
         to.add(rooms.channel(e.channel_id));
         // A direct chat: both people hear it even if their app doesn't follow the chat yet (a first message)
         void this.directMembers(e.channel_id).then((ms) => {

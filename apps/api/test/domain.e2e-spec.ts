@@ -914,7 +914,9 @@ describe('API endpoints and webhooks (e2e)', () => {
   });
 
   it('chat alerts: every message notifies (a burst merges), Room staff too; SMS only to the field when away; agents only raise the ward badge', async () => {
-    const alerts = async () => ds.query(`select to_volunteer, channel, template, data from public.outbox where template in ('new_message', 'new_message_sms') order by created_at`);
+    // notifications are queued just after the API answers (the sender doesn't wait for them): a moment, then look
+    const alerts = async () => { await new Promise((r) => setTimeout(r, 400));
+      return ds.query(`select to_volunteer, channel, template, data from public.outbox where template in ('new_message', 'new_message_sms') order by created_at`); };
     await ds.query(`delete from public.outbox where template in ('new_message', 'new_message_sms')`);
     // Room staff write to an agent directly; the agent's app hasn't been seen, so an SMS goes too
     const { channelId } = (await http.post(api('/channels/direct')).set(as(ADMIN)).send({ otherId: AGENT3 }).expect(201)).body;
@@ -941,6 +943,28 @@ describe('API endpoints and webhooks (e2e)', () => {
     expect(a.map((x: any) => x.to_volunteer)).toEqual(expect.arrayContaining([AGENT3, AGENT4]));
     expect(a.every((x: any) => x.channel === 'push' && x.to_volunteer !== WARD)).toBe(true);
     expect(a[0].data.where).toMatch(/ ward team$/);   // the notification says which group
+    await ds.query(`delete from public.outbox where template in ('new_message', 'new_message_sms')`);
+  });
+
+  it('message ticks: sent, then delivered when their app loads their chats, then read when they open the chat', async () => {
+    const { channelId } = (await http.post(api('/channels/direct')).set(as(ADMIN)).send({ otherId: AGENT4 }).expect(201)).body;
+    await http.get(api(`/channels/${channelId}`)).set(as(AGENT4)).expect(200);   // start from "read up to now"
+    await new Promise((r) => setTimeout(r, 20));
+    const sent = (await http.post(api(`/channels/${channelId}/messages`)).set(as(ADMIN)).send({ body: 'Are you at the unit?', clientId: uuid() }).expect(201)).body;
+    const ticks = async () => (await http.get(api(`/channels/${channelId}/receipts`)).set(as(ADMIN)).expect(200)).body;
+    let t = await ticks();
+    expect(new Date(t.delivered_at) < new Date(sent.created_at)).toBe(true);    // ✓ only
+    await http.get(api('/channels')).set(as(AGENT4)).expect(200);               // their app loads its chats
+    await new Promise((r) => setTimeout(r, 100));
+    t = await ticks();
+    expect(new Date(t.delivered_at) >= new Date(sent.created_at)).toBe(true);   // ✓✓
+    expect(new Date(t.read_at) < new Date(sent.created_at)).toBe(true);         // not blue yet
+    const opened = (await http.get(api(`/channels/${channelId}`)).set(as(AGENT4)).expect(200)).body;
+    expect(Object.keys(opened.receipts).sort()).toEqual(['delivered_at', 'read_at']);   // they see the admin's side (direct chats have ticks)
+    t = await ticks();
+    expect(new Date(t.read_at) >= new Date(sent.created_at)).toBe(true);        // blue ✓✓
+    // the chat's open screen also gets them with the messages; group chats have none (direct chats only)
+    expect((await http.get(api(`/channels/${channelId}`)).set(as(ADMIN)).expect(200)).body.receipts.read_at).toBe(t.read_at);
     await ds.query(`delete from public.outbox where template in ('new_message', 'new_message_sms')`);
   });
 

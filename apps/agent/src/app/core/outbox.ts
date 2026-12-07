@@ -111,7 +111,9 @@ export class Outbox {
     const item: OutItem = { id: crypto.randomUUID(), kind, payload, photo: list[0] ?? null, photos: list.slice(1), createdAt: Date.now(), status: 'waiting', label,
       tenantId: me?.tenant_id, memberId: me?.id, agentCode: me?.agent_code ?? null, photoMeta: list.length ? list.map((b) => photoMeta(b)) : undefined };
     await this.put(item);
-    void this.sync();
+    // A chat message (text) goes at once, not behind a photo or report that is uploading; it stays in the queue,
+    // so with no signal it goes later like the rest (sent twice is harmless: the server keeps one per id)
+    if (kind === 'message' && !list.length) void this.sendNow(item); else void this.sync();
     // Where it was made: read without holding it up (an SOS goes at once); added before it sends, or sent after it
     if (GEOTAGGED.includes(kind)) void this.attachGeo(item.id);
     return item;
@@ -243,6 +245,24 @@ export class Outbox {
     if (i.kind === 'result' || i.kind === 'incident' || i.kind === 'incident_details') return 1;
     if (i.kind === 'figures' || i.kind === 'checkin' || i.kind === 'callback' || i.kind === 'quick') return 2;
     return 3;
+  }
+
+  /** One item straight away, without waiting for the queue (chat messages) */
+  private async sendNow(i: OutItem) {
+    if (!this.api.session() || !this.api.me() || Date.now() < this.pausedUntil) { void this.sync(); return; }
+    try {
+      i.status = 'sending'; await this.put(i);
+      await this.send(i);
+      i.status = 'sent'; i.error = undefined;
+      this.online.set(true);
+    } catch (e: any) {
+      const retry = !(e instanceof ApiError) || e.network || e.status === 401;
+      i.status = retry ? 'waiting' : 'failed';
+      i.error = retry ? undefined : e.message;
+      if (retry && e instanceof ApiError && e.status === 0) this.online.set(false);
+    }
+    await this.put(i);
+    if (i.status === 'waiting') void this.sync();
   }
 
   async sync() {

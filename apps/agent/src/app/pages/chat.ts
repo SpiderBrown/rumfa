@@ -91,7 +91,15 @@ const REQ: Record<string, string> = { waiting: 'waiting', calling: 'being called
             @if (m.body) { {{ m.body }} }
             @if (m.media_path) { <button class="media" (click)="view(m)"><ion-icon [name]="m.kind === 'video' ? 'videocam' : 'image'" /><span>{{ t(m.kind === 'video' ? 'Open the video' : 'Open the photo') }}</span></button> }
           }
-          <div class="when">{{ time(m.created_at) }}</div>
+          <div class="when">{{ time(m.created_at) }}
+            @if (m.sender_id === me && m.kind !== 'system') {
+              <!-- ✓ saved · ✓✓ reached their app · blue ✓✓ read (a direct chat; a group shows ✓) -->
+              @switch (tickOf(m)) {
+                @case ('read') { <ion-icon class="tk read" name="checkmark-done" [attr.aria-label]="t('Read')" /> }
+                @case ('delivered') { <ion-icon class="tk" name="checkmark-done" [attr.aria-label]="t('Delivered')" /> }
+                @default { <ion-icon class="tk" name="checkmark" [attr.aria-label]="t('Sent')" /> }
+              }
+            }</div>
         </div>
       } @else if (r.e; as e) {
         <button class="log" [class]="'log ' + e.tone" [class.link]="!!e.link" (click)="openLog(e.link)">
@@ -101,7 +109,13 @@ const REQ: Record<string, string> = { waiting: 'waiting', calling: 'being called
       }
     }
     @for (q of queued(); track q.id) {
-      <div class="msg mine queued">{{ q.payload['kind'] === 'voice' ? '🎤 ' + t('Voice note') : q.payload['kind'] === 'photo' ? '📷 ' + t('Photo') : q.payload['body'] }}<div class="when">{{ q.status === 'sending' ? t('sending…') : q.status === 'sent' ? t('sent') : t('waiting to send') }}</div></div>
+      <!-- mine on its way: like a sent message, with 🕓 until the server has it (✓), or ⚠ to try again -->
+      <div class="msg mine">{{ q.payload['kind'] === 'voice' ? '🎤 ' + t('Voice note') : q.payload['kind'] === 'photo' ? '📷 ' + t('Photo') : q.payload['body'] }}
+        <div class="when">{{ time(isoOf(q.createdAt)) }}
+          @if (q.status === 'failed') { <button class="tk fail" (click)="outbox.retry(q)" [attr.aria-label]="t('Not sent. Tap to try again')"><ion-icon name="alert-circle" /> {{ t('Not sent. Tap to try again') }}</button> }
+          @else if (q.status === 'sent') { <ion-icon class="tk" name="checkmark" [attr.aria-label]="t('Sent')" /> }
+          @else { <ion-icon class="tk" name="time-outline" [attr.aria-label]="t('Sending')" /> }
+        </div></div>
     }
   </ion-content>
   <ion-footer>
@@ -158,7 +172,9 @@ const REQ: Record<string, string> = { waiting: 'waiting', calling: 'being called
     .st { font-size: 12px; font-weight: 400; opacity: .85; overflow: hidden; text-overflow: ellipsis; }
     .msg { background: #fff; border: 1px solid var(--r-line); border-radius: 18px 18px 18px 6px; padding: 9px 13px; margin: 6px 0; max-width: 82%; font-size: 15px; }
     .msg.mine { margin-left: auto; background: var(--r-accent); color: #fff; border-color: var(--r-accent); border-radius: 18px 18px 6px 18px; }
-    .msg.mine .when { color: rgba(255,255,255,.8); } .queued { opacity: .6; } .who { font-size: 12px; font-weight: 600; }
+    .msg.mine .when { color: rgba(255,255,255,.8); display: flex; align-items: center; justify-content: flex-end; gap: 3px; }
+    .tk { font-size: 15px; } .tk.read { color: #9fd3ff; }
+    button.tk.fail { border: 0; background: #fff; color: #b42318; border-radius: 8px; padding: 1px 6px; font: inherit; font-size: 11.5px; font-weight: 700; display: inline-flex; align-items: center; gap: 3px; } .who { font-size: 12px; font-weight: 600; }
     .when { font-size: 11px; color: var(--ion-color-medium); text-align: right; }
     .media { display: flex; align-items: center; gap: 8px; border: 0; background: rgba(0,0,0,.06); color: inherit; font: inherit; font-weight: 600;
       border-radius: 12px; padding: 8px 12px; margin: 2px 0; min-width: 170px; text-align: left; }
@@ -200,7 +216,7 @@ const REQ: Record<string, string> = { waiting: 'waiting', calling: 'being called
 export default class ChatPage implements OnDestroy {
   id = input.required<string>();
   private api = inject(Api);
-  private outbox = inject(Outbox);
+  outbox = inject(Outbox);
   private ui = inject(Ui);
   calls = inject(Calls);
   me = this.api.me()!.id;
@@ -211,6 +227,19 @@ export default class ChatPage implements OnDestroy {
   /** In a direct chat, the other person (coordinators can open their work page) */
   other = signal<string | null>(null);
   messages = signal<any[]>([]);
+  /** The other person's side of a direct chat: when their app got my messages, and when they read them */
+  receipts = signal<{ delivered_at: string | null; read_at: string | null } | null>(null);
+  tickOf(m: { created_at: string }): 'sent' | 'delivered' | 'read' {
+    const r = this.receipts(), at = new Date(m.created_at).getTime();
+    if (r?.read_at && new Date(r.read_at).getTime() >= at) return 'read';
+    if (r?.delivered_at && new Date(r.delivered_at).getTime() >= at) return 'delivered';
+    return 'sent';
+  }
+  isoOf(ms: number) { return new Date(ms).toISOString(); }
+  async loadReceipts(id: string) {
+    const r = await this.api.get<{ delivered_at: string | null; read_at: string | null } | null>(`/channels/${id}/receipts`).catch(() => undefined);
+    if (r !== undefined && this.id() === id) this.receipts.set(r);
+  }
   names = signal<Record<string, string>>({});
   /** Calls, call requests and (for coordinators) reports with the other person, shown between the messages */
   logs = signal<{ at: string; e: LogEntry }[]>([]);
@@ -220,7 +249,7 @@ export default class ChatPage implements OnDestroy {
    */
   queued = computed(() => {
     const have = new Set(this.messages().map((m) => m.client_id).filter(Boolean));
-    return this.outbox.items().filter((i) => i.kind === 'message' && i.payload['channel'] === this.id() && i.status !== 'failed' && !have.has(i.id)
+    return this.outbox.items().filter((i) => i.kind === 'message' && i.payload['channel'] === this.id() && !have.has(i.id)
       && (i.status !== 'sent' || Date.now() - i.createdAt < 10 * 60_000));
   });
   rows = computed(() => [
@@ -252,8 +281,11 @@ export default class ChatPage implements OnDestroy {
       void this.load(id);
       this.stopLive(); this.unfollow();
       this.unfollow = this.api.follow({ channel: id });
-      this.stopLive = this.api.onChange((c) => { if (c.channel_id === id || c.t === 'calls' || c.t === 'callback_requests') void this.load(id); },
-        ['messages', 'calls', 'callback_requests']);
+      this.stopLive = this.api.onChange((c) => {
+        // the other person's app got, or read, this chat: my ticks turn (no reload)
+        if (c.t === 'receipts') { if (c.channel_id === id && c.volunteer_id !== this.me) void this.loadReceipts(id); return; }
+        if (c.channel_id === id || c.t === 'calls' || c.t === 'callback_requests') void this.load(id);
+      }, ['messages', 'receipts', 'calls', 'callback_requests']);
     });
   }
   ngOnDestroy() { this.stopLive(); this.unfollow(); clearTimeout(this.sentTimer); this.audio?.pause(); this.cancelNote(); }
@@ -280,8 +312,9 @@ export default class ChatPage implements OnDestroy {
 
   async load(id: string) {
     const d = await this.api.get<{ channel: any; messages: any[]; person: any; calls: any[]; requests: any[]; lead?: boolean;
-      polls?: Record<string, PollCard>; tasks?: Record<string, TaskCard> }>(`/channels/${id}`).catch(() => null);
+      polls?: Record<string, PollCard>; tasks?: Record<string, TaskCard>; receipts?: { delivered_at: string | null; read_at: string | null } | null }>(`/channels/${id}`).catch(() => null);
     if (!d) return;
+    this.receipts.set(d.receipts ?? null);
     // Same naming as the conversation list: the place, problem or person first, code last
     this.name.set(channelTitle(d.channel, this.t));
     this.sub.set(channelSubtitle(d.channel, this.t));

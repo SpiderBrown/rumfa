@@ -129,6 +129,7 @@ const DICT: Record<string, Record<string, string>> = {
     'Everything you send is saved on your phone first. When there is no internet, it sends later by itself.': 'Duk abin da ka aika ana fara ajiye shi a waya. Idan babu intanet, za a aika daga baya da kansa.',
     'If something has not gone after 2 minutes, a Send by SMS button appears here. The app writes the SMS for you.': 'Idan wani abu bai tafi ba bayan minti 2, maɓallin Aika ta SMS zai bayyana nan. Manhajar ce ke rubuta SMS ɗin.',
     'For danger, hold the red SOS button at the top of the screen.': 'Idan akwai haɗari, riƙe jan maɓallin SOS a saman allo.',
+    'Sending': 'Ana aikawa', 'Read': 'An karanta', 'Delivered': 'Ya isa', 'Not sent. Tap to try again': 'Ba a aika ba. Taɓa don sake gwadawa',
     'Notifications': 'Sanarwa', 'On': 'A kunne', 'Off': 'A kashe', 'Notifications are on': 'An kunna sanarwa', 'Blocked': 'An toshe', 'Add to Home Screen': 'Saka a allon farko', 'Not available': 'Babu',
     'New messages, tasks and calls show even when the app is closed': 'Sabbin saƙonni, ayyuka da kira za su bayyana ko da manhajar a rufe take',
     'Tap to get new messages, tasks and calls when the app is closed': 'Taɓa don samun sabbin saƙonni, ayyuka da kira lokacin da manhajar ke rufe',

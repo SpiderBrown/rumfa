@@ -25,7 +25,12 @@ interface AreaNode { code: string; name: string; level: 'state' | 'lga' | 'ward'
   last_at: string | null; groups: number; can_open_inside: boolean; channel: GroupRow | null }
 /** One person in Chats: their direct chat, their open call request, or both */
 interface PersonRow { key: string; personId: string | null; name: string; conv: Conversation | null; req: CallRequest | null }
-interface Msg { id: string; sender_id: string | null; sender_name?: string | null; kind: string; body: string | null; media_path: string | null; created_at: string }
+interface Msg { id: string; sender_id: string | null; sender_name?: string | null; kind: string; body: string | null; media_path: string | null; created_at: string;
+  client_id?: string | null;
+  /** mine, on its way (shown at once, before the server has it), or it couldn't be sent (tap to try again) */
+  pending?: 'sending' | 'failed'; retry?: () => void }
+/** The other person's side of a direct chat: when their app got my messages, and when they read them */
+interface Receipts { delivered_at: string | null; read_at: string | null }
 interface Person { id: string; full_name: string; role: string; level?: string; area_code: string; phone?: string; last_seen?: string | null }
 interface PCall { id: string; caller_id: string | null; callee_id: string | null; route: string; status: string; duration_s: number | null; reason: string | null;
   case_id: string | null; callback_id: string | null; started_at: string; caller_name: string | null; callee_name: string | null }
@@ -300,8 +305,18 @@ const ROLE: Record<string, string> = { agent: 'Agent', volunteer: 'Volunteer', c
                       <span class="vtime">{{ noteTime(l.m.id) }}</span>
                     </button>
                   } @else if (l.m.media_path) { <app-media-thumb [items]="media()" [index]="mediaIndex(l.m.id)" [size]="220" [height]="165" /> }
+                  @else if (l.m.pending && l.m.kind !== 'text') { <span class="upl"><mat-icon>{{ l.m.kind === 'voice' ? 'mic' : 'photo_camera' }}</mat-icon>{{ l.m.kind === 'voice' ? 'Voice note' : 'Photo' }}</span> }
                   @if (l.m.body) { <span class="body">{{ l.m.body }}</span> }
-                  <span class="at">{{ time(l.at) }}</span>
+                  <span class="at">{{ time(l.at) }}
+                    @if (l.m.sender_id === api.me()?.id && l.m.kind !== 'system') {
+                      @switch (tickOf(l.m)) {
+                        @case ('sending') { <mat-icon class="tk" aria-label="Sending">schedule</mat-icon> }
+                        @case ('failed') { <button type="button" class="tk fail" (click)="l.m.retry?.()" matTooltip="Not sent. Click to try again" aria-label="Not sent: try again"><mat-icon>error</mat-icon></button> }
+                        @case ('sent') { <mat-icon class="tk" aria-label="Sent">done</mat-icon> }
+                        @case ('delivered') { <mat-icon class="tk" aria-label="Delivered">done_all</mat-icon> }
+                        @case ('read') { <mat-icon class="tk read" aria-label="Read">done_all</mat-icon> }
+                      }
+                    }</span>
                 </div>
               }
               @case ('call') {
@@ -356,10 +371,10 @@ const ROLE: Record<string, string> = { agent: 'Agent', volunteer: 'Volunteer', c
             <input #file type="file" accept="image/*" hidden (change)="attach($event)" />
             <button mat-icon-button type="button" (click)="file.click()" matTooltip="Send a photo" aria-label="Send a photo" [disabled]="sending()"><mat-icon>add_photo_alternate</mat-icon></button>
           }
-          <textarea [(ngModel)]="draft" name="draft" rows="1" [placeholder]="noteMode() ? 'A note only the room sees (the field never does)' : 'Write a message'"
+          <textarea [ngModel]="draft()" (ngModelChange)="draft.set($event)" name="draft" rows="1" [placeholder]="noteMode() ? 'A note only the room sees (the field never does)' : 'Write a message'"
             [attr.aria-label]="noteMode() ? 'Room note' : 'Message'" (keydown.enter)="enter($any($event))"></textarea>
-          @if (noteMode()) { <button mat-flat-button type="submit" [disabled]="sending() || !draft.trim()">Add note</button> }
-          @else if (draft.trim()) { <button mat-flat-button type="submit" [disabled]="sending()">Send</button> }
+          @if (noteMode()) { <button mat-flat-button type="submit" [disabled]="sending() || !draft().trim()">Add note</button> }
+          @else if (draft().trim()) { <button mat-flat-button type="submit" [disabled]="sending()">Send</button> }
           @else { <button mat-flat-button type="button" class="micbtn" (click)="startNote()" [disabled]="sending()" matTooltip="Record a voice note" aria-label="Record a voice note"><mat-icon>mic</mat-icon></button> }
         </form>
         }
@@ -478,7 +493,12 @@ const ROLE: Record<string, string> = { agent: 'Agent', volunteer: 'Volunteer', c
     .msg.mine { align-self: flex-end; background: #dff3ef; border-color: #c4e6df; border-radius: 12px 12px 4px 12px; }
     .msg.sys { align-self: center; background: none; border: 0; color: var(--r-muted); font-size: 12.5px; }
     .who { font-size: 12px; font-weight: 700; color: #1f4e8c; } .body { white-space: pre-wrap; word-break: break-word; font-size: 14px; }
-    .at { font-size: 11px; color: var(--r-muted); } .msg .at { align-self: flex-end; }
+    .at { font-size: 11px; color: var(--r-muted); } .msg .at { align-self: flex-end; display: inline-flex; align-items: center; gap: 3px; }
+    /* ticks: 🕓 on its way, ✓ saved, ✓✓ reached them, blue ✓✓ read, ⚠ not sent (click to try again) */
+    .tk { font-size: 15px; width: 15px; height: 15px; color: var(--r-muted); } .tk.read { color: #2b8be6; }
+    button.tk.fail { border: 0; background: none; padding: 0; cursor: pointer; width: auto; height: auto; display: inline-flex; }
+    button.tk.fail mat-icon { font-size: 16px; width: 16px; height: 16px; color: #b42318; }
+    .upl { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--r-ink-2); } .upl mat-icon { font-size: 18px; width: 18px; height: 18px; }
     .event { align-self: center; display: flex; align-items: center; gap: 8px; max-width: 90%; background: #fff; border: 1px solid var(--r-line); border-radius: 18px; padding: 5px 12px; font-size: 12.5px; color: var(--r-ink-2); }
     .event mat-icon { font-size: 17px; width: 17px; height: 17px; color: var(--r-accent); flex: none; }
     .act { align-self: center; display: flex; align-items: flex-start; gap: 7px; max-width: 86%; padding: 4px 10px; font-size: 12.5px; color: var(--r-muted); }
@@ -554,10 +574,22 @@ export class MessagesPage implements OnDestroy {
   /** We added the open chat to the browser's history (so back() can step back to the list) */
   private pushed = false;
   msgs = signal<Msg[]>([]);
+  /** My messages sent from here that the server hasn't shown back yet (with their 🕓, or ⚠ to try again) */
+  outgoing = signal<Msg[]>([]);
+  receipts = signal<Receipts | null>(null);
+  /** ✓ saved · ✓✓ reached their app · blue ✓✓ read (direct chats; a group shows ✓ once saved) */
+  tickOf(m: Msg): 'sending' | 'failed' | 'sent' | 'delivered' | 'read' {
+    if (m.pending) return m.pending;
+    const r = this.receipts(), at = new Date(m.created_at).getTime();
+    if (r?.read_at && new Date(r.read_at).getTime() >= at) return 'read';
+    if (r?.delivered_at && new Date(r.delivered_at).getTime() >= at) return 'delivered';
+    return 'sent';
+  }
   person = signal<Person | null>(null);
   pcalls = signal<PCall[]>([]);
   preqs = signal<PRequest[]>([]);
-  draft = '';
+  /** what's typed (a signal: clearing it on send redraws the box at once) */
+  draft = signal('');
   sending = signal(false);
   picking = signal(false);
   pq = '';
@@ -639,7 +671,9 @@ export class MessagesPage implements OnDestroy {
   })));
   /** Messages, calls and requests in one timeline, oldest first */
   lines = computed<Line[]>(() => [
-    ...this.msgs().map((m) => ({ t: 'msg' as const, m, at: m.created_at, key: 'm' + m.id })),
+    ...this.msgs().map((m) => ({ t: 'msg' as const, m, at: m.created_at, key: 'm' + (m.client_id ?? m.id) })),
+    // mine still on the way (until the server's copy is in the list)
+    ...this.outgoing().filter((o) => !this.msgs().some((m) => m.client_id === o.client_id)).map((m) => ({ t: 'msg' as const, m, at: m.created_at, key: 'm' + m.client_id })),
     ...this.pcalls().map((c) => ({ t: 'call' as const, c, at: c.started_at, key: 'c' + c.id })),
     ...this.preqs().map((r) => ({ t: 'req' as const, r, at: r.created_at, key: 'r' + r.id })),
     ...this.caseActivity().map((a) => ({ t: 'act' as const, a, at: a.at, key: a.key })),
@@ -678,10 +712,12 @@ export class MessagesPage implements OnDestroy {
     effect(() => { this.q(); if (this.filter() !== 'groups') return; if (typing) clearTimeout(typing); typing = setTimeout(() => void this.loadGroups(), 300); });
     this.stopLive = this.api.onChange((ch: any) => {
       if (ch.t === 'messages' && ch.channel_id && ch.channel_id === this.openId()) void this.loadMsgs();
+      // the other person's app got, or read, this chat: my ticks turn
+      if (ch.t === 'receipts' && ch.channel_id === this.openId() && ch.volunteer_id !== this.api.me()?.id) void this.loadReceipts();
       if ((ch.t === 'calls' || ch.t === 'callback_requests') && this.personId()) this.soonReload();
       // a new group message: the busy list, the tree's counts and the pinned ones (a moment later, once for many)
       if (ch.t === 'messages') this.groupsSoon ??= setTimeout(() => { this.groupsSoon = null; void this.loadPinned(); if (this.filter() === 'groups') void this.loadGroups(); }, 1500);
-    }, ['messages', 'calls', 'callback_requests']);
+    }, ['messages', 'receipts', 'calls', 'callback_requests']);
   }
   private groupsSoon: ReturnType<typeof setTimeout> | null = null;
   ngOnDestroy() {
@@ -850,7 +886,7 @@ export class MessagesPage implements OnDestroy {
   }
   async open(id: string) {
     this.picking.set(false);
-    if (this.openId() !== id) { this.msgs.set([]); this.pcalls.set([]); this.preqs.set([]); this.person.set(null); this.draft = ''; this.noteMode.set(false); }
+    if (this.openId() !== id) { this.msgs.set([]); this.pcalls.set([]); this.preqs.set([]); this.person.set(null); this.draft.set(''); this.noteMode.set(false); this.receipts.set(null); }
     this.openId.set(id);
     this.stopFollow?.(); this.stopFollow = this.api.follow({ channel: id });
     // On a phone, opening a chat from the list is a step the Back button can undo; switching chats is not
@@ -873,12 +909,21 @@ export class MessagesPage implements OnDestroy {
   }
   openCall(c: CallLog) { const p = this.otherOf(c); if (p && !c.contact_id) void this.openPerson(p); }
 
+  async loadReceipts() {
+    const id = this.openId(); if (!id) return;
+    const r = await this.api.get<Receipts | null>(`/channels/${id}/receipts`).catch(() => undefined);
+    if (r !== undefined && this.openId() === id) this.receipts.set(r);
+  }
   async loadMsgs() {
     const id = this.openId(); if (!id) return;
     try {
-      const r = await this.api.get<{ messages: Msg[]; person: Person | null; calls: PCall[]; requests: PRequest[] }>(`/channels/${id}`);
+      const r = await this.api.get<{ messages: Msg[]; person: Person | null; calls: PCall[]; requests: PRequest[]; receipts: Receipts | null }>(`/channels/${id}`);
       if (this.openId() !== id) return;
       this.msgs.set(r.messages); this.person.set(r.person ?? null); this.pcalls.set(r.calls ?? []); this.preqs.set(r.requests ?? []);
+      this.receipts.set(r.receipts ?? null);
+      // sent ones the server now shows: no longer "on the way"
+      const have = new Set(r.messages.map((m) => m.client_id));
+      this.outgoing.update((o) => o.filter((x) => !have.has(x.client_id)));
       this.inbox.read(id);
       setTimeout(() => { const el = this.scroller()?.nativeElement; if (el) el.scrollTop = el.scrollHeight; });
     } catch (e) { this.ui.error(e); }
@@ -921,22 +966,45 @@ export class MessagesPage implements OnDestroy {
   // ---- sending -----------------------------------------------------------------------------------------
   enter(e: KeyboardEvent) { if (e.shiftKey) return; e.preventDefault(); void this.send(); }
   async send(mediaPath?: string, kind: 'photo' | 'voice' = 'photo') {
-    const id = this.openId(), body = this.draft.trim();
+    const id = this.openId(), body = this.draft().trim();
     if (!id || (!body && !mediaPath)) return;
     if (this.noteMode() && !mediaPath) {
       const k = this.caseStrip();
       if (!k) return;
       this.sending.set(true);
-      if (await k.addNote(body)) this.draft = '';
+      if (await k.addNote(body)) this.draft.set('');
       this.sending.set(false);
       return;
     }
-    this.sending.set(true);
-    try {
-      await this.api.post(`/channels/${id}/messages`, { body: mediaPath ? undefined : body, mediaPath, kind: mediaPath ? kind : 'text', clientId: crypto.randomUUID() });
-      if (!mediaPath) this.draft = '';
-      await this.loadMsgs(); this.inbox.soon();
-    } catch (e) { this.ui.error(e); } finally { this.sending.set(false); }
+    if (!mediaPath) this.draft.set('');
+    await this.deliver(id, { body: mediaPath ? null : body, mediaPath: mediaPath ?? null, kind: mediaPath ? kind : 'text' });
+  }
+  /**
+   * A message in the chat at once (🕓), the box already clear; the server's answer makes it ✓, and the live update
+   * brings ✓✓ and blue. Failed: ⚠, tap to try again (same id, so never twice). `upload` first, for a photo or voice note.
+   */
+  private async deliver(channel: string, m: { body: string | null; mediaPath: string | null; kind: string }, upload?: () => Promise<string>) {
+    const clientId = crypto.randomUUID();
+    const local: Msg = { id: 'local-' + clientId, client_id: clientId, sender_id: this.api.me()?.id ?? null, kind: m.kind, body: m.body,
+      media_path: null, created_at: new Date().toISOString(), pending: 'sending' };
+    const set = (patch: Partial<Msg>) => this.outgoing.update((o) => o.map((x) => (x.client_id === clientId ? { ...x, ...patch } : x)));
+    this.outgoing.update((o) => [...o, local]);
+    let mediaPath = m.mediaPath;
+    const go = async () => {
+      set({ pending: 'sending', retry: undefined });
+      try {
+        if (upload && !mediaPath) mediaPath = await upload();
+        const saved = await this.api.post<Msg>(`/channels/${channel}/messages`, { body: m.body ?? undefined, mediaPath: mediaPath ?? undefined, kind: m.kind, clientId });
+        // ✓ now: the server's copy takes its place
+        if (this.openId() === channel) this.msgs.update((xs) => (xs.some((x) => x.client_id === clientId) ? xs : [...xs, saved]));
+        this.outgoing.update((o) => o.filter((x) => x.client_id !== clientId));
+        this.inbox.soon();
+      } catch (e) {
+        set({ pending: 'failed', retry: () => void go() });
+        this.ui.error(e);
+      }
+    };
+    await go();
   }
   async attach(ev: Event) {
     const input = ev.target as HTMLInputElement, f = input.files?.[0];
@@ -944,9 +1012,8 @@ export class MessagesPage implements OnDestroy {
     if (!f) return;
     if (f.size > 10 * 1024 * 1024) { this.ui.error(new Error('That photo is over 10 MB')); return; }
     const ext = (f.name.split('.').pop() ?? 'jpg').toLowerCase().replace('jpeg', 'jpg');
-    this.sending.set(true);
-    try { const path = await this.api.upload('chat', f, ext); this.sending.set(false); await this.send(path); }
-    catch (e) { this.sending.set(false); this.ui.error(e); }
+    const id = this.openId(); if (!id) return;
+    await this.deliver(id, { body: null, mediaPath: null, kind: 'photo' }, () => this.api.upload('chat', f, ext));
   }
 
   // ---- voice notes -----------------------------------------------------------------------------------------
@@ -969,9 +1036,8 @@ export class MessagesPage implements OnDestroy {
     this.stopTimer(); this.recording.set(false);
     const r = await this.rec.stop(); this.rec = null;
     if (r.seconds < 1) { this.ui.toast('Too short: hold on and speak, then press Send'); return; }
-    this.sending.set(true);
-    try { const path = await this.api.upload('chat', r.blob, 'wav'); this.sending.set(false); await this.send(path, 'voice'); }
-    catch (e) { this.sending.set(false); this.ui.error(e); }
+    const id = this.openId(); if (!id) return;
+    await this.deliver(id, { body: null, mediaPath: null, kind: 'voice' }, () => this.api.upload('chat', r.blob, 'wav'));
   }
   /** Playing one in a bubble (one at a time); the recording is downloaded once */
   playingNote = signal<string | null>(null);
@@ -1021,7 +1087,7 @@ export class MessagesPage implements OnDestroy {
   private closeChat() {
     this.stopFollow?.(); this.stopFollow = null;
     this.openId.set(null); this.picking.set(false); this.pushed = false;
-    this.msgs.set([]); this.pcalls.set([]); this.preqs.set([]); this.person.set(null); this.draft = ''; this.noteMode.set(false);
+    this.msgs.set([]); this.pcalls.set([]); this.preqs.set([]); this.person.set(null); this.draft.set(''); this.noteMode.set(false);
   }
   private stopMq: () => void = () => undefined;
   findPeople() {

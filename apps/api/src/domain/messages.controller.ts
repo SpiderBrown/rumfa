@@ -1,5 +1,5 @@
 import { BadRequestException, Body, Controller, Delete, Get, HttpCode, NotFoundException, Param, ParseUUIDPipe, Post, Query, ServiceUnavailableException, Logger } from '@nestjs/common';
-import { ApiBearerAuth, ApiProperty, ApiPropertyOptional, ApiTags } from '@nestjs/swagger';
+import { ApiBearerAuth, ApiOperation, ApiProperty, ApiPropertyOptional, ApiTags } from '@nestjs/swagger';
 import { IsIn, IsOptional, IsString, IsUUID, MaxLength } from 'class-validator';
 import { CurrentUser } from '../auth/decorators';
 import type { AuthUser } from '../auth/auth.types';
@@ -10,6 +10,7 @@ import { CALL_MODES, type CallMode, requireCallMode } from '../common/tenant-set
 import { AppCallsService } from './app-calls.service';
 import { describeChannels } from './channel-labels';
 import { MessageAlerts } from './message-alerts';
+import { publishChange } from '../live/live-bus';
 import { runtime } from '../common/runtime';
 import { chatCards, leadsChannel } from './chat-tools';
 
@@ -42,7 +43,43 @@ export class MessagesController {
                             (select max(k.started_at) from public.calls k where c.kind = 'direct' and k.group_id is null
                                and least(k.caller_id, k.callee_id) = c.member_a and greatest(k.caller_id, k.callee_id) = c.member_b)) as last_at
          from public.channels c where c.tenant_id = $1 order by last_at desc nulls last, c.created_at desc limit 100`, [u.tid]));
+    void this.delivered(u, rows.map((r: any) => r.id));
     return this.withLabels(u, rows);
+  }
+
+  /**
+   * The person's app has loaded these chats: what others wrote there has reached them (the senders' ✓✓). Only chats
+   * with something new from others change, and each change tells the chat at once (live), so the ticks turn there.
+   */
+  private async delivered(u: AuthUser, ids: string[]) {
+    if (!ids.length) return;
+    const changed = await this.db.system<{ channel_id: string }>(
+      `insert into public.channel_reads as r (channel_id, volunteer_id, last_read_at, last_delivered_at)
+       select c, $2, null, now() from unnest($1::uuid[]) c
+        where exists (select 1 from public.messages m where m.channel_id = c and m.sender_id is distinct from $2
+                        and m.created_at > coalesce((select greatest(x.last_delivered_at, x.last_read_at) from public.channel_reads x
+                                                      where x.channel_id = c and x.volunteer_id = $2), '-infinity'))
+       on conflict (channel_id, volunteer_id) do update set last_delivered_at = now()
+       returning r.channel_id`, [ids, u.mid]).catch(() => []);
+    for (const c of changed) publishChange({ t: 'receipts', tenant_id: u.tid, channel_id: c.channel_id, volunteer_id: u.mid });
+  }
+
+  /** The other person's ✓✓ times in a direct chat: when their app got my messages, and when they read them */
+  private async receipts(channel: any, me: string) {
+    if (channel.kind !== 'direct') return null;
+    const other = channel.member_a === me ? channel.member_b : channel.member_a;
+    const [r] = await this.db.system(
+      `select greatest(last_delivered_at, last_read_at) as delivered_at, last_read_at as read_at from public.channel_reads where channel_id = $1 and volunteer_id = $2`,
+      [channel.id, other]);
+    return { delivered_at: r?.delivered_at ?? null, read_at: r?.read_at ?? null };
+  }
+
+  @Get(':id/receipts')
+  @ApiOperation({ summary: "A direct chat's ticks: when the other person's app got my messages, and when they read them" })
+  async receiptsOf(@CurrentUser() u: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
+    const [channel] = await this.db.asUser(u, (q) => q(`select id, kind, member_a, member_b from public.channels where id = $1 and tenant_id = $2`, [id, u.tid]));
+    if (!channel) throw new NotFoundException('Conversation not found');
+    return this.receipts(channel, u.mid);
   }
 
   /** Adds names, the last message and the unread count (see channel-labels). */
@@ -157,13 +194,17 @@ export class MessagesController {
   }
 
   @Get(':id')
-  get(@CurrentUser() u: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
-    return this.db.asUser(u, async (q) => {
+  async get(@CurrentUser() u: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
+    let readNew = false;
+    const out = await this.db.asUser(u, async (q) => {
       const [channel] = await q(`select * from public.channels where id = $1 and tenant_id = $2`, [id, u.tid]);
       if (!channel) throw new NotFoundException('Conversation not found');
       const messages = await selectFn(q, 'channel_messages', { p_channel: id, p_limit: 200 });
-      await q(`insert into public.channel_reads (channel_id, volunteer_id, last_read_at) values ($1, $2, now())
-               on conflict (channel_id, volunteer_id) do update set last_read_at = now()`, [id, u.mid]);
+      // opened: everything here is read (and so delivered); the senders' ticks turn blue when there was something new
+      const [before] = await q(`select last_read_at from public.channel_reads where channel_id = $1 and volunteer_id = $2`, [id, u.mid]);
+      await q(`insert into public.channel_reads (channel_id, volunteer_id, last_read_at, last_delivered_at) values ($1, $2, now(), now())
+               on conflict (channel_id, volunteer_id) do update set last_read_at = now(), last_delivered_at = now()`, [id, u.mid]);
+      readNew = messages.some((m: any) => m.sender_id !== u.mid && (!before?.last_read_at || new Date(m.created_at) > new Date(before.last_read_at)));
       // A direct chat is the whole story with that person: their call requests and every call with them
       // (by anyone the caller may see: Room staff see all of the client's calls)
       let person = null, calls: any[] = [], requests: any[] = [];
@@ -189,8 +230,11 @@ export class MessagesController {
       const lead = ['state', 'lga', 'ward'].includes(channel.kind) && await leadsChannel(this.db, id, u.mid);
       const cards = await chatCards(this.db, u.mid, lead, messages.filter((m: any) => m.kind === 'poll' || m.kind === 'task').map((m: any) => m.id));
       return { channel: { ...channel, ...(await describeChannels(this.db, u.mid, [id])).get(id) }, messages: messages.reverse(), person, calls, requests,
-        lead, polls: cards.polls, tasks: cards.tasks };
+        lead, polls: cards.polls, tasks: cards.tasks, receipts: await this.receipts(channel, u.mid) };
     });
+    // only once it's saved: the sender's screen asks for the ticks at once, and must see this read
+    if (readNew) publishChange({ t: 'receipts', tenant_id: u.tid, channel_id: id, volunteer_id: u.mid });
+    return out;
   }
 
   /**
@@ -260,8 +304,9 @@ export class MessagesController {
       if (!old) throw new BadRequestException('This message id is already used');
       return old;
     }
-    // the notification is queued after the message is saved: if the database is briefly full, once more a moment later
-    await this.alerts.sent(u, id, fresh)
+    // answered as soon as it's saved (the sender's ✓); notifications are queued after, without making them wait.
+    // If the database is briefly full, once more a moment later
+    void this.alerts.sent(u, id, fresh)
       .catch(() => new Promise((r) => setTimeout(r, 2000)).then(() => this.alerts.sent(u, id, fresh)))
       .catch((e) => this.log.warn(`Chat notification not queued for ${id}: ${(e as Error).message}`));
     return fresh;

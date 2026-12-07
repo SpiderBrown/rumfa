@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Delete, Get, HttpCode, NotFoundException, Param, ParseUUIDPipe, Post, Query, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, Get, HttpCode, NotFoundException, Param, ParseUUIDPipe, Post, Query, ServiceUnavailableException, Logger } from '@nestjs/common';
 import { ApiBearerAuth, ApiProperty, ApiPropertyOptional, ApiTags } from '@nestjs/swagger';
 import { IsIn, IsOptional, IsString, IsUUID, MaxLength } from 'class-validator';
 import { CurrentUser } from '../auth/decorators';
@@ -29,6 +29,7 @@ class ChannelCallDto {
 @ApiBearerAuth()
 @Controller('channels')
 export class MessagesController {
+  private readonly log = new Logger('chat');
   constructor(private readonly db: Db, private readonly providers: ProvidersService, private readonly appCalls: AppCallsService,
               private readonly alerts: MessageAlerts) {}
 
@@ -259,7 +260,10 @@ export class MessagesController {
       if (!old) throw new BadRequestException('This message id is already used');
       return old;
     }
-    await this.alerts.sent(u, id, fresh).catch(() => undefined);
+    // the notification is queued after the message is saved: if the database is briefly full, once more a moment later
+    await this.alerts.sent(u, id, fresh)
+      .catch(() => new Promise((r) => setTimeout(r, 2000)).then(() => this.alerts.sent(u, id, fresh)))
+      .catch((e) => this.log.warn(`Chat notification not queued for ${id}: ${(e as Error).message}`));
     return fresh;
   }
 }

@@ -5,7 +5,7 @@
 //  - Each member's part of a group task is their own task (on their Tasks tab), where they say how far they are.
 //  - The chat shows a card for each: the poll's answers so far, the team's progress. Who answered what, and who
 //    has not started, is shown to the leader only.
-import { BadRequestException, Body, Controller, ForbiddenException, HttpCode, NotFoundException, Param, ParseUUIDPipe, Post } from '@nestjs/common';
+import { BadRequestException, Body, Controller, ForbiddenException, HttpCode, NotFoundException, Param, ParseUUIDPipe, Post, Logger } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiProperty, ApiPropertyOptional, ApiTags } from '@nestjs/swagger';
 import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsIn, IsInt, IsOptional, IsString, IsUUID, Length, MaxLength, Min } from 'class-validator';
 import { CurrentUser } from '../auth/decorators';
@@ -103,6 +103,7 @@ export async function chatCards(db: Db, me: string, lead: boolean, messageIds: s
 @ApiBearerAuth()
 @Controller('channels')
 export class ChatToolsController {
+  private readonly log = new Logger('chat');
   constructor(private readonly db: Db, private readonly alerts: MessageAlerts) {}
 
   /** The chat as the caller may open it (row-level security decides), and whether they lead it */
@@ -135,7 +136,10 @@ export class ChatToolsController {
       return m;
     });
     if (!msg) return this.again(u, d.clientId);
-    await this.alerts.sent(u, id, msg).catch(() => undefined);
+    // the notification is queued after the message is saved: if the database is briefly full, once more a moment later
+    await this.alerts.sent(u, id, msg)
+      .catch(() => new Promise((r) => setTimeout(r, 2000)).then(() => this.alerts.sent(u, id, msg)))
+      .catch((e) => this.log.warn(`Chat notification not queued for ${id}: ${(e as Error).message}`));
     return msg;
   }
 

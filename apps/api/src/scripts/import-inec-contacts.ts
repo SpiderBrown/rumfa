@@ -3,6 +3,7 @@
 //   - one LGA directory PDF per state: LGA office addresses
 // plus the INEC Citizens Contact Centre hotlines. Records are tagged source_type = 'official', shared by all
 // tenants, and enter as 'pending' until a test call succeeds. Re-running updates records, never duplicates.
+// Offices listed without a phone number are left out (a contact is for calling).
 // Usage: node dist/scripts/import-inec-contacts [--states 18,19]
 import { arg, log, withDb } from './run';
 
@@ -14,7 +15,10 @@ const esm = new Function('s', 'return import(s)') as (s: string) => Promise<any>
 
 void withDb(async (q) => {
   const stateFilter = arg('--states')?.split(',') ?? null;
+  let noPhone = 0;
   const upsert = async (c: Record<string, unknown>) => {
+    // a contact is for calling: offices listed without a phone number are left out
+    if (!c.phone) { noPhone++; return; }
     const row: Record<string, unknown> = { source_type: 'official', status: 'pending', ...c };
     const cols = Object.keys(row);
     await q(`insert into public.authority_contacts (tenant_id, fetched_at, ${cols.join(', ')}) values (null, now(), ${cols.map((_, i) => `$${i + 1}`).join(', ')})
@@ -62,8 +66,7 @@ void withDb(async (q) => {
     }
   }
   if (unmatched.length) log('contacts', `LGA names to review (${unmatched.length})`, unmatched);
-
-
+  if (noPhone) log('contacts', `${noPhone} offices left out: no phone number listed`);
   log('contacts', 'INEC import finished');
 });
 

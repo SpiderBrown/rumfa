@@ -23,7 +23,7 @@ class ContactDto {
   @ApiProperty({ enum: AGENCIES }) @IsIn(AGENCIES) agency: string;
   @ApiProperty({ example: 'Resident Electoral Commissioner' }) @IsString() @Length(2, 120) title: string;
   @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(120) person?: string;
-  @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(20) phone?: string;
+  @ApiProperty({ example: '0803 000 0000', description: 'Required: a contact is for calling' }) @IsString() @Length(7, 20, { message: 'Give a phone number' }) phone: string;
   @ApiPropertyOptional({ description: 'Empty to remove' }) @IsOptional() @Matches(/^$|^[^@\s]+@[^@\s]+\.[^@\s]+$/, { message: 'Check the email' }) @MaxLength(200) email?: string;
   @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(300) address?: string;
   @ApiProperty({ enum: LEVELS }) @IsIn(LEVELS) level: (typeof LEVELS)[number];
@@ -121,12 +121,11 @@ export class PlatformContactsController {
       if (!(await this.db.system(`select 1 from public.${table} where code = $1`, [d.areaCode])).length) throw new BadRequestException('Unknown place');
     }
     const blank = (x?: string | null) => (x && x.trim() ? x.trim() : null);
-    let phone = blank(d.phone);
-    if (phone) {
-      phone = normaliseNgPhone(phone) ?? (/^\+?\d{7,15}$/.test(phone) ? phone : null);
-      if (!phone) throw new BadRequestException('Check the phone number');
-    }
-    if (!phone && !blank(d.email) && !blank(d.address)) throw new BadRequestException('Give a phone number, an email or an address');
+    // A contact is for calling: every one has a phone number (an old one without must get one when edited)
+    const raw = blank(d.phone);
+    if (!raw) throw new BadRequestException('Give a phone number');
+    const phone = normaliseNgPhone(raw) ?? (/^\+?\d{7,15}$/.test(raw) ? raw : null);
+    if (!phone) throw new BadRequestException('Check the phone number');
     return { person: blank(d.person), phone, email: blank(d.email), address: blank(d.address), notes: blank(d.notes) };
   }
 }

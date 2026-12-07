@@ -35,12 +35,6 @@ interface Form {
           <mat-option value="NG">National only</mat-option>
           @for (s of states(); track s.code) { <mat-option [value]="s.code">{{ s.name }}</mat-option> }
         </mat-select></mat-form-field>
-      <mat-form-field class="narrow" subscriptSizing="dynamic"><mat-label>Phone</mat-label>
-        <mat-select [ngModel]="phoneFilter()" (ngModelChange)="phoneFilter.set($event)">
-          <mat-option value="">Any</mat-option>
-          <mat-option value="with">Has a phone number</mat-option>
-          <mat-option value="without">No phone number</mat-option>
-        </mat-select></mat-form-field>
       <mat-form-field class="narrow" subscriptSizing="dynamic"><mat-label>Search</mat-label>
         <input matInput [(ngModel)]="q" (ngModelChange)="search.set($event)" placeholder="Agency, title, name, place" /></mat-form-field>
       @if (api.canEdit && !form()) { <button mat-flat-button (click)="startNew()"><mat-icon>add</mat-icon> Add contact</button> }
@@ -79,7 +73,7 @@ interface Form {
           }
         </div>
         <div class="row">
-          <mat-form-field><mat-label>Phone</mat-label><input matInput [(ngModel)]="f.phone" placeholder="e.g. 0803 000 0000" /></mat-form-field>
+          <mat-form-field><mat-label>Phone</mat-label><input matInput [(ngModel)]="f.phone" required type="tel" placeholder="e.g. 0803 000 0000" /></mat-form-field>
           <mat-form-field><mat-label>Email (optional)</mat-label><input matInput [(ngModel)]="f.email" /></mat-form-field>
           <mat-form-field class="wide"><mat-label>Address (optional)</mat-label><input matInput [(ngModel)]="f.address" /></mat-form-field>
         </div>
@@ -157,12 +151,9 @@ export class ContactsPage {
   stateFilter = '';
   q = '';
   search = signal('');
-  /** '' any, 'with' or 'without' a phone number (seeded ones often have none) */
-  phoneFilter = signal<'' | 'with' | 'without'>('');
   shown = computed(() => {
-    const f = this.search().trim().toLowerCase(), ph = this.phoneFilter();
-    return this.items().filter((k) => (!ph || (ph === 'with') === !!k.phone)
-      && (!f || [k.agency, k.title, k.person_name, k.area_name, k.area_code, k.phone].join(' ').toLowerCase().includes(f)));
+    const f = this.search().trim().toLowerCase();
+    return f ? this.items().filter((k) => [k.agency, k.title, k.person_name, k.area_name, k.area_code, k.phone].join(' ').toLowerCase().includes(f)) : this.items();
   });
   /** Ticked contacts; only ones still shown stay ticked when the filters change */
   picked = signal(new Set<string>());
@@ -222,6 +213,7 @@ export class ContactsPage {
     const areaCode = { national: 'NG', state: f.state, lga: f.lga, ward: f.ward }[f.level];
     if (!f.title.trim()) { this.ui.toast('Give the title or office'); return; }
     if (!areaCode) { this.ui.toast(`Pick the ${f.level === 'lga' ? 'LGA' : f.level}`); return; }
+    if (!f.phone.trim()) { this.ui.toast('Give a phone number: a contact is for calling'); return; }
     const body = { agency: f.agency, title: f.title, person: f.person, phone: f.phone, email: f.email, address: f.address,
       level: f.level, areaCode, status: f.status, notes: f.notes };
     this.busy.set(true);

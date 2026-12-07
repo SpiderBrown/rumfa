@@ -486,9 +486,11 @@ describe('Rumfa Console (e2e)', () => {
     await http.delete(api(`/platform/contacts/${c.id}`)).set(as(owner)).expect(204);
     expect((await http.get(api('/contacts')).set(as(clientAdmin)).expect(200)).body.some((k: any) => k.id === c.id)).toBe(false);
 
-    // Many at once (seeded ones without phones): never-called ones are erased, a called one is kept for its call
+    // A contact is for calling: none without a phone, not even with an address
+    await http.post(api('/platform/contacts')).set(as(owner)).send({ agency: 'INEC', title: 'LGA office', level: 'state', areaCode: '19', address: 'Kano' }).expect(400);
+    // Many at once: never-called ones are erased, a called one is kept for its call
     const mk = async (title: string) => (await http.post(api('/platform/contacts')).set(as(owner))
-      .send({ agency: 'INEC', title, level: 'state', areaCode: '19', address: 'INEC office, Kano' }).expect(201)).body.id;
+      .send({ agency: 'INEC', title, level: 'state', areaCode: '19', phone: '0803111' + String(title.length).padStart(4, '0') }).expect(201)).body.id;
     const ids = [await mk('Bulk A'), await mk('Bulk B'), await mk('Bulk C')];
     await ds.query(`insert into public.calls (tenant_id, route, contact_id) select tenant_id, 'bridged', $2 from public.volunteers where id = $1`, [ADMIN, ids[2]]);
     await http.post(api('/platform/contacts/delete')).set(as(clientAdmin)).send({ ids }).expect(401);

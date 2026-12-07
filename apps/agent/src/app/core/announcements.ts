@@ -46,7 +46,26 @@ export class Announcements {
     if (r) this.unread.set(r.unread); else this.unread.update((n) => Math.max(0, n - fresh.length));
   }
 
-  async audioUrl(id: string) {
-    return (await this.api.post<{ url: string }>('/media/view-url', { kind: 'announcement', id })).url;
+  /**
+   * The recording, ready to play: downloaded first and given its real type (a voice message is a phone-quality WAV),
+   * so a storage that sends it without an audio type still plays, and a link that fails says why instead of the
+   * player's "no supported source". Kept for this session: playing it again needs no download.
+   */
+  private played = new Map<string, string>();
+  async audioUrl(id: string): Promise<string> {
+    const kept = this.played.get(id);
+    if (kept) return kept;
+    const { url } = await this.api.post<{ url: string }>('/media/view-url', { kind: 'announcement', id });
+    let res: Response;
+    try { res = await fetch(url); } catch { throw new Error('Could not download the recording. Check your connection and try again.'); }
+    if (!res.ok) throw new Error(res.status === 404 || res.status === 400 ? 'The recording is not there any more. Ask the sender to send it again.'
+      : `Could not download the recording (error ${res.status}). Try again.`);
+    const bytes = await res.blob();
+    const head = new Uint8Array(await bytes.slice(0, 12).arrayBuffer());
+    const isWav = String.fromCharCode(...head.slice(0, 4)) === 'RIFF' && String.fromCharCode(...head.slice(8, 12)) === 'WAVE';
+    const type = isWav ? 'audio/wav' : bytes.type && bytes.type !== 'application/octet-stream' ? bytes.type : 'audio/mpeg';
+    const local = URL.createObjectURL(new Blob([bytes], { type }));
+    this.played.set(id, local);
+    return local;
   }
 }

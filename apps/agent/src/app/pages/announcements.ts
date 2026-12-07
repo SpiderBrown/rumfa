@@ -102,7 +102,13 @@ export default class AnnouncementsPage implements OnDestroy {
       this.audio = el; this.playing.set(a.id);
       el.onended = () => this.playing.set(null);
       await el.play();
-    } catch (e) { this.playing.set(null); await this.ui.error(e); }
+    } catch (e) {
+      this.playing.set(null);
+      // The player's own words ("no supported source") don't help anyone: say what to do
+      const msg = e instanceof Error && /supported source|NotSupported|decode/i.test(`${e.name} ${e.message}`)
+        ? 'This phone could not play the recording. Update the app, or ask the sender to record it again.' : e;
+      await this.ui.error(msg instanceof Error ? msg : new Error(String(msg)));
+    }
   }
 
   async message(a: Announcement) {

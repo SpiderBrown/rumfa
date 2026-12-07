@@ -1,6 +1,6 @@
 import { BadRequestException, Body, Controller, Get, HttpCode, NotFoundException, Param, ParseUUIDPipe, Post } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiProperty, ApiPropertyOptional, ApiTags } from '@nestjs/swagger';
-import { ArrayMinSize, IsArray, IsIn, IsInt, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
+import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsIn, IsInt, IsOptional, IsString, IsUUID, Max, MaxLength, Min } from 'class-validator';
 import { CurrentUser, Roles } from '../auth/decorators';
 import type { AuthUser } from '../auth/auth.types';
 import { Db } from '../database/db.service';
@@ -15,11 +15,17 @@ class AudienceDto {
   @ApiProperty() @IsString() @MaxLength(20) area: string;
   @ApiProperty({ enum: ['coordinator', 'agent', 'volunteer'], isArray: true }) @IsArray() @ArrayMinSize(1) @IsIn(['coordinator', 'agent', 'volunteer'], { each: true }) roles: string[];
 }
+class PreviewDto extends AudienceDto {
+  @ApiPropertyOptional({ type: [String] }) @IsOptional() @IsArray() @ArrayMaxSize(3000) @IsUUID('4', { each: true }) ids?: string[];
+}
 class AnnounceDto extends AudienceDto {
   @ApiProperty({ description: 'From POST /media/upload-url (kind announcement): a WAV or MP3' }) @IsString() @MaxLength(300) audioPath: string;
   @ApiPropertyOptional() @IsOptional() @IsInt() @Min(1) @Max(120) durationS?: number;
   @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(120) title?: string;
   @ApiPropertyOptional({ description: 'Hours to keep trying people out of network' }) @IsOptional() @IsInt() @Min(1) @Max(12) hours?: number;
+  @ApiPropertyOptional({ type: [String], description: 'Only these people (of the roles, in the area): the list on My field team' })
+  @IsOptional() @IsArray() @ArrayMaxSize(3000) @IsUUID('4', { each: true }) ids?: string[];
+  @ApiPropertyOptional({ description: 'Also ring their phones (when Africa\'s Talking voice is set up); default yes' }) @IsOptional() @IsBoolean() call?: boolean;
 }
 
 /**
@@ -37,8 +43,9 @@ export class AnnouncementsController {
 
   @Post('preview') @HttpCode(200)
   @ApiOperation({ summary: 'Who a voice message to these roles in this area would call' })
-  async preview(@CurrentUser() u: AuthUser, @Body() d: AudienceDto) {
+  async preview(@CurrentUser() u: AuthUser, @Body() d: PreviewDto) {
     const a = await this.appCalls.groupAudience(u, d.area, d.roles, ANNOUNCE_MAX);
+    if (d.ids) { const pick = new Set(d.ids); a.people = a.people.filter((p) => pick.has(p.id)); a.more = false; }
     return { count: a.people.length, more: a.more, names: a.people.slice(0, 5).map((p) => p.full_name), canCall: this.providers.atVoiceReady() };
   }
 
@@ -47,9 +54,11 @@ export class AnnouncementsController {
   async send(@CurrentUser() u: AuthUser, @Body() d: AnnounceDto) {
     if (!d.audioPath.startsWith(`${u.tid}/announcement/`)) throw new BadRequestException('Record the message first');
     const a = await this.appCalls.groupAudience(u, d.area, d.roles, ANNOUNCE_MAX);
+    // A picked list: only those of them (still in the area and the roles)
+    if (d.ids) { const pick = new Set(d.ids); a.people = a.people.filter((p) => pick.has(p.id)); a.more = false; }
     if (!a.people.length) throw new BadRequestException('Nobody to send it to there');
     if (a.more) throw new BadRequestException(`Up to ${ANNOUNCE_MAX} people in one message. Choose a smaller area or fewer roles.`);
-    const canCall = this.providers.atVoiceReady();
+    const canCall = this.providers.atVoiceReady() && d.call !== false;
     const r = await this.db.systemTx(async (q) => {
       // Without phone calls the message is done once it is in the app (nothing left waiting as "sending")
       const [m] = await q(
@@ -75,7 +84,13 @@ export class AnnouncementsController {
   list(@CurrentUser() u: AuthUser) {
     return this.db.system(
       `select a.id, a.title, a.area_code, a.roles, a.duration_s, a.status, a.created_at, a.ends_at, v.full_name as sender,
-              (select json_object_agg(status, n) from (select status, count(*)::int n from public.voice_announcement_calls c where c.announcement_id = a.id group by status) s) as counts
+              (select json_object_agg(status, n) from (select status, count(*)::int n from public.voice_announcement_calls c where c.announcement_id = a.id group by status) s) as counts,
+              -- in the app: everyone it went to (their announcements inbox), and how many have seen it. Not for messages sent
+              -- before the inbox (copied in under their own id, already marked seen): nothing real to count
+              (select count(*)::int from public.announcement_recipients r join public.announcements x on x.id = r.announcement_id
+                where x.voice_announcement_id = a.id and x.id <> a.id) as in_app,
+              (select count(*)::int from public.announcement_recipients r join public.announcements x on x.id = r.announcement_id
+                where x.voice_announcement_id = a.id and x.id <> a.id and r.seen_at is not null) as seen
          from public.voice_announcements a join public.volunteers v on v.id = a.created_by
         where a.tenant_id = $1 and (a.created_by = $2 or $3) order by a.created_at desc limit 20`,
       [u.tid, u.mid, ['supervisor', 'admin'].includes(u.role)]);

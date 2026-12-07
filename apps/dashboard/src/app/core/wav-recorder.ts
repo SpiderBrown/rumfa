@@ -4,6 +4,8 @@
  * About 16 KB a second: a one-minute message is under 1 MB.
  */
 export class WavRecorder {
+  /** 8000: phone calls (Africa's Talking plays it); 16000: voice notes in chats (clearer, still small) */
+  constructor(private readonly outRate = 8000) {}
   private ctx: AudioContext | null = null;
   private stream: MediaStream | null = null;
   private node: ScriptProcessorNode | null = null;
@@ -40,8 +42,8 @@ export class WavRecorder {
     let o = 0;
     for (const c of this.chunks) { all.set(c, o); o += c.length; }
     this.chunks = []; this.startedAt = 0;
-    const pcm = downsample(all, this.rate, 8000);
-    return { blob: wav(pcm, 8000), seconds: Math.round(pcm.length / 8000) };
+    const pcm = downsample(all, this.rate, this.outRate);
+    return { blob: wav(pcm, this.outRate), seconds: Math.round(pcm.length / this.outRate) };
   }
 
   cancel() { void this.stop(); }

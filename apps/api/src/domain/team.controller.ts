@@ -30,6 +30,8 @@ class AnnounceDto {
   @ApiProperty({ enum: ['all', 'coordinators', 'list'] }) @IsIn(['all', 'coordinators', 'list']) audience: 'all' | 'coordinators' | 'list';
   @ApiPropertyOptional({ type: [String], description: 'For audience "list": who exactly' }) @IsOptional() @IsArray() @ArrayMaxSize(2000) @IsUUID('4', { each: true }) ids?: string[];
   @ApiProperty() @IsString() @Length(2, 480) text: string;
+  @ApiPropertyOptional({ enum: ['agent', 'volunteer', 'coordinator'], isArray: true, description: 'With audience "all": only these roles (default all three)' })
+  @IsOptional() @IsArray() @IsIn(['agent', 'volunteer', 'coordinator'], { each: true }) roles?: string[];
 }
 
 const FIELD = ['agent', 'volunteer', 'coordinator'];
@@ -159,7 +161,7 @@ export class TeamController {
          from public.volunteers v
         where v.tenant_id = $1 and v.status in ('active', 'invited') and v.role = any($2) and (v.area_code like $3 or v.area_code = $4)
           and v.id <> $5 and ($6::text <> 'coordinators' or v.role = 'coordinator') and ($7::uuid[] is null or v.id = any($7))`,
-      [u.tid, FIELD, prefix, d.area, u.mid, d.audience, d.audience === 'list' ? d.ids : null]);
+      [u.tid, d.audience === 'all' && d.roles?.length ? d.roles : FIELD, prefix, d.area, u.mid, d.audience, d.audience === 'list' ? d.ids : null]);
     if (!people.length) throw new BadRequestException('Nobody to send to in that area');
     // In everyone's announcements inbox (any level, not a chat group they may not be in), with a notification;
     // by SMS too, to those not seen in the app for a while, only when the client turned that on (Settings → Automatic SMS)

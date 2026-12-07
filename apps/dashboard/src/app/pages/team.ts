@@ -22,6 +22,11 @@ interface Team {
 }
 
 /** What each need means, in the order they matter; colours shared by the cards and the chips */
+/** One announcement in the "Recent" list: text or voice; seen by; a voice message's phone calls */
+interface SentAnnouncement {
+  id: string; kind: 'text' | 'voice'; body: string; area_code: string; created_at: string; duration_s: number | null; copied: boolean;
+  sender: string | null; sent: number; seen: number; voice_id: string | null; voice_status: string | null; calls: Record<string, number> | null;
+}
 const NEED: Record<Need, { name: string; hint: string; cls: string }> = {
   callback: { name: 'Asked for a call', hint: 'waiting for someone to ring', cls: 'n-call' },
   notin: { name: 'Not checked in', hint: 'no check-in at their unit yet', cls: 'n-urgent' },
@@ -42,51 +47,106 @@ const CHILD_NAME: Record<string, string> = { state: 'States', lga: 'LGAs', ward:
   template: `
   <div class="page">
     <header class="head">
-      <div>
-        <p class="muted sm b">{{ t()?.counts?.people ?? 0 }} people in the field · {{ areaPath() }}</p>
-        <h1>My field team</h1>
-        @if (stack().length > 1) {
-          <button class="back" (click)="up()"><mat-icon>arrow_back</mat-icon> Back to {{ stack()[stack().length - 2].name }}</button>
-        } @else { <p class="muted">Who needs a call right now. Everyone in your area, by what they need.</p> }
-      </div>
-      <div class="head-r">
-        @if (canGroupCall()) {
-          <button mat-stroked-button (click)="openVoice()"><mat-icon>record_voice_over</mat-icon> Voice message</button>
-          <button mat-stroked-button (click)="openGroup()"><mat-icon>groups</mat-icon> Group call</button>
-        }
-        <button mat-flat-button (click)="openAnnounce()"><mat-icon>campaign</mat-icon> Send announcement</button>
-      </div>
+      <h1>My field team</h1>
+      <p class="muted">Who needs a call right now, in your area, by what they need.</p>
     </header>
 
-    <!-- One message to the team: app first, SMS for anyone not in the app lately -->
+    <!-- Where you are: the path (click to go back up), the sub-area picker, and what you can do here -->
+    <div class="areabar r-card">
+      <mat-icon class="pin" aria-hidden="true">place</mat-icon>
+      <nav class="crumbs" aria-label="Area">
+        @for (s of stack(); track s.code; let i = $index, last = $last) {
+          @if (last) { <b>{{ s.name }}</b> } @else { <button class="crumb" (click)="goTo(i)">{{ s.name }}</button><mat-icon class="sep" aria-hidden="true">chevron_right</mat-icon> }
+        }
+      </nav>
+      @if (t()?.children?.length) {
+        <select class="sub" [ngModel]="child() ?? ''" (ngModelChange)="setChild($event || null)" [attr.aria-label]="'Show one of the ' + childName()">
+          <option value="">All {{ childName().toLowerCase() }}</option>
+          @for (k of t()!.children; track k.code) { <option [value]="k.code">{{ k.name }}{{ k.todo ? ' · ' + k.todo + ' to follow up' : '' }}</option> }
+        </select>
+        @if (child() && t()!.childLevel !== 'pu') { <button mat-button class="open" (click)="go(child()!, childLabel())">Open {{ childLabel() }} <mat-icon iconPositionEnd>chevron_right</mat-icon></button> }
+      }
+      <span class="muted sm people">{{ t()?.counts?.people ?? 0 }} people</span>
+      <span class="spacer"></span>
+      @if (canGroupCall()) { <button mat-stroked-button (click)="openGroup()"><mat-icon>groups</mat-icon> Group call</button> }
+      <button mat-flat-button (click)="openAnnounce()"><mat-icon>campaign</mat-icon> Announce</button>
+    </div>
+
+    <!-- Announce: one message box, like a chat app: type it, or record it. It goes to each person's Announcements in the
+         app (any level) with a notification; voice can also ring phones, text can also go by SMS (Settings) -->
     @if (announcing()) {
-      <section class="r-card announce" aria-label="Announcement">
-        <div class="a-head"><h2>Announcement to {{ audienceName() }}</h2>
-          <button mat-icon-button (click)="announcing.set(false)" aria-label="Close"><mat-icon>close</mat-icon></button></div>
-        <div class="r-seg" role="radiogroup" aria-label="Who it goes to">
-          @for (a of audiences(); track a.id) {
-            <button role="radio" [class.on]="audience() === a.id" [attr.aria-checked]="audience() === a.id" (click)="audience.set(a.id)" [disabled]="!a.count">{{ a.label }}</button>
+      <aside class="drawer" role="dialog" aria-label="Announce">
+        <div class="a-head"><h2>Announce to {{ groupAreaName() }}</h2>
+          <button mat-icon-button (click)="closeAnnounce()" aria-label="Close"><mat-icon>close</mat-icon></button></div>
+        <div class="dtabs" role="tablist">
+          <button role="tab" [class.on]="annTab() === 'write'" [attr.aria-selected]="annTab() === 'write'" (click)="annTab.set('write')">Write</button>
+          <button role="tab" [class.on]="annTab() === 'sent'" [attr.aria-selected]="annTab() === 'sent'" (click)="annTab.set('sent'); loadSent()">Sent{{ sentList().length ? ' (' + sentList().length + ')' : '' }}</button>
+        </div>
+        @if (annTab() === 'write') {
+        <div class="g-roles" role="group" aria-label="Who it goes to">
+          <span class="sm b">Who</span>
+          @for (r of groupRoles; track r.id) {
+            <label class="chk"><input type="checkbox" [checked]="annRoles().includes(r.id)" (change)="toggleAnnRole(r.id)" /> {{ r.label }}</label>
+          }
+          <label class="chk" [class.muted]="!listIds().length"><input type="checkbox" [checked]="onlyList()" [disabled]="!listIds().length" (change)="toggleOnlyList()" />
+            Only those in the list below ({{ listIds().length }})</label>
+        </div>
+        <div class="composer">
+          @if (recording()) {
+            <div class="recbar"><span class="pulse" aria-hidden="true"></span><span class="grow sm">Recording… speak now · {{ recSecs() }}s (up to 60)</span>
+              <button mat-flat-button class="stop" (click)="stopRec()"><mat-icon>stop</mat-icon> Stop</button></div>
+          } @else if (clip(); as c) {
+            <div class="clip"><mat-icon class="mic-on">mic</mat-icon><audio [src]="c.url" controls></audio><span class="muted sm">{{ c.seconds }} s</span>
+              <button mat-icon-button (click)="startRec()" matTooltip="Record again" aria-label="Record again"><mat-icon>replay</mat-icon></button>
+              <button mat-icon-button (click)="dropClip()" matTooltip="Delete the recording" aria-label="Delete the recording"><mat-icon>delete</mat-icon></button></div>
+            <input class="vtitle" maxlength="120" [(ngModel)]="voiceTitle" placeholder="Title (optional), e.g. Polls close at 2:30" aria-label="Title" />
+          } @else {
+            <!-- Type it, or record it: the record button sits right under the box, small but in colour -->
+            <textarea class="msgbox" rows="3" maxlength="480" [(ngModel)]="text" aria-label="Message"
+              placeholder="Type a message, e.g. Polls close at 2:30. Send your turnout figure now, then stay at your unit for the count."></textarea>
+            <div class="say-foot">
+              @if (canGroupCall()) {
+                <button class="recpill" (click)="startRec()" [disabled]="!!text.trim()"
+                  [matTooltip]="text.trim() ? 'Clear the text to record instead' : 'Up to 1 minute. Agents hear your voice in the app.'">
+                  <mat-icon>mic</mat-icon> Record voice</button>
+                <span class="muted xs">or type above</span>
+              }
+              <span class="muted xs grow-r">{{ text.length }}/480 · signed with your name</span>
+            </div>
           }
         </div>
-        <label class="field"><span>Message</span>
-          <textarea rows="3" maxlength="480" [(ngModel)]="text" placeholder="e.g. Polls close at 2:30. Send your turnout figure now, then stay at your unit for the count."></textarea>
-          <span class="muted sm">{{ text.length }}/480 · signed with your name</span></label>
         <div class="a-foot">
-          <span class="muted sm">Arrives in each person's Announcements (the megaphone in their app) with a notification.@if (api.smsAnnouncements()) { People not seen in the app for a while also get it by SMS. }</span>
-          <button mat-flat-button (click)="send()" [disabled]="text.trim().length < 2 || sending()">Send to {{ audienceCount() }}</button>
+          <span class="muted sm">
+            @if (annPreview(); as pv) { @if (pv.more) { Too many people for a voice message: choose a smaller area or fewer people. } @else if (pv.names.length) { {{ pv.count }} {{ pv.count === 1 ? 'person' : 'people' }}: {{ pv.names.join(', ') }}{{ pv.count > pv.names.length ? ' and ' + (pv.count - pv.names.length) + ' more' : '' }}. } }
+            Arrives in each person's Announcements in the app, with a notification.
+            @if (clip()) {
+              @if (annPreview()?.canCall) { <label class="chk inline"><input type="checkbox" [checked]="callPhones()" (change)="callPhones.set(!callPhones())" /> Also ring their phones and play it (paid minutes)</label> }
+            } @else if (api.smsAnnouncements()) { People not seen in the app for a while also get it by SMS (about ₦7 an SMS page each). }
+          </span>
+          <button mat-flat-button (click)="sendAnn()" [disabled]="!canSend()"><mat-icon>send</mat-icon> Send to {{ sendCount() }}</button>
         </div>
-        @if (sentNote(); as n) { <p class="sent"><mat-icon>check_circle</mat-icon>{{ n }}</p> }
-        <!-- What was sent lately, and who has seen it: those who haven't can be called -->
+        @if (sentNote(); as n) { <p class="sent"><mat-icon>check_circle</mat-icon>{{ n }} <button class="linkish" (click)="annTab.set('sent')">See who has seen it</button></p> }
+        } @else {
+        <!-- Everything sent lately, text and voice: who has seen it (call those who haven't), listen again, phone calls -->
+        @if (!sentList().length) { <p class="muted sm">Nothing sent yet from here.</p> }
         @if (sentList().length) {
           <div class="sentlist">
-            <h3>Recent announcements</h3>
             @for (x of sentList(); track x.id) {
               <div class="sx">
-                <div class="sx-main"><span class="sx-body">@if (x.kind === 'voice') { 🎤 }{{ x.body }}</span>
-                  <span class="muted xs">{{ x.created_at | date: 'd MMM, HH:mm' }} · {{ x.sender }} · to {{ x.area_code }}</span></div>
-                <button class="seen" (click)="toggleUnseen(x.id)" [attr.aria-expanded]="openUnseen() === x.id"
-                  [matTooltip]="x.seen < x.sent ? 'Show who has not seen it' : 'Everyone has seen it'">
-                  <b>{{ x.seen }}</b>/{{ x.sent }} seen</button>
+                @if (x.kind === 'voice') {
+                  <button mat-icon-button (click)="replay(x.id)" [attr.aria-label]="(playingVoice() === x.id ? 'Stop ' : 'Play ') + x.body"
+                    [matTooltip]="playingVoice() === x.id ? 'Stop' : 'Listen again'" [disabled]="loadingVoice() === x.id">
+                    <mat-icon>{{ playingVoice() === x.id ? 'stop_circle' : 'play_circle' }}</mat-icon></button>
+                } @else { <mat-icon class="kind" aria-hidden="true">chat</mat-icon> }
+                <div class="sx-main"><span class="sx-body">{{ x.body }}@if (x.kind === 'voice' && x.duration_s) { <span class="muted"> · {{ x.duration_s }}s</span> }</span>
+                  <span class="muted xs">{{ x.created_at | date: 'd MMM, HH:mm' }} · {{ x.sender }} · to {{ x.area_code }}
+                    @if (callsTotal(x)) { · {{ x.calls?.['heard'] ?? 0 }} of {{ callsTotal(x) }} heard by phone@if (x.voice_status === 'sending' && callsTrying(x)) { · {{ callsTrying(x) }} still trying } }</span></div>
+                @if (x.voice_status === 'sending' && x.voice_id) { <button mat-button (click)="cancelVoice(x.voice_id)">Stop calls</button> }
+                @if (x.copied) { <span class="muted xs nowrap" matTooltip="Sent before Rumfa kept who has seen announcements">In the app</span> }
+                @else {
+                  <button class="seen" (click)="toggleUnseen(x.id)" [attr.aria-expanded]="openUnseen() === x.id"
+                    [matTooltip]="x.seen < x.sent ? 'Show who has not seen it' : 'Everyone has seen it'"><b>{{ x.seen }}</b>/{{ x.sent }} seen</button>
+                }
               </div>
               @if (openUnseen() === x.id) {
                 <div class="unseen">
@@ -97,57 +157,13 @@ const CHILD_NAME: Record<string, string> = { state: 'States', lga: 'LGAs', ward:
             }
           </div>
         }
-      </section>
-    }
-
-
-
-    <!-- Voice message: record once; everyone chosen gets a phone call that plays it (tried again if out of network) -->
-    @if (voicing()) {
-      <section class="r-card announce" aria-label="Voice message">
-        <div class="a-head"><h2>Voice message to {{ groupAreaName() }}</h2>
-          <button mat-icon-button (click)="closeVoice()" aria-label="Close"><mat-icon>close</mat-icon></button></div>
-        <p class="muted sm">Record up to a minute. Each person gets a phone call that plays it, then hangs up. Anyone out of network is called again every 10 minutes, up to 4 times in 3 hours.</p>
-        <div class="rec">
-          @if (recording()) {
-            <button mat-flat-button class="stop" (click)="stopRec()"><mat-icon>stop</mat-icon> Stop · {{ recSecs() }}s</button>
-            <span class="pulse" aria-hidden="true"></span><span class="sm">Recording… speak now</span>
-          } @else if (clip(); as c) {
-            <audio [src]="c.url" controls></audio><span class="muted sm">{{ c.seconds }} s</span>
-            <button mat-button (click)="startRec()"><mat-icon>mic</mat-icon> Record again</button>
-          } @else {
-            <button mat-flat-button (click)="startRec()"><mat-icon>mic</mat-icon> Start recording</button>
-          }
-        </div>
-        <div class="g-roles">
-          <span class="sm b">Who</span>
-          @for (r of groupRoles; track r.id) {
-            <label class="chk"><input type="checkbox" [checked]="gRoles().includes(r.id)" (change)="toggleGroupRole(r.id)" /> {{ r.label }}</label>
-          }
-        </div>
-        <div class="a-foot">
-          <span class="muted sm">@if (vPreview(); as pv) { {{ pv.more ? 'Too many people: choose a smaller area or fewer roles.' : pv.count + (pv.count === 1 ? ' person' : ' people') + ' will get it' + (pv.names.length ? ': ' + pv.names.join(', ') + (pv.count > pv.names.length ? ' and ' + (pv.count - pv.names.length) + ' more' : '') : '.') }}
-            <br>@if (pv.canCall) { It arrives in the app's area chat at once, and each also gets a phone call that plays it. } @else { It arrives in the app's area chat at once. <b>Phone calls are off until Africa's Talking voice is set up.</b> } } @else { Counting… }</span>
-          <button mat-flat-button (click)="sendVoice()" [disabled]="!clip() || recording() || vSending() || !vPreview()?.count || vPreview()?.more"><mat-icon>send</mat-icon> Send to {{ vPreview()?.count ?? '…' }}</button>
-        </div>
-        @if (voiceList().length) {
-          <div class="vlist">
-            <p class="sm b">Recent voice messages</p>
-            @for (m of voiceList(); track m.id) {
-              <div class="vrow">
-                <span class="grow"><b>{{ m.title }}</b> <span class="muted xs">· {{ m.created_at | ago }} · {{ m.sender }}</span></span>
-                <span class="xs">@if (total(m)) { {{ heard(m) }} of {{ total(m) }} heard by phone } @else { In the app chat }{{ m.status === 'sending' && trying(m) ? ' · ' + trying(m) + ' still trying' : '' }}</span>
-                @if (m.status === 'sending') { <button mat-button (click)="cancelVoice(m.id)">Stop</button> } @else { <span class="muted xs">{{ m.status === 'cancelled' ? 'Stopped' : 'Done' }}</span> }
-              </div>
-            }
-          </div>
         }
-      </section>
+      </aside>
     }
 
     <!-- Group call: everyone of the chosen roles in an area, in the app first; phones only if you say so -->
     @if (grouping() || group.state()) {
-      <section class="r-card announce" aria-label="Group call">
+      <aside class="drawer" role="dialog" aria-label="Group call">
         @if (group.state(); as g) {
           <div class="a-head"><h2>{{ g.title }} · {{ group.joined().length }} of {{ g.people.length }} joined</h2>
             <button mat-flat-button (click)="group.end(); grouping.set(false)"><mat-icon>call_end</mat-icon> End call</button></div>
@@ -178,119 +194,163 @@ const CHILD_NAME: Record<string, string> = { state: 'States', lga: 'LGAs', ward:
             <button mat-flat-button (click)="startGroup()" [disabled]="!gPreview()?.people?.length || gPreview()?.more || starting()"><mat-icon>call</mat-icon> Start group call</button>
           </div>
         }
-      </section>
+      </aside>
     }
 
-    <!-- What needs following up: each is a filter for the list -->
-    <section class="needs" role="tablist" aria-label="Follow up">
-      <button class="need r-focus" role="tab" [class.on]="filter() === 'any'" [attr.aria-selected]="filter() === 'any'" (click)="filter.set('any')">
-        <b>{{ t()?.counts?.any ?? 0 }}</b><span class="n-name">Need follow-up</span><span class="muted xs">everything below</span></button>
-      @for (n of order; track n) {
-        <button class="need r-focus" role="tab" [class]="'need r-focus ' + needInfo[n].cls" [class.on]="filter() === n" [attr.aria-selected]="filter() === n" (click)="filter.set(n)">
-          <b>{{ t()?.counts?.[n] ?? 0 }}</b><span class="n-name">{{ needInfo[n].name }}</span><span class="muted xs">{{ needInfo[n].hint }}</span></button>
-      }
-    </section>
-
-    <!-- Sub-areas: their coordinator and how they are doing; click to see only theirs, Open to go in -->
-    @if (t()?.children?.length) {
-      <section aria-label="Sub-areas">
-        <div class="row-head"><h2>{{ childName() }}</h2><span class="muted sm">{{ child() ? 'Showing ' + childLabel() + ' only · click it again for all' : 'Click one to see only its people' }}</span></div>
-        <div class="kids">
-          @for (k of t()!.children; track k.code) {
-            <div class="kid" [class.on]="child() === k.code">
-              <button class="k-main r-focus"  (click)="pickChild(k.code)" [attr.aria-pressed]="child() === k.code">
-                <b>{{ k.name }}</b>
-                <span class="muted xs">{{ k.coordinator ? 'Coordinator: ' + k.coordinator.full_name : 'No coordinator yet' }}</span>
-                @if (k.agents) {
-                  <span class="k-bar"><span class="bar" aria-hidden="true"><span [style.width.%]="pct(k.inPlace, k.agents)"></span></span><span class="xs">{{ pct(k.inPlace, k.agents) }}% in place</span></span>
-                }
-                <span class="xs" [class.bad]="k.todo" [class.good]="!k.todo">{{ k.todo ? k.todo + ' to follow up' : 'All good' }}</span>
-              </button>
-              @if (t()!.childLevel !== 'pu') { <button class="k-open" (click)="go(k.code, k.name)" [attr.aria-label]="'Open ' + k.name">Open <mat-icon>chevron_right</mat-icon></button> }
-            </div>
-          }
+    <div class="grid">
+      <div class="main">
+      <!-- What needs following up: compact chips, each a filter for the list -->
+      <div class="needs" role="tablist" aria-label="Follow up">
+        <button class="need r-focus" role="tab" [class.on]="filter() === 'any'" [attr.aria-selected]="filter() === 'any'" (click)="filter.set('any')">
+          Need follow-up <b>{{ t()?.counts?.any ?? 0 }}</b></button>
+        @for (n of order; track n) {
+          <button role="tab" [class]="'need r-focus ' + needInfo[n].cls" [class.on]="filter() === n" [attr.aria-selected]="filter() === n" (click)="filter.set(n)"
+            [matTooltip]="needInfo[n].hint">{{ needInfo[n].name }} <b>{{ t()?.counts?.[n] ?? 0 }}</b></button>
+        }
+      </div>
+      <!-- The list -->
+      <section class="r-card list" aria-label="People to follow up">
+        <div class="l-head">
+          <h2>{{ listTitle() }}</h2>
+          <button mat-button (click)="showFollowed.set(!showFollowed())">{{ showFollowed() ? 'Hide followed up' : 'Show followed up (' + followedCount() + ')' }}</button>
         </div>
+        <div class="scroll">
+          <table>
+            <thead><tr><th>Person</th><th>Where</th><th>Needs</th><th>Last heard</th><th class="r"><span class="visually-hidden">Actions</span></th></tr></thead>
+            <tbody>
+              @for (p of rows(); track p.id) {
+                <tr [class.dim]="!p.needs.length">
+                  <td><b>{{ p.full_name }}</b><div class="muted xs">{{ label(p.role) }} · {{ p.phone }}{{ p.network ? ' · ' + p.network.toUpperCase() : '' }}</div></td>
+                  <td>{{ p.place }}</td>
+                  <td><div class="chips">
+                    @for (n of p.needs; track n) { <span class="chip" [class]="'chip ' + needInfo[n].cls">{{ needInfo[n].name }}</span> }
+                    @for (f of p.followed; track f.need) { <span class="chip done" [matTooltip]="'Back on the list ' + backAt(f.at) + ' if it is still a problem'">{{ needInfo[f.need].name }} · followed up {{ f.at | ago }}</span> }
+                  </div></td>
+                  <td class="muted">{{ p.last_heard ? (p.last_heard | ago) : 'never' }}</td>
+                  <td class="r acts">
+                    <button mat-icon-button class="act" (click)="call(p)" [matTooltip]="'Call ' + p.full_name" [attr.aria-label]="'Call ' + p.full_name"><mat-icon>call</mat-icon></button>
+                    <button mat-icon-button class="act" (click)="message(p)" [matTooltip]="'Message ' + p.full_name" [attr.aria-label]="'Message ' + p.full_name"><mat-icon>chat</mat-icon></button>
+                    @if (p.needs.length) { <button mat-flat-button (click)="done(p)" [matTooltip]="'Off the list for an hour'"><mat-icon>check</mat-icon> Done</button> }
+                    @else { <button mat-button (click)="undo(p)">Undo</button> }
+                  </td>
+                </tr>
+              } @empty {
+                <tr><td colspan="5"><div class="calm"><mat-icon>verified</mat-icon>{{ emptyText() }}</div></td></tr>
+              }
+            </tbody>
+          </table>
+        </div>
+        @if (t(); as d) { <p class="muted xs rules">Silent: nothing for {{ d.rules.silentMinutes }} min. No turnout update: none for {{ d.rules.turnoutMinutes / 60 }} hours after check-in. Done takes someone off for {{ d.rules.snoozeMinutes }} min.</p> }
       </section>
-    }
-
-    <!-- The list -->
-    <section class="r-card list" aria-label="People to follow up">
-      <div class="l-head">
-        <h2>{{ listTitle() }}</h2>
-        <button mat-button (click)="showFollowed.set(!showFollowed())">{{ showFollowed() ? 'Hide followed up' : 'Show followed up (' + followedCount() + ')' }}</button>
       </div>
-      <div class="scroll">
-        <table>
-          <thead><tr><th>Person</th><th>Where</th><th>Needs</th><th>Last heard</th><th class="r"><span class="visually-hidden">Actions</span></th></tr></thead>
-          <tbody>
-            @for (p of rows(); track p.id) {
-              <tr [class.dim]="!p.needs.length">
-                <td><b>{{ p.full_name }}</b><div class="muted xs">{{ label(p.role) }} · {{ p.phone }}{{ p.network ? ' · ' + p.network.toUpperCase() : '' }}</div></td>
-                <td>{{ p.place }}</td>
-                <td><div class="chips">
-                  @for (n of p.needs; track n) { <span class="chip" [class]="'chip ' + needInfo[n].cls">{{ needInfo[n].name }}</span> }
-                  @for (f of p.followed; track f.need) { <span class="chip done" [matTooltip]="'Back on the list ' + backAt(f.at) + ' if it is still a problem'">{{ needInfo[f.need].name }} · followed up {{ f.at | ago }}</span> }
-                </div></td>
-                <td class="muted">{{ p.last_heard ? (p.last_heard | ago) : 'never' }}</td>
-                <td class="r acts">
-                  <button mat-stroked-button (click)="call(p)"><mat-icon>call</mat-icon> Call</button>
-                  <button mat-stroked-button (click)="message(p)"><mat-icon>chat</mat-icon> Message</button>
-                  @if (p.needs.length) { <button mat-flat-button (click)="done(p)" [matTooltip]="'Off the list for an hour'"><mat-icon>check</mat-icon> Done</button> }
-                  @else { <button mat-button (click)="undo(p)">Undo</button> }
-                </td>
-              </tr>
-            } @empty {
-              <tr><td colspan="5"><div class="calm"><mat-icon>verified</mat-icon>{{ emptyText() }}</div></td></tr>
+      <div class="rail">
+      <!-- Sub-areas: how each is doing; click to see only its people, the arrow to go in -->
+      @if (t()?.children?.length) {
+        <section class="r-card railcard" aria-label="Sub-areas">
+          <div class="rc-head"><h2>{{ childName() }}</h2>@if (child()) { <button class="linkish" (click)="setChild(null)">Show all</button> }</div>
+          <div class="kids">
+            @for (k of kidsShown(); track k.code) {
+              <div class="kid" [class.on]="child() === k.code">
+                <button class="k-main r-focus" (click)="pickChild(k.code)" [attr.aria-pressed]="child() === k.code"
+                  [matTooltip]="k.coordinator ? 'Coordinator: ' + k.coordinator.full_name : 'No coordinator yet'">
+                  <span class="k-top"><b>{{ k.name }}</b><span class="xs" [class.bad]="k.todo" [class.good]="!k.todo">{{ k.todo ? k.todo + ' to follow up' : 'All good' }}</span></span>
+                  @if (k.agents) { <span class="bar" aria-hidden="true"><span [style.width.%]="pct(k.inPlace, k.agents)"></span></span>
+                    <span class="muted xs">{{ pct(k.inPlace, k.agents) }}% of {{ k.agents }} agents in place</span> }
+                </button>
+                @if (t()!.childLevel !== 'pu') { <button class="k-open" (click)="go(k.code, k.name)" [attr.aria-label]="'Open ' + k.name" matTooltip="Go in"><mat-icon>chevron_right</mat-icon></button> }
+              </div>
             }
-          </tbody>
-        </table>
+          </div>
+          @if (t()!.children.length > kidsLimit()) { <button class="linkish more" (click)="kidsAll.set(!kidsAll())">{{ kidsAll() ? 'Show fewer' : 'Show all ' + t()!.children.length }}</button> }
+        </section>
+      }
+      <!-- The last few announcements and who has seen them -->
+      <section class="r-card railcard" aria-label="Recent announcements">
+        <div class="rc-head"><h2>Announcements</h2><button class="linkish" (click)="openAnnounce('sent')">See all</button></div>
+        @for (x of sentList().slice(0, 4); track x.id) {
+          <button class="ann-row" (click)="openAnnounce('sent')">
+            <mat-icon aria-hidden="true">{{ x.kind === 'voice' ? 'play_circle' : 'chat' }}</mat-icon>
+            <span class="grow ell">{{ x.body }}</span>
+            <span class="muted xs nowrap">@if (x.copied) { in the app } @else { {{ x.seen }}/{{ x.sent }} seen }</span>
+          </button>
+        } @empty { <p class="muted sm">Nothing sent yet. <button class="linkish" (click)="openAnnounce()">Announce</button></p> }
+      </section>
       </div>
-      @if (t(); as d) { <p class="muted xs rules">Silent: nothing for {{ d.rules.silentMinutes }} min. No turnout update: none for {{ d.rules.turnoutMinutes / 60 }} hours after check-in. Done takes someone off for {{ d.rules.snoozeMinutes }} min.</p> }
-    </section>
+    </div>
+    @if (!announcing()) { <button class="fab" (click)="openAnnounce()"><mat-icon>campaign</mat-icon> Announce</button> }
   </div>`,
   styles: `
     .page { display: flex; flex-direction: column; gap: 16px; max-width: 1500px; }
-    .head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 12px; }
+    .head { display: flex; flex-direction: column; gap: 2px; }
+    .areabar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 14px; position: sticky; top: 0; z-index: 5; }
+    .areabar .pin { color: var(--r-muted); } .crumbs { display: flex; align-items: center; gap: 2px; flex-wrap: wrap; font-size: 15px; }
+    .crumb { border: 0; background: none; padding: 2px 4px; font: inherit; color: #0f5e8c; cursor: pointer; border-radius: 6px; } .crumb:hover { background: #eaf2f8; }
+    .sep { font-size: 18px; width: 18px; height: 18px; color: var(--r-muted); }
+    .sub { height: 34px; padding: 0 8px; border: 1px solid var(--r-line); border-radius: 8px; font: inherit; font-size: 14px; background: #fff; max-width: 240px; }
+    .spacer { flex: 1; } .people { white-space: nowrap; }
+    .grid { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 16px; align-items: start; }
+    .main { display: flex; flex-direction: column; gap: 12px; min-width: 0; } .rail { display: flex; flex-direction: column; gap: 12px; position: sticky; top: 72px; }
+    .railcard { padding: 12px 14px; } .rc-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 8px; }
+    .rc-head h2 { font-size: 15px; }
+    .linkish { border: 0; background: none; padding: 0; font: inherit; font-size: 13px; color: #0f5e8c; cursor: pointer; } .linkish:hover { text-decoration: underline; }
+    .more { margin-top: 6px; }
+    .ann-row { display: flex; align-items: center; gap: 8px; width: 100%; border: 0; background: none; padding: 6px 0; font: inherit; font-size: 13.5px;
+      text-align: left; cursor: pointer; border-top: 1px solid var(--r-line-soft); color: var(--r-ink); }
+    .ann-row mat-icon { font-size: 18px; width: 18px; height: 18px; color: var(--r-muted); } .ann-row:hover .ell { text-decoration: underline; }
+    .ell { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    /* Announce and Group call: a side drawer over the page (the page stays in view; a phone gets the whole screen) */
+    .drawer { position: fixed; top: 0; right: 0; bottom: 0; width: min(460px, 100vw); z-index: 40; background: #fff; border-left: 1px solid var(--r-line);
+      box-shadow: -8px 0 24px rgba(15, 23, 42, .10); padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; overflow-y: auto; }
+    .dtabs { display: flex; gap: 18px; border-bottom: 1px solid var(--r-line); }
+    .dtabs button { border: 0; background: none; padding: 6px 0; font: inherit; font-size: 14px; color: var(--r-muted); cursor: pointer; border-bottom: 2px solid transparent; margin-bottom: -1px; }
+    .dtabs button.on { color: var(--r-ink); font-weight: 700; border-bottom-color: var(--r-ink); }
+    .fab { display: none; }
     h1 { margin: 2px 0 4px; font-size: 26px; font-weight: 800; letter-spacing: -.01em; } h2 { margin: 0; font-size: 17px; font-weight: 700; }
     p { margin: 0; } .muted { color: var(--r-muted); } .sm { font-size: 13px; } .xs { font-size: 12px; } .b { font-weight: 600; }
     .back { display: inline-flex; align-items: center; gap: 4px; border: 0; background: none; color: #0f5e8c; font: inherit; font-weight: 600; padding: 0; cursor: pointer; }
     .back mat-icon { font-size: 18px; width: 18px; height: 18px; }
 
-    .announce { padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; border: 2px solid var(--r-ink); }
     .a-head, .a-foot { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
     .field { display: flex; flex-direction: column; gap: 6px; font-size: 13px; font-weight: 600; color: var(--r-ink-2); }
     textarea { font: inherit; font-size: 15px; font-weight: 400; padding: 10px 12px; border: 1px solid #c9d1dc; border-radius: 10px; resize: vertical; }
     textarea:focus { outline: 2px solid var(--r-accent); outline-offset: 0; border-color: transparent; }
     .sent { display: flex; align-items: center; gap: 8px; background: #eaf5f3; color: var(--r-accent-strong); font-weight: 600; border-radius: 10px; padding: 10px 12px; }
+    .composer { display: flex; flex-direction: column; gap: 6px; margin: 10px 0 4px; }
+    .msgbox { width: 100%; box-sizing: border-box; padding: 10px 12px; border: 1px solid var(--r-line); border-radius: 12px; font: inherit; resize: vertical; min-height: 84px; }
+    .say-foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; } .grow-r { margin-left: auto; }
+    .recpill { display: inline-flex; align-items: center; gap: 4px; height: 32px; padding: 0 12px 0 8px; border: 0; border-radius: 999px;
+      background: var(--r-accent); color: #fff; font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; }
+    .recpill mat-icon { font-size: 18px; width: 18px; height: 18px; }
+    .recpill:hover:not(:disabled) { filter: brightness(.95); } .recpill:disabled { background: #e7ebf0; color: var(--r-muted); cursor: default; }
+    .recbar { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 12px; background: #fdecec; }
+    .clip { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; } .clip audio { height: 36px; } .mic-on { color: var(--r-accent); }
+    .vtitle { padding: 8px 10px; border: 1px solid var(--r-line); border-radius: 8px; font: inherit; }
+    .chk.inline { display: inline-flex; align-items: center; gap: 6px; margin-left: 4px; font-weight: 600; color: var(--r-ink); }
+    .sx .kind { color: var(--r-muted); margin: 0 8px; } .nowrap { white-space: nowrap; }
     .sentlist { margin-top: 14px; border-top: 1px solid var(--r-line); padding-top: 10px; } .sentlist h3 { margin: 0 0 6px; font-size: 14px; }
     .sx { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 7px 0; border-bottom: 1px solid var(--r-line); }
     .sx-main { display: flex; flex-direction: column; min-width: 0; } .sx-body { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; }
     .seen { flex: none; border: 1px solid var(--r-line); background: #fff; border-radius: 999px; padding: 4px 10px; font: inherit; font-size: 13px; cursor: pointer; }
     .unseen { display: flex; flex-direction: column; gap: 3px; padding: 6px 0 8px 10px; font-size: 13px; }
 
-    .needs { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; }
-    .need { display: flex; flex-direction: column; gap: 3px; text-align: left; font: inherit; color: var(--r-ink); cursor: pointer;
-      background: #fff; border: 1px solid var(--r-line); border-radius: 12px; padding: 12px 14px; }
-    .need:hover { border-color: #9aa6b6; } .need.on { border: 2px solid var(--r-ink); padding: 11px 13px; }
-    .need b { font-size: 26px; font-weight: 800; } .n-name { font-size: 13px; font-weight: 700; }
+    .needs { display: flex; gap: 6px; flex-wrap: wrap; }
+    .need { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border-radius: 999px; border: 1px solid var(--r-line);
+      background: #fff; font: inherit; font-size: 13.5px; color: var(--r-ink); cursor: pointer; }
+    .need b { font-size: 14px; } .need:hover { border-color: #9aa6b6; } .need.on { background: var(--r-ink); color: #fff; border-color: var(--r-ink); }
     .need.n-urgent b { color: var(--r-urgent); } .need.n-high b { color: var(--r-high); } .need.n-medium b { color: var(--r-medium); } .need.n-call b { color: #5b3fa8; }
-
+    .need.on b { color: #fff; }
     .row-head, .l-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
-    .kids { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 4px; }
-    .kid { flex: 0 0 auto; min-width: 170px; background: #fff; border: 1px solid var(--r-line); border-radius: 10px; display: flex; flex-direction: column; overflow: hidden; }
-    .kid.on { border: 2px solid var(--r-ink); }
-    .k-main { border: 0; background: none; text-align: left; padding: 10px 12px 6px; display: flex; flex-direction: column; gap: 4px; font: inherit; color: var(--r-ink); cursor: pointer; }
-    .k-main:hover { background: #fafbfc; }
-    .k-bar { display: flex; align-items: center; gap: 8px; } .bar { flex: 1; min-width: 50px; height: 6px; border-radius: 3px; background: #e7ebf0; overflow: hidden; display: block; }
-    .bar span { display: block; height: 100%; background: var(--r-accent); }
-    .bad { color: var(--r-urgent); font-weight: 700; } .good { color: var(--r-accent-strong); font-weight: 700; }
-    .k-open { display: flex; align-items: center; justify-content: flex-end; gap: 2px; border: 0; border-top: 1px solid var(--r-line-soft); background: none; color: #0f5e8c;
-      font: inherit; font-size: 13px; font-weight: 600; padding: 4px 10px; cursor: pointer; }
-    .k-open mat-icon { font-size: 18px; width: 18px; height: 18px; } .k-open:hover { background: #eaf2f8; }
-
+    .kids { display: flex; flex-direction: column; }
+    .kid { display: flex; align-items: stretch; border-top: 1px solid var(--r-line-soft); } .kid.on { background: #f3f6fa; }
+    .k-main { flex: 1; min-width: 0; border: 0; background: none; text-align: left; padding: 8px 4px; display: flex; flex-direction: column; gap: 4px; font: inherit;
+      color: var(--r-ink); cursor: pointer; } .k-main:hover { background: #fafbfc; }
+    .k-top { display: flex; justify-content: space-between; gap: 8px; font-size: 13.5px; }
+    .bar { height: 5px; border-radius: 3px; background: #e7ebf0; overflow: hidden; display: block; } .bar span { display: block; height: 100%; background: var(--r-accent); }
+    .bad { color: var(--r-urgent); font-weight: 700; white-space: nowrap; } .good { color: var(--r-accent-strong); font-weight: 700; white-space: nowrap; }
+    .k-open { border: 0; background: none; color: #0f5e8c; cursor: pointer; padding: 0 2px; } .k-open:hover { background: #eaf2f8; }
     .list { padding: 16px 0 8px; } .l-head { padding: 0 18px; }
     .scroll { overflow-x: auto; }
-    table { width: 100%; border-collapse: collapse; font-size: 14px; min-width: 820px; }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; min-width: 640px; }
     th { text-align: left; font-size: 12px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; color: var(--r-muted); padding: 8px 12px; }
     th:first-child, td:first-child { padding-left: 18px; } th.r, td.r { padding-right: 18px; text-align: right; }
     td { padding: 10px 12px; border-top: 1px solid var(--r-line-soft); vertical-align: top; }
@@ -309,13 +369,27 @@ const CHILD_NAME: Record<string, string> = { state: 'States', lga: 'LGAs', ward:
     .gpp.in { background: #e3f4ea; color: #146c3a; } .gpp.ring { background: var(--r-medium-bg); color: var(--r-medium); }
     .gpp.miss { background: var(--r-high-bg); color: #7a2e0b; }
     .chips { display: flex; flex-wrap: wrap; gap: 4px; }
-    .chip { font-size: 12px; font-weight: 700; padding: 3px 9px; border-radius: 999px; background: var(--r-low-bg); }
+    .chip { font-size: 12px; font-weight: 700; padding: 3px 9px; border-radius: 999px; background: var(--r-low-bg); white-space: nowrap; }
+    .act { border: 1px solid var(--r-line); width: 36px; height: 36px; padding: 0; vertical-align: middle; --mdc-icon-button-state-layer-size: 36px; }
+    .act mat-icon { font-size: 19px; width: 19px; height: 19px; }
     .chip.n-urgent { background: var(--r-urgent); color: #fff; } .chip.n-high { background: var(--r-high-bg); color: #7a2e0b; }
     .chip.n-medium { background: var(--r-medium-bg); color: #1f3a5f; } .chip.n-call { background: #ece6f8; color: #3b2a6b; }
     .chip.done { background: #eaf5f3; color: var(--r-accent-strong); font-weight: 600; }
     .acts { white-space: nowrap; } .acts button { margin-left: 6px; }
     .calm { display: flex; align-items: center; gap: 8px; color: var(--r-accent-strong); padding: 12px 0; }
     .rules { padding: 8px 18px 0; }
+    @media (max-width: 1000px) { .grid { grid-template-columns: minmax(0, 1fr); } .rail { position: static; } }
+    @media (max-width: 700px) {
+      .areabar { position: static; } .areabar > button[mat-flat-button] { display: none; }
+      .needs { flex-wrap: nowrap; overflow-x: auto; padding-bottom: 4px; } .need { flex: none; }
+      /* people as cards: name and needs on top, actions underneath */
+      table { min-width: 0; } thead { display: none; } tr { display: grid; grid-template-columns: 1fr auto; gap: 4px 10px; padding: 10px 14px; border-top: 1px solid var(--r-line-soft); }
+      td { border: 0; padding: 0 !important; } td:nth-child(2) { grid-column: 1; color: var(--r-muted); font-size: 13px; }
+      td:nth-child(3) { grid-column: 1 / -1; } td:nth-child(4) { grid-row: 1; grid-column: 2; text-align: right; font-size: 12px; }
+      td.acts { grid-column: 1 / -1; text-align: left; white-space: normal; } td.acts button { margin: 4px 6px 0 0; }
+      .fab { display: inline-flex; position: fixed; right: 16px; bottom: 16px; z-index: 30; align-items: center; gap: 6px; height: 52px; padding: 0 18px;
+        border: 0; border-radius: 26px; background: var(--r-ink); color: #fff; font: inherit; font-weight: 700; box-shadow: 0 6px 18px rgba(15,23,42,.25); }
+    }
   `,
 })
 export class TeamPage implements OnDestroy {
@@ -343,11 +417,10 @@ export class TeamPage implements OnDestroy {
   child = signal<string | null>(null);
   showFollowed = signal(false);
   announcing = signal(false);
-  audience = signal<'all' | 'list' | 'coordinators'>('all');
   sending = signal(false);
   sentNote = signal<string | null>(null);
   /** Announcements sent lately (mine; supervisors and admins: all), with seen counts */
-  sentList = signal<{ id: string; kind: string; body: string; area_code: string; created_at: string; sender: string | null; sent: number; seen: number }[]>([]);
+  sentList = signal<SentAnnouncement[]>([]);
   openUnseen = signal<string | null>(null);
   unseen = signal<{ id: string; full_name: string; phone: string | null; role: string; area_code: string }[]>([]);
   async loadSent() { const r = await this.api.get<any[]>('/announcements/sent').catch(() => null); if (r) this.sentList.set(r); }
@@ -378,29 +451,15 @@ export class TeamPage implements OnDestroy {
   listTitle = computed(() => (this.filter() === 'any' ? 'Need follow-up' : NEED[this.filter() as Need].name) + (this.child() ? ' · ' + this.childLabel() : ''));
   emptyText = computed(() => this.t() ? 'Nobody to follow up here. Well done.' : 'Loading…');
 
-  audiences = computed(() => {
-    const d = this.t();
-    const all = d?.counts.people ?? 0, list = this.rows().filter((p) => p.needs.length).length;
-    const coords = (d?.people ?? []).filter((p) => p.role === 'coordinator').length + (d?.children ?? []).filter((k) => k.coordinator).length;
-    return [
-      { id: 'all' as const, label: `Everyone (${all})`, count: all },
-      { id: 'list' as const, label: `Only the list below (${list})`, count: list },
-      { id: 'coordinators' as const, label: 'Coordinators only', count: coords || 1 },
-    ];
-  });
-  audienceName = computed(() => ({ all: `everyone in ${this.stack().at(-1)?.name ?? 'your area'}`, list: 'the people in the list', coordinators: 'the coordinators' })[this.audience()]);
-  audienceCount = computed(() => {
-    const a = this.audience(); const x = this.audiences().find((y) => y.id === a)!;
-    return a === 'coordinators' ? 'coordinators' : x.count;
-  });
 
   constructor() {
     void this.load();
+    void this.loadSent();   // the side column's recent announcements
     let pending: ReturnType<typeof setTimeout> | null = null;
     this.stopLive = this.api.onChange(() => { pending ??= setTimeout(() => { pending = null; void this.load(); }, 2000); },
       ['checkins', 'unit_figure_updates', 'callback_requests', 'cases']);
   }
-  ngOnDestroy() { clearInterval(this.timer); this.stopLive(); }
+  ngOnDestroy() { clearInterval(this.timer); this.stopLive(); this.voiceAudio?.pause(); this.voiceUrls.forEach((u) => URL.revokeObjectURL(u)); }
 
   async load() {
     const area = this.stack().at(-1)?.code;
@@ -410,8 +469,25 @@ export class TeamPage implements OnDestroy {
       if (!this.stack().length) this.stack.set([{ code: d.area, name: d.name }]);
     } catch (e) { this.ui.error(e); }
   }
-  go(code: string, name: string) { this.stack.update((s) => [...s, { code, name }]); this.child.set(null); this.t.set(null); void this.load(); if (this.grouping()) void this.previewGroup(); if (this.voicing()) void this.previewVoice(); }
-  up() { this.stack.update((s) => s.slice(0, -1)); this.child.set(null); void this.load(); if (this.grouping()) void this.previewGroup(); if (this.voicing()) void this.previewVoice(); }
+  go(code: string, name: string) { this.stack.update((s) => [...s, { code, name }]); this.child.set(null); this.t.set(null); void this.load(); if (this.grouping()) void this.previewGroup(); if (this.announcing()) void this.previewAnn(); }
+  up() { this.goTo(this.stack().length - 2); }
+  /** Back to an area further up the path */
+  goTo(i: number) {
+    if (i < 0 || i >= this.stack().length - 1) return;
+    this.stack.update((s) => s.slice(0, i + 1)); this.child.set(null); this.t.set(null); void this.load();
+    if (this.grouping()) void this.previewGroup(); if (this.announcing()) void this.previewAnn();
+  }
+  /** One sub-area's people only (from the picker), or all of them */
+  setChild(code: string | null) {
+    this.child.set(code); if (this.grouping()) void this.previewGroup(); if (this.announcing()) void this.previewAnn();
+  }
+  /** Sub-areas in the side column: the ones needing follow-up first; a long list shows the first 8 until asked */
+  kidsAll = signal(false);
+  kidsLimit = () => 8;
+  kidsShown = computed(() => {
+    const k = [...(this.t()?.children ?? [])].sort((a, b) => b.todo - a.todo || a.name.localeCompare(b.name));
+    return this.kidsAll() ? k : k.slice(0, this.kidsLimit());
+  });
 
   pct(a: number, b: number) { return b ? Math.round((a / b) * 100) : 0; }
   backAt(at: string) {
@@ -438,25 +514,39 @@ export class TeamPage implements OnDestroy {
   }
 
   // ---- Voice message ----
-  voicing = signal(false);
   recording = signal(false);
   recSecs = signal(0);
-  vSending = signal(false);
   clip = signal<{ blob: Blob; url: string; seconds: number } | null>(null);
-  vPreview = signal<{ count: number; more: boolean; names: string[]; canCall: boolean } | null>(null);
-  voiceList = signal<{ id: string; title: string; status: string; created_at: string; sender: string; counts: Record<string, number> | null }[]>([]);
   private rec: WavRecorder | null = null;
   private recTimer: ReturnType<typeof setInterval> | null = null;
-  openVoice() { this.voicing.set(true); this.grouping.set(false); this.announcing.set(false); void this.previewVoice(); void this.loadVoice(); }
-  closeVoice() { if (this.recording()) this.rec?.cancel(); this.recording.set(false); this.voicing.set(false); }
-  async previewVoice() {
-    this.vPreview.set(null);
-    if (!this.gRoles().length || !this.groupArea()) { this.vPreview.set({ count: 0, more: false, names: [], canCall: true }); return; }
-    const want = JSON.stringify([this.groupArea(), this.gRoles()]);
-    const r = await this.api.post<{ count: number; more: boolean; names: string[]; canCall: boolean }>('/announcements/voice/preview', { area: this.groupArea(), roles: this.gRoles() }).catch((e) => { this.ui.error(e); return null; });
-    if (r && want === JSON.stringify([this.groupArea(), this.gRoles()])) this.vPreview.set(r);
+  /** Listening again to a voice message from the list (one at a time) */
+  playingVoice = signal<string | null>(null);
+  loadingVoice = signal<string | null>(null);
+  private voiceAudio: HTMLAudioElement | null = null;
+  private voiceUrls = new Map<string, string>();
+  async replay(id: string) {
+    if (this.playingVoice() === id) { this.voiceAudio?.pause(); this.playingVoice.set(null); return; }
+    this.voiceAudio?.pause(); this.playingVoice.set(null);
+    this.loadingVoice.set(id);
+    try {
+      let src = this.voiceUrls.get(id);
+      if (!src) {
+        // Downloaded first and played as the WAV it is, so a link that fails says why
+        const { url } = await this.api.post<{ url: string }>('/media/view-url', { kind: 'announcement', id });
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(res.status === 404 || res.status === 400 ? 'This recording is not there any more.' : `Could not load the recording (error ${res.status}).`);
+        src = URL.createObjectURL(new Blob([await res.blob()], { type: 'audio/wav' }));
+        this.voiceUrls.set(id, src);
+      }
+      const a = new Audio(src);
+      this.voiceAudio = a;
+      a.onended = () => this.playingVoice.set(null);
+      await a.play();
+      this.playingVoice.set(id);
+    } catch (e) { this.ui.error(e); }
+    finally { this.loadingVoice.set(null); }
   }
-  async loadVoice() { this.voiceList.set(await this.api.get<any[]>('/announcements/voice').catch(() => [])); }
+
   async startRec() {
     this.rec = new WavRecorder();
     try { await this.rec.start(); } catch (e) { this.ui.error(e); return; }
@@ -472,33 +562,17 @@ export class TeamPage implements OnDestroy {
     const old = this.clip(); if (old) URL.revokeObjectURL(old.url);
     this.clip.set({ blob: r.blob, url: URL.createObjectURL(r.blob), seconds: r.seconds });
   }
-  async sendVoice() {
-    const c = this.clip(), pv = this.vPreview(); if (!c || !pv) return;
-    const who = `${pv.count} ${pv.count === 1 ? 'person' : 'people'}`;
-    if (!(await this.ui.confirm(`Send to ${who}?`, pv.canCall
-      ? `Your ${c.seconds}-second message goes to the area chat in the app, and each gets a phone call that plays it (paid minutes).`
-      : `Your ${c.seconds}-second message goes to the area chat in the app, with a notification.`, 'Send'))) return;
-    this.vSending.set(true);
-    const roles = this.groupRoles.filter((r) => this.gRoles().includes(r.id)).map((r) => r.label.toLowerCase());
-    const ok = await this.ui.run(async () => {
-      const path = await this.api.upload('announcement', c.blob, 'wav');
-      return this.api.post('/announcements/voice', { area: this.groupArea(), roles: this.gRoles(), audioPath: path, durationS: c.seconds,
-        title: `To ${roles.join(' and ')} in ${this.groupAreaName()}` });
-    }, pv.canCall ? `Sent in the app; calling ${who}` : `Sent to ${who} in the app`);
-    this.vSending.set(false);
-    if (ok) { URL.revokeObjectURL(c.url); this.clip.set(null); await this.loadVoice(); }
-  }
-  async cancelVoice(id: string) { await this.ui.run(() => this.api.post(`/announcements/voice/${id}/cancel`), 'Stopped. Nobody else will be called.'); await this.loadVoice(); }
-  heard(m: { counts: Record<string, number> | null }) { return m.counts?.['heard'] ?? 0; }
-  total(m: { counts: Record<string, number> | null }) { return Object.values(m.counts ?? {}).reduce((a, b) => a + b, 0); }
-  trying(m: { counts: Record<string, number> | null }) { const c = m.counts ?? {}; return (c['waiting'] ?? 0) + (c['calling'] ?? 0) + (c['no_answer'] ?? 0) + (c['busy'] ?? 0) + (c['failed'] ?? 0); }
+  async cancelVoice(id: string) { await this.ui.run(() => this.api.post(`/announcements/voice/${id}/cancel`), 'Stopped. Nobody else will be called.'); await this.loadSent(); }
 
-  pickChild(code: string) { this.child.set(this.child() === code ? null : code); if (this.grouping()) void this.previewGroup(); if (this.voicing()) void this.previewVoice(); }
-  openGroup() { this.grouping.set(true); this.voicing.set(false); this.announcing.set(false); void this.previewGroup(); }
+  callsTotal(x: SentAnnouncement) { return Object.values(x.calls ?? {}).reduce((a, b) => a + b, 0); }
+  callsTrying(x: SentAnnouncement) { const c = x.calls ?? {}; return (c['waiting'] ?? 0) + (c['calling'] ?? 0) + (c['no_answer'] ?? 0) + (c['busy'] ?? 0) + (c['failed'] ?? 0); }
+
+  pickChild(code: string) { this.child.set(this.child() === code ? null : code); if (this.grouping()) void this.previewGroup(); if (this.announcing()) void this.previewAnn(); }
+  openGroup() { this.grouping.set(true); this.closeAnnounce(); void this.previewGroup(); }
   toggleGroupRole(r: string) {
     this.gRoles.update((x) => x.includes(r) ? x.filter((y) => y !== r) : [...x, r]);
     if (this.grouping()) void this.previewGroup();
-    if (this.voicing()) void this.previewVoice();
+    if (this.announcing()) void this.previewAnn();
   }
   async previewGroup() {
     this.gPreview.set(null);
@@ -529,18 +603,80 @@ export class TeamPage implements OnDestroy {
     return t === 'in the app' || t === 'on the phone' ? 'in' : t.includes('ringing') ? 'ring' : t === 'left' ? '' : 'miss';
   }
 
-  openAnnounce() { this.announcing.set(true); this.sentNote.set(null); void this.loadSent(); }
-  async send() {
-    const a = this.audience(), area = this.stack().at(-1)?.code ?? this.t()?.area;
-    if (!area) return;
+  // ---- Announce: one message box for text and voice ----
+  /** Who it goes to (in the area shown, or the ward or LGA picked below): the roles ticked, and only the list below if ticked */
+  annRoles = signal<string[]>(['coordinator']);
+  onlyList = signal(false);
+  voiceTitle = '';
+  callPhones = signal(true);
+  annPreview = signal<{ count: number; more: boolean; names: string[]; canCall: boolean } | null>(null);
+  /** The people in the follow-up list below (of the roles ticked) */
+  listIds = computed(() => this.rows().filter((p) => p.needs.length).map((p) => p.id));
+  private listOfRoles = () => this.rows().filter((p) => p.needs.length && this.annRoles().includes(p.role)).map((p) => p.id);
+  toggleAnnRole(r: string) { this.annRoles.update((x) => (x.includes(r) ? x.filter((y) => y !== r) : [...x, r])); void this.previewAnn(); }
+  toggleOnlyList() { this.onlyList.update((x) => !x); void this.previewAnn(); }
+  /** How many it will reach: the server's count when this person may send voice (it counts exactly), else the page's */
+  sendCount = computed(() => {
+    const pv = this.annPreview();
+    if (pv) return pv.count;
+    if (this.onlyList()) return this.listOfRoles().length;
+    const names = this.groupRoles.filter((r) => this.annRoles().includes(r.id)).map((r) => r.label.toLowerCase());
+    return names.join(' and ') || 'nobody';
+  });
+  /** (a method, not computed: the text box isn't a signal) */
+  canSend() {
+    if (this.sending() || this.recording() || !this.annRoles().length || (this.onlyList() && !this.listOfRoles().length)) return false;
+    return this.clip() ? !!this.annPreview()?.count && !this.annPreview()?.more : this.text.trim().length >= 2;
+  }
+  async previewAnn() {
+    this.annPreview.set(null);
+    if (!this.canGroupCall() || !this.groupArea() || !this.annRoles().length) return;
+    const key = () => JSON.stringify([this.groupArea(), this.annRoles(), this.onlyList()]);
+    const want = key();
+    const r = await this.api.post<{ count: number; more: boolean; names: string[]; canCall: boolean }>('/announcements/voice/preview',
+      { area: this.groupArea(), roles: this.annRoles(), ids: this.onlyList() ? this.listOfRoles() : undefined }).catch(() => null);
+    if (r && want === key()) this.annPreview.set(r);
+  }
+  /** Write or Sent, in the Announce drawer */
+  annTab = signal<'write' | 'sent'>('write');
+  openAnnounce(tab: 'write' | 'sent' = 'write') {
+    this.announcing.set(true); this.grouping.set(false); this.annTab.set(tab); this.sentNote.set(null); void this.loadSent(); void this.previewAnn();
+  }
+  closeAnnounce() { if (this.recording()) this.rec?.cancel(); this.recording.set(false); this.announcing.set(false); }
+  dropClip() { const c = this.clip(); if (c) URL.revokeObjectURL(c.url); this.clip.set(null); this.voiceTitle = ''; }
+
+  async sendAnn() {
+    const area = this.groupArea(), roles = this.annRoles();
+    if (!area || !roles.length) return;
+    const c = this.clip();
+    const ids = this.onlyList() ? this.listOfRoles() : undefined;
     this.sending.set(true);
-    const ids = a === 'list' ? this.rows().filter((p) => p.needs.length).map((p) => p.id) : undefined;
-    const r = await this.ui.run(() => this.api.post<{ sent: number; sms: number }>('/team/announce', { area, audience: a, ids, text: this.text.trim() }));
-    this.sending.set(false);
-    if (r) {
-      this.sentNote.set(`Sent to ${r.sent} ${r.sent === 1 ? 'person' : 'people'}: in their Announcements, with a notification` + (r.sms ? `, ${r.sms} also by SMS.` : '.'));
-      this.text = '';
-      void this.loadSent();
+    if (c) {
+      // Voice: the recording, to each person's Announcements; their phones ring too when chosen (and set up)
+      const pv = this.annPreview(); const n = pv?.count ?? 0;
+      const ring = !!pv?.canCall && this.callPhones();
+      if (!(await this.ui.confirm(`Send to ${n} ${n === 1 ? 'person' : 'people'}?`, `Your ${c.seconds}-second message goes to their Announcements in the app, with a notification`
+        + (ring ? ', and each gets a phone call that plays it (paid minutes).' : '.'), 'Send'))) { this.sending.set(false); return; }
+      const label = this.groupRoles.filter((r) => roles.includes(r.id)).map((r) => r.label.toLowerCase()).join(' and ');
+      const ok = await this.ui.run(async () => {
+        const path = await this.api.upload('announcement', c.blob, 'wav');
+        return this.api.post<{ people: number }>('/announcements/voice', { area, roles, ids, audioPath: path, durationS: c.seconds, call: ring,
+          title: this.voiceTitle.trim() || `To ${label} in ${this.groupAreaName()}` });
+      });
+      if (ok) {
+        this.sentNote.set(`Sent to ${ok.people} ${ok.people === 1 ? 'person' : 'people'}: in their Announcements, with a notification` + (ring ? ', and calling their phones.' : '.'));
+        this.dropClip();
+      }
+    } else {
+      // Text: to each person's Announcements; by SMS too for those not in the app, when the client turned that on
+      const body = ids ? { area, audience: 'list', ids, text: this.text.trim() } : { area, audience: 'all', roles, text: this.text.trim() };
+      const r = await this.ui.run(() => this.api.post<{ sent: number; sms: number }>('/team/announce', body));
+      if (r) {
+        this.sentNote.set(`Sent to ${r.sent} ${r.sent === 1 ? 'person' : 'people'}: in their Announcements, with a notification` + (r.sms ? `, ${r.sms} also by SMS.` : '.'));
+        this.text = '';
+      }
     }
+    this.sending.set(false);
+    void this.loadSent();
   }
 }

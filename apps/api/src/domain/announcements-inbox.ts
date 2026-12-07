@@ -98,13 +98,18 @@ export class AnnouncementsInboxController {
   }
 
   @Get('sent')
-  @ApiOperation({ summary: 'Announcements I sent (supervisors and admins: all of the client), with how many have seen each' })
+  @ApiOperation({ summary: 'Announcements I sent (supervisors and admins: all of the client), text and voice, with how many have seen each and, for voice messages that rang phones, how the calls went' })
   sent(@CurrentUser() u: AuthUser) {
     return this.db.system(
-      `select a.id, a.kind, a.body, a.area_code, a.audience, a.created_at, s.full_name as sender,
+      `select a.id, a.kind, a.body, a.area_code, a.audience, a.created_at, a.duration_s, a.copied, s.full_name as sender,
               (select count(*)::int from public.announcement_recipients r where r.announcement_id = a.id) as sent,
-              (select count(*)::int from public.announcement_recipients r where r.announcement_id = a.id and r.seen_at is not null) as seen
+              (select count(*)::int from public.announcement_recipients r where r.announcement_id = a.id and r.seen_at is not null) as seen,
+              -- a voice message's phone calls (when it rang phones): its own id (to stop the calls) and how they went
+              a.voice_announcement_id as voice_id, va.status as voice_status,
+              (select json_object_agg(status, n) from (select status, count(*)::int n from public.voice_announcement_calls c
+                where c.announcement_id = a.voice_announcement_id group by status) x) as calls
          from public.announcements a left join public.volunteers s on s.id = a.sender_id
+         left join public.voice_announcements va on va.id = a.voice_announcement_id
         where a.tenant_id = $1 and (a.sender_id = $2 or $3) order by a.created_at desc limit 30`,
       [u.tid, u.mid, SEES_ALL.includes(u.role)]);
   }

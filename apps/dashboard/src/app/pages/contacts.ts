@@ -40,19 +40,33 @@ const STATUS: Record<string, { text: string; cls: string; hint: string }> = {
         <h1>Authority contacts</h1>
         <p class="lede">Police, INEC, security and emergency numbers for your areas. Each is test-called before it's trusted. Call from a case to log the call on it.</p>
       </div>
-      @if (canAdd()) { <button mat-flat-button (click)="adding.set(!adding())"><mat-icon>add</mat-icon> Add contact</button> }
+      @if (canAdd()) { <button mat-flat-button (click)="adding() ? adding.set(false) : startAdd(area())"><mat-icon>add</mat-icon> Add contact</button> }
     </header>
 
     @if (adding()) {
       <section class="r-card panel" aria-label="Add a contact">
-        <div class="p-head"><h2>Add a contact</h2><button mat-icon-button (click)="adding.set(false)" aria-label="Close"><mat-icon>close</mat-icon></button></div>
+        <div class="p-head"><h2>Add a contact @if (placeLabel()) { <span class="muted">for {{ placeLabel() }}</span> }</h2><button mat-icon-button (click)="adding.set(false)" aria-label="Close"><mat-icon>close</mat-icon></button></div>
         <div class="form">
-          <label><span>Agency</span><select [(ngModel)]="n.agency">@for (a of agencies; track a) { <option [value]="a">{{ a }}</option> }</select></label>
-          <label><span>Office or title</span><input [(ngModel)]="n.title" placeholder="Divisional Police Officer, Kofar Mata" /></label>
-          <label><span>Name (optional)</span><input [(ngModel)]="n.person" /></label>
-          <label><span>Phone</span><input [(ngModel)]="n.phone" /></label>
-          <label><span>Level</span><select [(ngModel)]="n.level"><option value="ward">Ward</option><option value="lga">LGA</option><option value="state">State</option></select></label>
-          <label><span>Area code</span><input [(ngModel)]="n.area" [placeholder]="api.me()?.area_code ?? ''" /></label>
+          <!-- Where: by name (the INEC code is kept underneath); whole state, whole LGA, or one ward -->
+          <label><span>State</span>
+            <select [ngModel]="pk().state" (ngModelChange)="setPk('state', $event)" [disabled]="rootLen() >= 2">
+              @if (rootLen() < 2) { <option value="">Choose a state</option> }
+              @for (o of stateOpts(); track o.code) { <option [value]="o.code">{{ o.name }}</option> }
+            </select></label>
+          <label><span>LGA</span>
+            <select [ngModel]="pk().lga" (ngModelChange)="setPk('lga', $event)" [disabled]="!pk().state || rootLen() >= 5">
+              @if (rootLen() < 5) { <option value="">The whole state</option> }
+              @for (o of lgaOpts(); track o.code) { <option [value]="o.code">{{ o.name }}</option> }
+            </select></label>
+          <label><span>Ward</span>
+            <select [ngModel]="pk().ward" (ngModelChange)="setPk('ward', $event)" [disabled]="!pk().lga || rootLen() >= 8">
+              @if (rootLen() < 8) { <option value="">The whole LGA</option> }
+              @for (o of wardOpts(); track o.code) { <option [value]="o.code">{{ o.name }}</option> }
+            </select></label>
+          <label><span>Agency</span><select [ngModel]="n.agency" (ngModelChange)="setAgency($event)">@for (a of agencies; track a) { <option [value]="a">{{ a }}</option> }</select></label>
+          <label><span>Office or title</span><input [(ngModel)]="n.title" (ngModelChange)="titleAuto = false" [placeholder]="titleFor(n.agency, placeLevel()) || 'Office or title'" /></label>
+          <label><span>Name (optional)</span><input [(ngModel)]="n.person" placeholder="e.g. CSP Musa Ibrahim" /></label>
+          <label><span>Phone</span><input [(ngModel)]="n.phone" type="tel" placeholder="0803 000 0000" #ph /></label>
         </div>
         <div class="p-foot"><span class="muted sm">After saving, make a test call. Someone else approves it before it shows as verified.</span>
           <button mat-flat-button (click)="add()">Save</button></div>
@@ -78,7 +92,11 @@ const STATUS: Record<string, { text: string; cls: string; hint: string }> = {
       <section class="r-card tbl" aria-label="Contacts by place">
         @if (cov(); as c) {
           <p class="here muted sm">For {{ path().at(-1)?.name }} itself:
-            @for (g of groups; track g.id) { <span class="pill" [class.none]="!sumOf(c.here, g)">{{ g.label }} {{ sumOf(c.here, g) }}</span> }</p>
+            @for (g of groups; track g.id) {
+              @if (!sumOf(c.here, g) && canAdd() && area() !== 'NG') {
+                <button type="button" class="pill none addpill r-focus" (click)="startAdd(area(), g.agencies[0])" [matTooltip]="'Add ' + g.agencies[0] + ' for ' + path().at(-1)?.name">{{ g.label }} 0 <mat-icon>add</mat-icon></button>
+              } @else { <span class="pill" [class.none]="!sumOf(c.here, g)">{{ g.label }} {{ sumOf(c.here, g) }}</span> }
+            }</p>
           @if (c.children.length) {
             <table>
               <thead><tr><th>{{ childName(c.childLevel) }}</th>@for (g of groups; track g.id) { <th class="r">{{ g.label }}</th> }<th class="r">All</th><th></th></tr></thead>
@@ -86,7 +104,12 @@ const STATUS: Record<string, { text: string; cls: string; hint: string }> = {
                 @for (k of c.children; track k.code) {
                   <tr class="click" (click)="drill(k.code, k.name)">
                     <td><b>{{ k.name }}</b> <span class="muted xs">{{ k.code }}</span></td>
-                    @for (g of groups; track g.id) { <td class="r"><span class="n" [class.none]="!sumOf(k.by_agency, g)">{{ sumOf(k.by_agency, g) || 'None' }}</span></td> }
+                    @for (g of groups; track g.id) {
+                      <td class="r">@if (sumOf(k.by_agency, g)) { <span class="n">{{ sumOf(k.by_agency, g) }}</span> }
+                        @else if (canAdd()) { <button type="button" class="addgap r-focus" (click)="$event.stopPropagation(); startAdd(k.code, g.agencies[0], k.name)"
+                          [attr.aria-label]="'Add ' + g.agencies[0] + ' for ' + k.name" [matTooltip]="'Add ' + g.agencies[0] + ' for ' + k.name"><mat-icon>add</mat-icon>Add</button> }
+                        @else { <span class="n none">None</span> }</td>
+                    }
                     <td class="r"><b>{{ k.total }}</b></td>
                     <td class="r"><mat-icon class="go" aria-hidden="true">chevron_right</mat-icon></td>
                   </tr>
@@ -189,6 +212,11 @@ const STATUS: Record<string, { text: string; cls: string; hint: string }> = {
     .lede { margin: 6px 0 0; color: var(--r-ink-2); max-width: 760px; }
     h2 { margin: 0; font-size: 16px; font-weight: 700; }
     .muted { color: var(--r-muted); } .sm { font-size: 13px; } .xs { font-size: 12px; } .bad { color: var(--r-urgent); }
+    .addgap { display: inline-flex; align-items: center; gap: 2px; border: 1px dashed #e4a29b; background: #fff7f6; color: #b42318; border-radius: 999px;
+      padding: 1px 9px 1px 5px; font: inherit; font-size: 12px; font-weight: 700; cursor: pointer; } .addgap:hover { background: #fdecea; border-style: solid; }
+    .addgap mat-icon, .addpill mat-icon { font-size: 15px; width: 15px; height: 15px; }
+    .addpill { display: inline-flex; align-items: center; gap: 2px; cursor: pointer; border: 1px dashed #e4a29b; font: inherit; }
+    .p-head h2 .muted { font-weight: 600; font-size: 14px; }
     .panel { padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; }
     .p-head, .p-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
     .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; }
@@ -268,7 +296,74 @@ export class ContactsPage {
   sourceCount = computed(() => ({ all: this.all().length, ours: this.all().filter((k) => k.tenant_id).length, rumfa: this.all().filter((k) => !k.tenant_id).length }));
   state = signal<State>('all');
   adding = signal(false);
-  n = { agency: 'Police', title: '', person: '', phone: '', level: 'ward', area: '' };
+  n = { agency: 'Police', title: '', person: '', phone: '' };
+  /** The title was filled in for them (it follows the agency and place until they type their own) */
+  titleAuto = true;
+  /** Where the contact is: picked by name; the deepest choice is its place */
+  pk = signal({ state: '', lga: '', ward: '' });
+  stateOpts = signal<{ code: string; name: string }[]>([]);
+  lgaOpts = signal<{ code: string; name: string }[]>([]);
+  wardOpts = signal<{ code: string; name: string }[]>([]);
+  /** How deep this person's own area goes (2 a state, 5 an LGA, 8 a ward): the levels above are fixed */
+  rootLen = computed(() => { const r = this.path()[0]?.code ?? 'NG'; return r === 'NG' ? 0 : r.length; });
+  placeCode = computed(() => { const p = this.pk(); return p.ward || p.lga || p.state; });
+  placeLevel = computed(() => ({ 2: 'state', 5: 'lga', 8: 'ward' } as Record<number, string>)[this.placeCode().length] ?? '');
+  placeLabel = computed(() => {
+    const p = this.pk(), nm = (xs: { code: string; name: string }[], c: string) => xs.find((x) => x.code === c)?.name ?? c;
+    if (p.ward) return `${nm(this.wardOpts(), p.ward)} ward, ${nm(this.lgaOpts(), p.lga)}`;
+    if (p.lga) return `${nm(this.lgaOpts(), p.lga)} LGA, ${nm(this.stateOpts(), p.state)}`;
+    return p.state ? `${nm(this.stateOpts(), p.state)} State` : '';
+  });
+  private async kids(area: string) {
+    return ((await this.api.get<any>('/contacts/coverage', { area }).catch(() => null))?.children ?? []).map((k: any) => ({ code: k.code, name: k.name }));
+  }
+  /** One level of the place picker changed: the levels under it start again */
+  async setPk(level: 'state' | 'lga' | 'ward', code: string) {
+    const p = { ...this.pk() };
+    if (level === 'state') { p.state = code; p.lga = ''; p.ward = ''; this.lgaOpts.set([]); this.wardOpts.set([]); }
+    if (level === 'lga') { p.lga = code; p.ward = ''; this.wardOpts.set([]); }
+    if (level === 'ward') p.ward = code;
+    this.pk.set(p);
+    if (level === 'state' && code) this.lgaOpts.set(await this.kids(code));
+    if (level === 'lga' && code) this.wardOpts.set(await this.kids(code));
+    this.autoTitle();
+  }
+  setAgency(a: string) { this.n.agency = a; this.autoTitle(); }
+  private autoTitle() { if (this.titleAuto || !this.n.title) { this.n.title = this.titleFor(this.n.agency, this.placeLevel()); this.titleAuto = true; } }
+  /** The usual office for an agency at a level, as a starting title */
+  titleFor(agency: string, level: string) {
+    const t: Record<string, Record<string, string>> = {
+      Police: { state: 'Commissioner of Police', lga: 'Divisional Police Officer (DPO)', ward: 'Police outpost' },
+      INEC: { state: 'Resident Electoral Commissioner', lga: 'Electoral Officer', ward: 'Registration Area Officer' },
+      NSCDC: { state: 'State Commandant', lga: 'Divisional Officer', ward: 'NSCDC officer' },
+      DSS: { state: 'State Director', lga: 'DSS area office', ward: 'DSS officer' },
+      Army: { state: 'Army formation', lga: 'Army unit', ward: 'Army unit' },
+      'Fire service': { state: 'State Fire Service', lga: 'Fire station', ward: 'Fire station' },
+      Ambulance: { state: 'Ambulance service', lga: 'Ambulance service', ward: 'Ambulance service' },
+      Hospital: { state: 'Teaching or specialist hospital', lga: 'General hospital', ward: 'Primary health centre' },
+      Media: { state: 'News desk', lga: 'News desk', ward: 'News desk' },
+      'Local government': { state: 'State government', lga: 'LGA Chairman', ward: 'Ward councillor' },
+      'Traditional ruler': { state: 'Emir', lga: 'District Head', ward: 'Village Head' },
+    };
+    return t[agency]?.[level] ?? '';
+  }
+  /** Add a contact: for a place (the one shown, or a gap clicked in By place) and, from a gap, its agency */
+  async startAdd(code: string | null, agency?: string, name?: string) {
+    this.n = { agency: agency ?? this.n.agency ?? 'Police', title: '', person: '', phone: '' };
+    this.titleAuto = true;
+    const root = this.path()[0]?.code ?? 'NG';
+    const c = code && code !== 'NG' ? code : root !== 'NG' ? root : '';
+    this.pk.set({ state: c.slice(0, 2), lga: c.length >= 5 ? c.slice(0, 5) : '', ward: c.length >= 8 ? c.slice(0, 8) : '' });
+    this.adding.set(true);
+    window.scrollTo?.({ top: 0 }); document.querySelector('mat-sidenav-content')?.scrollTo({ top: 0, behavior: 'smooth' });
+    const [st, lg, wd] = await Promise.all([this.rootLen() === 0 ? this.kids('NG') : Promise.resolve([]),
+      c.length >= 2 ? this.kids(c.slice(0, 2)) : Promise.resolve([]), c.length >= 5 ? this.kids(c.slice(0, 5)) : Promise.resolve([])]);
+    // a person whose area is a state or below can't list every state: their own is the only choice
+    this.stateOpts.set(st.length ? st : c ? [{ code: c.slice(0, 2), name: name && c.length === 2 ? name : this.path().find((x) => x.code === c.slice(0, 2))?.name ?? c.slice(0, 2) }] : []);
+    this.lgaOpts.set(lg); this.wardOpts.set(wd);
+    this.autoTitle();
+    setTimeout(() => (document.querySelector('.form input[type=tel]') as HTMLInputElement | null)?.focus(), 50);
+  }
   canAdd = computed(() => ['coordinator', 'supervisor', 'admin'].includes(this.api.me()?.role ?? ''));
 
   /** The agencies present, most contacts first */
@@ -371,10 +466,12 @@ export class ContactsPage {
   }
 
   async add() {
-    const phone = normaliseNgPhone(this.n.phone);
-    if (!phone || !this.n.title || !this.n.area) { this.ui.error('Title, a valid phone and area code are required'); return; }
-    const ok = await this.ui.run(() => this.api.post('/contacts', { agency: this.n.agency, title: this.n.title, person: this.n.person || undefined,
-      phone, level: this.n.level, areaCode: this.n.area }), 'Saved. Now make a test call.');
+    const phone = normaliseNgPhone(this.n.phone), code = this.placeCode();
+    if (!code) { this.ui.error('Choose the state (and LGA or ward) this contact covers'); return; }
+    if (!this.n.title.trim()) { this.ui.error('Give the office or title'); return; }
+    if (!phone) { this.ui.error('Check the phone number'); return; }
+    const ok = await this.ui.run(() => this.api.post('/contacts', { agency: this.n.agency, title: this.n.title.trim(), person: this.n.person || undefined,
+      phone, level: this.placeLevel(), areaCode: code }), 'Saved. Now make a test call.');
     if (ok) { this.adding.set(false); this.state.set('todo'); await this.load(); }
   }
 

@@ -55,6 +55,11 @@ export class App {
   private stopLive?: () => void;
 
   constructor() {
+    // a tapped notification while the app is open: the service worker says which screen to show
+    if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', (e) => {
+      const p = e.data?.type === 'rumfa-open' ? e.data.path : null;
+      if (typeof p === 'string' && p.startsWith('/') && !p.startsWith('//')) void this.router.navigateByUrl(p);
+    });
     // When signed in: register for push, and listen for live-view requests
     effect(() => {
       const me = this.api.me();

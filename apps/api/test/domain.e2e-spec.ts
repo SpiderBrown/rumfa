@@ -913,7 +913,7 @@ describe('API endpoints and webhooks (e2e)', () => {
     await ds.query(`update public.cases set status = 'closed', closed_at = now() where id = any($1)`, [[vb, ml]]);
   });
 
-  it('chat alerts: direct messages buzz the other person (SMS when away), coordinators reach the ward, agents only raise the badge', async () => {
+  it('chat alerts: every message notifies (a burst merges), Room staff too; SMS only to the field when away; agents only raise the ward badge', async () => {
     const alerts = async () => ds.query(`select to_volunteer, channel, template, data from public.outbox where template in ('new_message', 'new_message_sms') order by created_at`);
     await ds.query(`delete from public.outbox where template in ('new_message', 'new_message_sms')`);
     // Room staff write to an agent directly; the agent's app hasn't been seen, so an SMS goes too
@@ -921,22 +921,26 @@ describe('API endpoints and webhooks (e2e)', () => {
     const cid = uuid();
     await http.post(api(`/channels/${channelId}/messages`)).set(as(ADMIN)).send({ body: 'Please send the EC8A photo', clientId: cid }).expect(201);
     await http.post(api(`/channels/${channelId}/messages`)).set(as(ADMIN)).send({ body: 'Please send the EC8A photo', clientId: cid }).expect(201);   // app resend
-    await http.post(api(`/channels/${channelId}/messages`)).set(as(ADMIN)).send({ body: 'Thanks', clientId: uuid() }).expect(201);                  // within 2 min
+    await http.post(api(`/channels/${channelId}/messages`)).set(as(ADMIN)).send({ body: 'Thanks', clientId: uuid() }).expect(201);   // before the first went out
     let a = await alerts();
     expect(a.map((x: any) => [x.to_volunteer, x.channel, x.template])).toEqual([[AGENT3, 'push', 'new_message'], [AGENT3, 'sms', 'new_message_sms']]);
-    expect(a[0].data).toMatchObject({ channel_id: channelId, text: 'Please send the EC8A photo', kind: 'direct' });
-    // Room staff aren't pushed (they see it live in the Room's Messages page)
+    // the waiting notification is brought up to the latest message, with how many there are
+    expect(a[0].data).toMatchObject({ channel_id: channelId, text: 'Thanks', kind: 'direct', where: null, count: 2 });
+    // Room staff get notified too (on browsers where they turned it on); never by SMS
     await http.post(api(`/channels/${channelId}/messages`)).set(as(AGENT3)).send({ body: 'Sending now', clientId: uuid() }).expect(201);
-    expect((await alerts()).length).toBe(2);
+    a = await alerts();
+    expect(a.map((x: any) => [x.to_volunteer, x.channel])).toEqual([[AGENT3, 'push'], [AGENT3, 'sms'], [ADMIN, 'push']]);
+    expect(a[2].data).toMatchObject({ sender: 'Agent 003', text: 'Sending now', count: 1 });
 
     // Ward chat: an agent's message only raises badges; the ward coordinator's reaches everyone in the ward
     const ward = (await http.get(api('/channels/area')).set(as(WARD)).expect(200)).body.find((c: any) => c.kind === 'ward');
     await http.post(api(`/channels/${ward.id}/messages`)).set(as(AGENT4)).send({ body: 'Anyone have spare forms?', clientId: uuid() }).expect(201);
-    expect((await alerts()).length).toBe(2);
+    expect((await alerts()).length).toBe(3);
     await http.post(api(`/channels/${ward.id}/messages`)).set(as(WARD)).send({ body: 'Check in by 8:30 please', clientId: uuid() }).expect(201);
     a = (await alerts()).filter((x: any) => x.data.channel_id === ward.id);
     expect(a.map((x: any) => x.to_volunteer)).toEqual(expect.arrayContaining([AGENT3, AGENT4]));
     expect(a.every((x: any) => x.channel === 'push' && x.to_volunteer !== WARD)).toBe(true);
+    expect(a[0].data.where).toMatch(/ ward team$/);   // the notification says which group
     await ds.query(`delete from public.outbox where template in ('new_message', 'new_message_sms')`);
   });
 

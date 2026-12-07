@@ -5,10 +5,11 @@ import { Pin } from './core/pin';
 import { Checkin } from './core/checkin';
 
 /** Phone activated, PIN entered, and onboarded. */
-const ready: CanActivateFn = () => {
+const ready: CanActivateFn = (_route, state) => {
   const s = inject(Api), pin = inject(Pin), r = inject(Router);
   if (!s.hasDevice() || !pin.hasPin() || !s.me()) return r.parseUrl('/login');
-  if (!pin.unlocked()) return r.parseUrl('/lock');   // also renews an expired session with the PIN
+  // also renews an expired session with the PIN; then goes on to where they were going (a tapped notification)
+  if (!pin.unlocked()) return r.createUrlTree(['/lock'], { queryParams: state.url && state.url !== '/' ? { next: state.url } : {} });
   if (!s.me()!.onboarded_at) return r.parseUrl('/onboarding');
   return true;
 };

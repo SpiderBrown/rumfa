@@ -51,7 +51,9 @@ export default class LockPage {
         if (!res.done) return this.router.navigateByUrl('/login');
       } catch (e) { await this.ui.error(e); if (!this.api.hasDevice()) return this.forgot(); return; }
     }
-    await this.router.navigateByUrl('/');
+    // where they were going before the PIN (a notification they tapped), else home; only a page of this app
+    const next = this.router.parseUrl(this.router.url).queryParams['next'];
+    await this.router.navigateByUrl(typeof next === 'string' && next.startsWith('/') && !next.startsWith('//') && !next.startsWith('/lock') ? next : '/');
   }
   async forgot() {
     await this.api.signOut();

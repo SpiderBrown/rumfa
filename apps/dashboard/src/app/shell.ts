@@ -257,6 +257,11 @@ export class Shell {
   private stopCalls: () => void;
 
   constructor() {
+    // a tapped notification while the app is open: the service worker says which screen to show
+    if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', (e) => {
+      const p = e.data?.type === 'rumfa-open' ? e.data.path : null;
+      if (typeof p === 'string' && p.startsWith('/') && !p.startsWith('//')) void this.router.navigateByUrl(p);
+    });
     const s = this.api.staffStatus();
     if (s) this.status.set(s);
     // App calls ringing for me, answered or ended

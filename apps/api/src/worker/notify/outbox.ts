@@ -40,7 +40,9 @@ export function render(t: string, d: Record<string, any>, brand = DEFAULT_BRAND)
     case 'case_task_sms': return { title: b, body: `${b} situation room: ${d.body}` };
     case 'case_escalated': return { title: 'Case moved up to you', body: `${d.title ?? 'A case'} was escalated. It needs a supervisor.` };
     case 'case_overdue': return { title: 'Case past its deadline', body: `${d.title ?? 'A case'} has not been resolved in time. It stays in your queue.` };
-    case 'new_message': return { title: d.sender ?? 'New message', body: d.text ?? 'New message' };
+    // like a chat app: who (and in which group or case), then the message; a few at once say how many
+    case 'new_message': return { title: d.where ? `${d.sender ?? 'Someone'} · ${d.where}` : (d.sender ?? 'New message'),
+      body: Number(d.count) > 1 ? `${d.count} new messages · ${d.text ?? ''}` : (d.text ?? 'New message') };
     case 'announcement': return { title: `📣 ${d.sender ?? b}`, body: d.text ?? 'New announcement' };
     case 'new_message_sms': return { title: b, body: `${b}: message from ${d.sender ?? 'your team'} in the app: "${(d.text ?? '').slice(0, 90)}". Open the app to reply.` };
     case 'ack_missed': return { title: 'Case not acknowledged', body: 'A case was reassigned after its deadline passed.' };

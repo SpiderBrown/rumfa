@@ -71,33 +71,43 @@ function openPath(d) {
     case 'announcement': return '/announcements';
     case 'field_task': return d.task_id ? `/task/${d.task_id}` : '/';
     case 'live_view_request': return d.request_id ? `/live/${d.request_id}` : '/';
-    case 'callback_request': return '/tabs/chats';
+    case 'callback_request': return '/tabs/requests';
     case 'irev_check': return '/irev-check';
     case 'result_processed': case 'result_review': return '/tabs/today';
     default: return d.case_id ? '/messages' : '/';
   }
 }
 
+/** Is this window on that chat? (the agent app keeps its screen after '#') */
+function showsChat(url, id) { return new URL(url).hash.startsWith(`#/chat/${id}`); }
+
 // Notifications (Web Push): shown even when the app is closed; a tap opens the right screen
 self.addEventListener('push', (event) => {
   let m = {};
   try { m = event.data ? event.data.json() : {}; } catch { m = { title: 'Rumfa', body: event.data ? event.data.text() : '' }; }
   const data = m.data || {};
-  event.waitUntil(self.registration.showNotification(m.title || 'Rumfa', {
+  event.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((wins) => {
+    // already reading that chat in a window in front: no notification (like a chat app)
+    if (data.channel_id && wins.some((w) => w.focused && showsChat(w.url, data.channel_id))) return;
+    return self.registration.showNotification(m.title || 'Rumfa', {
     body: m.body || '', data, icon: ICON, badge: ICON,
     // one notification per conversation or case: a newer one replaces it instead of piling up
     tag: data.channel_id ? `chat-${data.channel_id}` : data.case_id ? `case-${data.case_id}` : undefined,
     renotify: !!(data.channel_id || data.case_id),
     requireInteraction: data.template === 'app_call' || data.template === 'live_view_request',
+    });
   }));
 });
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const url = new URL(openPath(event.notification.data || {}), self.location.origin).href;
+  const path = openPath(event.notification.data || {});
+  // the agent app keeps its screen after '#' (/#/chat/…)
+  const url = new URL('/#' + path, self.location.origin).href;
   event.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((wins) => {
     const w = wins.find((x) => new URL(x.url).origin === self.location.origin);
-    if (w) return w.focus().then(() => w.navigate(url)).catch(() => self.clients.openWindow(url));
+    // the app is open: bring it forward and tell it which screen to show (no reload, so no PIN again)
+    if (w) return w.focus().then(() => w.postMessage({ type: 'rumfa-open', path })).catch(() => self.clients.openWindow(url));
     return self.clients.openWindow(url);
   }));
 });

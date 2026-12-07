@@ -6,12 +6,16 @@ export interface ChannelLabel {
   place?: string; parents?: string[]; code?: string | null;
   person?: string; role?: string;
   category?: string; categoryCode?: string; caseStatus?: 'open' | 'closed'; unit?: string | null;
+  /** a case's severity (critical, high, medium, low): its colour in the list */
+  severity?: string;
 }
 export interface Channel {
   id: string; kind: 'ward' | 'lga' | 'state' | 'case' | 'direct'; name: string; area_code: string | null;
   /** A team chat I lead (the other one is led by my coordinator) */
   lead?: boolean;
-  label?: ChannelLabel; last?: { body: string | null; kind: string; sender: string | null; mine: boolean; at: string } | null; unread?: number;
+  label?: ChannelLabel; last?: { body: string | null; kind: string; sender: string | null; mine: boolean; at: string;
+    /** a direct chat's last line is a call: which way, and whether it was answered */
+    call?: { dir: 'out' | 'in'; missed: boolean } } | null; unread?: number;
 }
 type T = (s: string) => string;
 
@@ -47,6 +51,8 @@ export function channelPreview(c: Channel, t: T): string {
   const m = c.last;
   if (!m) return t('No messages yet');
   const who = m.mine ? t('You') : (m.sender ?? '').split(' ')[0];
+  // a call: its icon shows which way and whether answered; the words without the 📞
+  if (m.kind === 'call') return (m.body ?? t('Call')).replace(/^📞\s*/u, '');
   const what = m.kind === 'photo' ? `📷 ${t('Photo')}` : m.kind === 'voice' ? `🎤 ${t('Voice note')}` : m.kind === 'video' ? `🎥 ${t('Video')}` : (m.body ?? '');
   return who && m.kind !== 'system' ? `${who}: ${what}` : what;
 }
@@ -60,4 +66,13 @@ export function channelTime(iso: string | undefined, t: T): string {
   if (diff === 0) return d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
   if (diff === 1) return t('Yesterday');
   return d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
+}
+
+/** A chat's last call, for its icon: from the server, else read from the words */
+export function lastCall(c: Channel): { way: 'out' | 'in'; missed: boolean } | null {
+  const m = c.last;
+  if (!m || m.kind !== 'call') return null;
+  const b = m.body ?? '';
+  return { way: m.call?.dir ?? (b.includes('You called') || b.includes('No answer') ? 'out' : 'in'),
+    missed: m.call?.missed ?? (b.includes('Missed') || b.includes('No answer')) };
 }

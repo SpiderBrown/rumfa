@@ -10,6 +10,7 @@ import { Outbox } from '../core/outbox';
 import { takePhoto } from '../core/photo';
 import { Ui } from '../core/ui';
 import { Calls, type Callee } from '../core/calls';
+import { CallGlyph } from '../core/call-glyph';
 
 interface PollCard { id: string; question: string; options: string[]; multi: boolean; closed: boolean; counts: number[]; voters: number; mine: number[];
   answers?: { name: string; choices: number[] }[] }
@@ -17,13 +18,15 @@ interface TaskCard { id: string; title: string; body: string | null; type: strin
   mine: { taskId: string; status: string; progress: number | null } | null;
   people?: { name: string; status: string; progress: number | null; note: string | null }[] }
 const STEPS = [25, 50, 75, 100];
-interface LogEntry { icon: string; tone: string; text: string; sub: string | null; link: string[] | null }
+interface LogEntry { icon: string; tone: string; text: string; sub: string | null; link: string[] | null;
+  /** a call: drawn like a chat app's call log (which way, answered or not) */
+  call?: { way: 'out' | 'in'; missed: boolean } }
 const REQ: Record<string, string> = { waiting: 'waiting', calling: 'being called', no_answer: 'no answer', escalated: 'passed up', done: 'done', cancelled: 'cancelled' };
 
 /** A chat thread. Messages typed offline are queued and sent when there is signal. */
 @Component({
   selector: 'page-chat',
-  imports: [FormsModule, IonBackButton, IonButton, IonButtons, IonContent, IonFooter, IonHeader, IonIcon, IonInput, IonTitle, IonToolbar],
+  imports: [FormsModule, CallGlyph, IonBackButton, IonButton, IonButtons, IonContent, IonFooter, IonHeader, IonIcon, IonInput, IonTitle, IonToolbar],
   template: `
   <ion-header><ion-toolbar><ion-buttons slot="start"><ion-back-button defaultHref="/messages" /></ion-buttons>
     <ion-title><div class="t">{{ name() }}</div>@if (sub()) { <div class="st">{{ sub() }}</div> }</ion-title>
@@ -39,7 +42,8 @@ const REQ: Record<string, string> = { waiting: 'waiting', calling: 'being called
     @for (r of rows(); track r.key) {
       @if (r.m; as m) {
         <div class="msg" [class.mine]="m.sender_id === me" [class.card]="(m.kind === 'poll' && polls()[m.id]) || (m.kind === 'task' && tasks()[m.id])">
-          @if (m.sender_id !== me) { <div class="who">{{ names()[m.sender_id] ?? '' }}</div> }
+          <!-- who wrote it: in groups and case chats (a direct chat is one person: no name, like the Room) -->
+          @if (m.sender_id !== me && !direct()) { <div class="who">{{ names()[m.sender_id] ?? '' }}</div> }
           @if (m.kind === 'poll' && polls()[m.id]; as p) {
             <!-- A poll from whoever leads the team: tap an answer (tap again to change it) -->
             <div class="card-h"><ion-icon name="stats-chart" /> {{ t('Poll') }}@if (p.closed) { · {{ t('closed') }} }</div>
@@ -85,11 +89,21 @@ const REQ: Record<string, string> = { waiting: 'waiting', calling: 'being called
             }
           } @else if (m.media_path && m.kind === 'voice') {
             <!-- A voice note (e.g. a voice message from the coordinator or the room): tap to play -->
-            <button class="media voice" (click)="play(m)" [attr.aria-label]="t('Play voice message')">
-              <ion-icon [name]="playing() === m.id ? 'stop-circle' : 'play-circle'" /><span>{{ m.body || t('Voice message') }}</span></button>
+            <!-- like the Room's: ▶/⏸, a bar that fills as it plays, and how long (counting while it plays) -->
+            <button class="vnote" (click)="play(m)" [attr.aria-label]="t(playing() === m.id ? 'Pause' : 'Play voice message')">
+              <ion-icon [name]="loading() === m.id ? 'hourglass' : playing() === m.id ? 'pause-circle' : 'play-circle'" />
+              <span class="vbar" aria-hidden="true"><span [style.width.%]="playing() === m.id ? progress() : 0"></span></span>
+              <span class="vtime">{{ noteTime(m.id) }}</span></button>
+            @if (m.body) { <div>{{ m.body }}</div> }
           } @else {
             @if (m.body) { {{ m.body }} }
-            @if (m.media_path) { <button class="media" (click)="view(m)"><ion-icon [name]="m.kind === 'video' ? 'videocam' : 'image'" /><span>{{ t(m.kind === 'video' ? 'Open the video' : 'Open the photo') }}</span></button> }
+            <!-- photos and videos show in the chat (loaded by themselves); a photo opens full screen -->
+            @if (m.media_path) {
+              @if (pics()[m.id]; as url) {
+                @if (m.kind === 'video') { <video class="vid" [src]="url" controls playsinline preload="metadata"></video> }
+                @else { <button class="pic" (click)="big.set(url)" [attr.aria-label]="t('Show the photo')"><img [src]="url" alt="" /></button> }
+              } @else { <div class="pic loading" aria-hidden="true"><ion-icon [name]="m.kind === 'video' ? 'videocam' : 'image'" /></div> }
+            }
           }
           <div class="when">{{ time(m.created_at) }}
             @if (m.sender_id === me && m.kind !== 'system') {
@@ -103,20 +117,23 @@ const REQ: Record<string, string> = { waiting: 'waiting', calling: 'being called
         </div>
       } @else if (r.e; as e) {
         <button class="log" [class]="'log ' + e.tone" [class.link]="!!e.link" (click)="openLog(e.link)">
-          <ion-icon [name]="e.icon" /><span><b>{{ t(e.text) }}</b>@if (e.sub) { <small>{{ e.sub }}</small> }</span><small class="lt">{{ time(r.at) }}</small>
+          @if (e.call; as k) { <app-call-glyph [way]="k.way" [missed]="k.missed" [size]="18" /> } @else { <ion-icon [name]="e.icon" /> }
+          <span><b>{{ t(e.text) }}</b>@if (e.sub) { <small> · {{ e.sub }}</small> }</span><small class="lt">{{ time(r.at) }}</small>
           @if (e.link) { <ion-icon name="chevron-forward" class="go" /> }
         </button>
       }
     }
     @for (q of queued(); track q.id) {
       <!-- mine on its way: like a sent message, with 🕓 until the server has it (✓), or ⚠ to try again -->
-      <div class="msg mine">{{ q.payload['kind'] === 'voice' ? '🎤 ' + t('Voice note') : q.payload['kind'] === 'photo' ? '📷 ' + t('Photo') : q.payload['body'] }}
+      <div class="msg mine">@if (q.payload['kind'] === 'photo' && localPic(q); as url) { <button class="pic" (click)="big.set(url)"><img [src]="url" alt="" /></button> }
+        @else { {{ q.payload['kind'] === 'voice' ? '🎤 ' + t('Voice note') : q.payload['kind'] === 'photo' ? '📷 ' + t('Photo') : q.payload['body'] }} }
         <div class="when">{{ time(isoOf(q.createdAt)) }}
           @if (q.status === 'failed') { <button class="tk fail" (click)="outbox.retry(q)" [attr.aria-label]="t('Not sent. Tap to try again')"><ion-icon name="alert-circle" /> {{ t('Not sent. Tap to try again') }}</button> }
           @else if (q.status === 'sent') { <ion-icon class="tk" name="checkmark" [attr.aria-label]="t('Sent')" /> }
           @else { <ion-icon class="tk" name="time-outline" [attr.aria-label]="t('Sending')" /> }
         </div></div>
     }
+    @if (big(); as url) { <button class="viewer" (click)="big.set(null)" [attr.aria-label]="t('Close')"><img [src]="url" alt="" /></button> }
   </ion-content>
   <ion-footer>
     @if (composing(); as c) {
@@ -171,18 +188,33 @@ const REQ: Record<string, string> = { waiting: 'waiting', calling: 'being called
     .t { font-size: 17px; line-height: 1.2; overflow: hidden; text-overflow: ellipsis; }
     .st { font-size: 12px; font-weight: 400; opacity: .85; overflow: hidden; text-overflow: ellipsis; }
     .msg { background: #fff; border: 1px solid var(--r-line); border-radius: 18px 18px 18px 6px; padding: 9px 13px; margin: 6px 0; max-width: 82%; font-size: 15px; }
-    .msg.mine { margin-left: auto; background: var(--r-accent); color: #fff; border-color: var(--r-accent); border-radius: 18px 18px 6px 18px; }
-    .msg.mine .when { color: rgba(255,255,255,.8); display: flex; align-items: center; justify-content: flex-end; gap: 3px; }
-    .tk { font-size: 15px; } .tk.read { color: #9fd3ff; }
-    button.tk.fail { border: 0; background: #fff; color: #b42318; border-radius: 8px; padding: 1px 6px; font: inherit; font-size: 11.5px; font-weight: 700; display: inline-flex; align-items: center; gap: 3px; } .who { font-size: 12px; font-weight: 600; }
+    /* mine: light green with dark text, like the Room's (and a chat app's) */
+    .msg.mine { margin-left: auto; background: #dff3ef; color: var(--r-ink, #14171f); border-color: #c4e6df; border-radius: 18px 18px 6px 18px; }
+    .msg.mine .when { color: var(--ion-color-medium); display: flex; align-items: center; justify-content: flex-end; gap: 3px; }
+    /* ticks: grey ✓ / ✓✓, blue ✓✓ when read */
+    .tk { font-size: 15px; color: var(--ion-color-medium); } .tk.read { color: #2b8be6; }
+    button.tk.fail { border: 1px solid #f5c2bd; background: #fff; color: #b42318; border-radius: 8px; padding: 1px 6px; font: inherit; font-size: 11.5px; font-weight: 700; display: inline-flex; align-items: center; gap: 3px; } .who { font-size: 12px; font-weight: 600; }
     .when { font-size: 11px; color: var(--ion-color-medium); text-align: right; }
     .media { display: flex; align-items: center; gap: 8px; border: 0; background: rgba(0,0,0,.06); color: inherit; font: inherit; font-weight: 600;
       border-radius: 12px; padding: 8px 12px; margin: 2px 0; min-width: 170px; text-align: left; }
-    .msg.mine .media { background: rgba(255,255,255,.18); } .media ion-icon { font-size: 26px; flex: none; }
-    .log { display: flex; align-items: center; gap: 10px; width: 100%; margin: 8px 0; padding: 8px 12px; border: 1px dashed #cbd5e1; border-radius: 14px;
-      background: #f8fafc; font: inherit; text-align: left; color: var(--r-ink); }
-    .log > ion-icon { font-size: 20px; flex: none; } .log span { flex: 1; min-width: 0; } .log b { display: block; font-size: 14px; }
-    .log small { display: block; color: var(--r-muted); font-size: 12px; } .log .lt { flex: none; } .log .go { font-size: 16px; color: var(--r-muted); }
+    .msg.mine .media { background: rgba(15, 118, 110, .08); }
+    /* a photo or video in a bubble; a photo opens full screen */
+    .pic { display: block; border: 0; padding: 0; margin: 2px 0; border-radius: 12px; overflow: hidden; background: #eef1f4; width: 230px; max-width: 100%; }
+    .pic img { display: block; width: 100%; max-height: 300px; object-fit: cover; }
+    .pic.loading { height: 170px; display: grid; place-items: center; } .pic.loading ion-icon { font-size: 30px; color: var(--ion-color-medium); }
+    .vid { display: block; width: 240px; max-width: 100%; max-height: 300px; border-radius: 12px; background: #000; margin: 2px 0; }
+    .viewer { position: fixed; inset: 0; z-index: 1000; background: rgba(0,0,0,.92); border: 0; padding: 0; display: grid; place-items: center; }
+    .viewer img { max-width: 100%; max-height: 100%; }
+    /* a voice note: like the Room's */
+    .vnote { display: flex; align-items: center; gap: 8px; width: 220px; max-width: 100%; border: 0; background: none; padding: 2px 0; font: inherit; color: inherit; }
+    .vnote ion-icon { font-size: 36px; color: var(--r-accent, #0f766e); flex: none; }
+    .vbar { flex: 1; height: 4px; border-radius: 2px; background: rgba(15, 23, 42, .15); overflow: hidden; } .vbar span { display: block; height: 100%; background: var(--r-accent, #0f766e); }
+    .vtime { font-size: 12px; color: var(--ion-color-medium); font-variant-numeric: tabular-nums; min-width: 34px; text-align: right; } .media ion-icon { font-size: 26px; flex: none; }
+    /* calls and other events: a small line in the middle, like the Room's (and a chat app's call log) */
+    .log { display: flex; align-items: center; gap: 8px; width: fit-content; max-width: 92%; margin: 8px auto; padding: 5px 12px;
+      border: 1px solid var(--r-line, #e2e8f0); border-radius: 18px; background: #fff; font: inherit; font-size: 13px; text-align: left; color: var(--r-ink); }
+    .log > ion-icon { font-size: 18px; flex: none; } .log span { min-width: 0; } .log b { font-weight: 700; }
+    .log small { color: var(--r-muted); font-size: 12px; } .log .lt { flex: none; margin-left: 2px; } .log .go { font-size: 16px; color: var(--r-muted); }
     .log.green > ion-icon { color: #16a34a; } .log.red > ion-icon { color: var(--r-urgent); } .log.blue > ion-icon { color: var(--r-blue); }
     .msg.card { max-width: 92%; width: 92%; background: #fff; color: var(--r-ink); border-color: var(--r-line); }
     .msg.card .when { color: var(--ion-color-medium); }
@@ -211,7 +243,7 @@ const REQ: Record<string, string> = { waiting: 'waiting', calling: 'being called
     .compose .x { border: 0; background: none; font-size: 20px; color: var(--r-muted); display: grid; place-items: center; padding: 4px; }
     .compose .chk { display: flex; align-items: center; gap: 8px; font-size: 14px; }
     .compose .go { border: 0; border-radius: 14px; padding: 12px; background: var(--r-accent); color: #fff; font: inherit; font-weight: 800; font-size: 15px; }
-    .log.orange > ion-icon { color: var(--r-high); } .log.red { border-color: #f5b5b0; background: #fff7f6; }`,
+    .log.orange > ion-icon { color: var(--r-high); } .log.red b { color: #b42318; }`,
 })
 export default class ChatPage implements OnDestroy {
   id = input.required<string>();
@@ -227,6 +259,8 @@ export default class ChatPage implements OnDestroy {
   /** In a direct chat, the other person (coordinators can open their work page) */
   other = signal<string | null>(null);
   messages = signal<any[]>([]);
+  /** a chat with one person */
+  direct = signal(false);
   /** The other person's side of a direct chat: when their app got my messages, and when they read them */
   receipts = signal<{ delivered_at: string | null; read_at: string | null } | null>(null);
   tickOf(m: { created_at: string }): 'sent' | 'delivered' | 'read' {
@@ -288,7 +322,7 @@ export default class ChatPage implements OnDestroy {
       }, ['messages', 'receipts', 'calls', 'callback_requests']);
     });
   }
-  ngOnDestroy() { this.stopLive(); this.unfollow(); clearTimeout(this.sentTimer); this.audio?.pause(); this.cancelNote(); }
+  ngOnDestroy() { this.stopLive(); this.unfollow(); clearTimeout(this.sentTimer); this.audio?.pause(); this.cancelNote(); this.urls.forEach((u) => URL.revokeObjectURL(u)); this.locals.forEach((u) => URL.revokeObjectURL(u)); }
 
   /** The voice note playing now (one at a time) */
   playing = signal<string | null>(null);
@@ -296,15 +330,62 @@ export default class ChatPage implements OnDestroy {
   private async mediaUrl(m: { id: string }) {
     return (await this.api.post<{ url: string }>('/media/view-url', { kind: 'message', id: m.id })).url;
   }
+  loading = signal<string | null>(null);
+  progress = signal(0);
+  /** each note's length once known (shown as 0:07), and where the one playing is */
+  private lens = signal(new Map<string, number>());
+  private clock = signal(0);
+  private urls = new Map<string, string>();
+  noteTime(id: string) {
+    this.clock();
+    const t = this.playing() === id && this.audio ? this.audio.currentTime : this.lens().get(id);
+    if (t == null || !Number.isFinite(t)) return '0:00';
+    const s = Math.round(t); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+  }
+  /** Play or pause a voice note (one at a time). Downloaded once, then played from the phone. */
   async play(m: { id: string }) {
     if (this.playing() === m.id) { this.audio?.pause(); this.playing.set(null); return; }
-    this.audio?.pause();
+    this.audio?.pause(); this.playing.set(null);
+    this.loading.set(m.id);
     try {
-      const a = new Audio(await this.mediaUrl(m));
-      this.audio = a; this.playing.set(m.id);
-      a.onended = a.onerror = () => { if (this.playing() === m.id) this.playing.set(null); };
+      let src = this.urls.get(m.id);
+      if (!src) {
+        const res = await fetch(await this.mediaUrl(m));
+        if (!res.ok) throw new Error(this.t('Could not load the voice note. Try again.'));
+        const blob = await res.blob();
+        src = URL.createObjectURL(blob.type && blob.type !== 'application/octet-stream' ? blob : new Blob([blob], { type: 'audio/wav' }));
+        this.urls.set(m.id, src);
+      }
+      const a = new Audio(src);
+      this.audio = a;
+      a.onloadedmetadata = () => this.lens.update((x) => new Map(x).set(m.id, a.duration));
+      a.ontimeupdate = () => { this.progress.set(a.duration ? (a.currentTime / a.duration) * 100 : 0); this.clock.update((n) => n + 1); };
+      a.onended = a.onerror = () => { if (this.playing() === m.id) this.playing.set(null); this.progress.set(0); };
       await a.play();
+      this.playing.set(m.id);
     } catch (e) { this.playing.set(null); await this.ui.error(e); }
+    finally { this.loading.set(null); }
+  }
+  /** Photos and videos in the chat: their addresses, fetched once each (the newest first) */
+  pics = signal<Record<string, string>>({});
+  big = signal<string | null>(null);
+  private asked = new Set<string>();
+  private async loadPics(list: any[]) {
+    const want = list.filter((m) => m.media_path && (m.kind === 'photo' || m.kind === 'video') && !this.asked.has(m.id)).slice(-30).reverse();
+    for (const m of want) {
+      this.asked.add(m.id);
+      const url = await this.mediaUrl(m).catch(() => null);
+      if (url) this.pics.update((p) => ({ ...p, [m.id]: url }));
+      else this.asked.delete(m.id);
+    }
+  }
+  /** A photo on its way: shown from the phone at once */
+  private locals = new Map<string, string>();
+  localPic(q: { id: string; photo?: Blob | null }) {
+    if (!q.photo) return null;
+    let u = this.locals.get(q.id);
+    if (!u) { u = URL.createObjectURL(q.photo); this.locals.set(q.id, u); }
+    return u;
   }
   async view(m: { id: string }) {
     try { window.open(await this.mediaUrl(m), '_blank'); } catch (e) { await this.ui.error(e); }
@@ -319,9 +400,11 @@ export default class ChatPage implements OnDestroy {
     this.name.set(channelTitle(d.channel, this.t));
     this.sub.set(channelSubtitle(d.channel, this.t));
     this.messages.set(d.messages);
+    void this.loadPics(d.messages);
     this.lead.set(!!d.lead);
     this.polls.set(d.polls ?? {});
     this.tasks.set(d.tasks ?? {});
+    this.direct.set(d.channel.kind === 'direct');
     if (d.channel.kind === 'direct') {
       const other: string | null = d.person?.id ?? null;
       if (other && this.api.isCoordinator()) this.other.set(other);
@@ -340,7 +423,7 @@ export default class ChatPage implements OnDestroy {
       const ok = c.status === 'completed' || c.status === 'answered';
       const missed = ['no_answer', 'busy', 'failed'].includes(c.status);
       out.push({ at: c.started_at, e: {
-        icon: ok ? 'call' : 'call-outline', tone: missed ? 'red' : 'green',
+        icon: ok ? 'call' : 'call-outline', tone: missed ? 'red' : 'green', call: { way: mine ? 'out' : 'in', missed },
         text: missed ? (mine ? 'Call not answered' : 'Missed call') : mine ? 'You called' : 'They called',
         sub: [c.route === 'inapp' ? this.t('app call') : c.route === 'phone' ? this.t('phone') : c.route, c.duration_s ? this.duration(c.duration_s) : '']
           .filter(Boolean).join(' · '), link: null } });

@@ -464,8 +464,9 @@ const ROLE: Record<string, string> = { agent: 'Agent', volunteer: 'Volunteer', c
     .av.direct { background: #e3ecf7; color: #1f4e8c; } .av.case { background: #fdeee4; color: #b4541a; } .av.ward, .av.lga, .av.state { background: #e6f4f2; color: var(--r-accent); }
     .av.req, .av.missed { background: #fdecea; color: #b42318; }
     .av.person { border-radius: 50%; background: #e3ecf7; color: #1f4e8c; font-weight: 800; font-size: 13px; }
-    .av.case.sev-critical { background: var(--r-urgent); color: #fff; } .av.case.sev-high { background: #ea580c; color: #fff; }
-    .av.case.sev-medium { background: #fdf0c8; color: #8a5a00; } .av.case.sev-low { background: #e3f1e6; color: #2f6b3a; }
+    /* soft tints like the people's avatars: the colour says how serious, without shouting */
+    .av.case.sev-critical { background: #fdecea; color: #b42318; } .av.case.sev-high { background: #fdeee4; color: #b4541a; }
+    .av.case.sev-medium { background: #fdf3d8; color: #8a5a00; } .av.case.sev-low { background: #e3f1e6; color: #2f6b3a; }
     .av.case.closed { background: transparent; color: #94a3b8; box-shadow: inset 0 0 0 1.5px #d5dbe1; }
     .sevtag { margin-left: 6px; font-size: 10.5px; font-weight: 800; letter-spacing: .03em; text-transform: uppercase; padding: 1px 6px; border-radius: 5px; }
     .sevtag.critical { background: var(--r-urgent); color: #fff; } .sevtag.high { background: #fde3d3; color: #9a3412; }

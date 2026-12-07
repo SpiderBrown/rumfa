@@ -15,7 +15,8 @@ import { I18n } from '../core/i18n';
 import { categoryIcon } from '../core/categories';
 import { CALLBACK_REASONS } from '@rumfa/shared';
 import { AgoPipe } from '../core/clock';
-import { type Channel, channelPreview, channelSubtitle, channelTime, channelTitle } from '../core/channel-label';
+import { type Channel, channelPreview, channelSubtitle, channelTime, channelTitle, lastCall } from '../core/channel-label';
+import { CallGlyph } from '../core/call-glyph';
 
 const LEVEL_ORDER: Record<string, number> = { ward: 0, lga: 1, state: 2 };
 /** The team I lead first, then the one I am in */
@@ -27,7 +28,7 @@ const teamOrder = (c: Channel) => (c.lead ? -1 : LEVEL_ORDER[c.kind] ?? 9);
  */
 @Component({
   selector: 'page-messages',
-  imports: [NgTemplateOutlet, RouterLink, AppBar, AgoPipe, IonBadge, IonContent, IonFab, IonIcon, IonItem, IonLabel, IonList, IonNote,
+  imports: [NgTemplateOutlet, RouterLink, CallGlyph, AppBar, AgoPipe, IonBadge, IonContent, IonFab, IonIcon, IonItem, IonLabel, IonList, IonNote,
     IonRefresher, IonRefresherContent],
   template: `
   <app-bar [title]="t('Chats')" [sos]="api.atUnit()" />
@@ -98,7 +99,7 @@ const teamOrder = (c: Channel) => (c.lead ? -1 : LEVEL_ORDER[c.kind] ?? 9);
 
     <ng-template #row let-c let-pinned="pinned">
       <ion-item [routerLink]="['/chat', c.id]" detail="false" [class.unread]="c.unread" [class.pinned]="pinned" class="conv">
-        <div slot="start" class="avatar" [class]="c.kind">
+        <div slot="start" class="avatar" [class]="'avatar ' + c.kind + (c.kind === 'case' ? ' ' + caseTone(c) : '')">
           @switch (c.kind) {
             @case ('case') { <ion-icon [name]="icon(c)" /> }
             @case ('direct') { <span>{{ initials(c) }}</span> }
@@ -111,7 +112,7 @@ const teamOrder = (c: Channel) => (c.lead ? -1 : LEVEL_ORDER[c.kind] ?? 9);
             @if (c.lead) { <span class="chip">{{ t('You lead') }}</span> }
           </h2>
           <p class="sub">{{ subtitle(c) }}</p>
-          <p class="prev">{{ preview(c) }}</p>
+          <p class="prev" [class.miss]="callOf(c)?.missed">@if (callOf(c); as k) { <app-call-glyph [way]="k.way" [missed]="k.missed" [size]="15" /> }{{ preview(c) }}</p>
         </ion-label>
         <div slot="end" class="end">
           <ion-note>@if (pinned) { <ion-icon name="pin" class="pin" [attr.aria-label]="t('Pinned')" /> }{{ when(c) }}</ion-note>
@@ -166,7 +167,13 @@ const teamOrder = (c: Channel) => (c.lead ? -1 : LEVEL_ORDER[c.kind] ?? 9);
     .hintline { margin-top: 8px; font-size: 12px; color: var(--ion-color-medium); text-align: center; }
     .avatar { width: 46px; height: 46px; border-radius: 14px; display: grid; place-items: center; flex: none; margin-right: 12px;
       background: #0f766e; color: #fff; font-weight: 800; }
-    .avatar ion-icon { font-size: 22px; } .avatar.case { background: #c2410c; color: #fff; } .avatar.direct { background: #1f4e8c; color: #fff; }
+    /* soft tints, like the Room's: people round and blue, groups teal, cases by how serious (closed: grey) */
+    .avatar ion-icon { font-size: 22px; } .avatar.direct { background: #e3ecf7; color: #1f4e8c; border-radius: 50%; }
+    .avatar.ward, .avatar.lga, .avatar.state { background: #e6f2ef; color: #0f766e; }
+    .avatar.case { background: #fdf3d8; color: #8a5a00; } .avatar.case.sev-critical { background: #fdecea; color: #b42318; }
+    .avatar.case.sev-high { background: #fdeee4; color: #b4541a; } .avatar.case.sev-low { background: #e3f1e6; color: #2f6b3a; }
+    .avatar.case.closed { background: #f1f3f5; color: #94a3b8; }
+    .prev { display: flex; align-items: center; gap: 4px; } .prev.miss { color: #b42318; }
     .coord .avatar.direct { border-radius: 50%; }
     ion-label { margin: 12px 0; } h2 { font-size: 15.5px; font-weight: 700; display: flex; align-items: center; gap: 6px; }
     .sub { font-size: 12px; color: var(--ion-color-medium); }
@@ -297,5 +304,7 @@ export default class MessagesPage implements OnDestroy, ViewWillEnter {
   preview(c: Channel) { return channelPreview(c, this.t); }
   when(c: Channel) { return channelTime(c.last?.at, this.t); }
   icon(c: Channel) { return categoryIcon(c.label?.categoryCode); }
+  callOf(c: Channel) { return lastCall(c); }
+  caseTone(c: Channel) { return c.label?.caseStatus === 'closed' ? 'closed' : `sev-${c.label?.severity ?? 'medium'}`; }
   initials(c: Channel) { return (c.label?.person ?? '?').replace(/[^\p{L}\s]/gu, '').split(' ').filter(Boolean).slice(0, 2).map((w) => w[0]).join('').toUpperCase(); }
 }

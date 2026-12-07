@@ -91,9 +91,8 @@ self.addEventListener('push', (event) => {
     if (data.channel_id && wins.some((w) => w.focused && showsChat(w.url, data.channel_id))) return;
     return self.registration.showNotification(m.title || 'Rumfa', {
     body: m.body || '', data, icon: ICON, badge: ICON,
-    // one notification per conversation or case: a newer one replaces it instead of piling up
-    tag: data.channel_id ? `chat-${data.channel_id}` : data.case_id ? `case-${data.case_id}` : undefined,
-    renotify: !!(data.channel_id || data.case_id),
+    // no tag: a tagged notification that replaces another may go silently into macOS's Notification Centre (no
+    // banner), as chat messages did; a burst is already one notification with a count (merged on the server)
     requireInteraction: data.template === 'app_call' || data.template === 'live_view_request',
     });
   }));

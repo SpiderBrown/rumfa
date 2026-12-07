@@ -39,6 +39,8 @@ const LEVEL: Record<string, string> = { pu: 'Polling unit', ward: 'Ward', lga: '
   </div>`,
   styles: `
     :host { display: block; width: min(420px, 40vw); }
+    /* a phone: the box takes what the top bar has left, its results the width of the screen */
+    @media (max-width: 900px) { :host { width: auto; flex: 1; min-width: 0; } kbd { display: none; } .drop { position: fixed; top: 52px; left: 8px; right: 8px; } }
     .box { position: relative; display: flex; align-items: center; gap: 8px; height: 38px; padding: 0 10px; border: 1px solid var(--r-line); border-radius: 10px; background: #f7f8fa; }
     .box:focus-within { background: #fff; border-color: var(--r-accent); box-shadow: 0 0 0 3px rgba(15, 118, 110, .12); }
     .box mat-icon { color: var(--r-muted); font-size: 20px; width: 20px; height: 20px; }

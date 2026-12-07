@@ -1,11 +1,12 @@
 import { Component, DestroyRef, HostListener, computed, inject, signal } from '@angular/core';
-import { Router, RouterLink, RouterLinkActive, RouterOutlet } from '@angular/router';
+import { NavigationEnd, Router, RouterLink, RouterLinkActive, RouterOutlet } from '@angular/router';
 import { MatSidenavModule } from '@angular/material/sidenav';
 import { MatToolbarModule } from '@angular/material/toolbar';
 import { MatIconModule } from '@angular/material/icon';
 import { MatButtonModule } from '@angular/material/button';
 import { MatButtonToggleModule } from '@angular/material/button-toggle';
 import { MatTooltipModule } from '@angular/material/tooltip';
+import { MatMenuModule } from '@angular/material/menu';
 import { Api } from './core/api';
 import { Calls } from './core/calls';
 import { GroupCall } from './core/group-call';
@@ -51,24 +52,30 @@ function readFold() { try { return localStorage.getItem('rumfa.nav.slim') === '1
 @Component({
   selector: 'app-shell',
   imports: [SearchBox, RouterOutlet, RouterLink, RouterLinkActive, MatSidenavModule, MatToolbarModule, MatIconModule,
-    MatButtonModule, MatButtonToggleModule, MatTooltipModule],
+    MatButtonModule, MatButtonToggleModule, MatTooltipModule, MatMenuModule],
   template: `
   <mat-sidenav-container class="shell" autosize>
-    <mat-sidenav mode="side" opened class="nav" [class.slim]="slim()">
+    <!-- A phone: the menu slides in over the page from the ☰ button, and closes once a page is picked -->
+    <mat-sidenav [mode]="phone() ? 'over' : 'side'" [opened]="!phone() || drawer()" (closedStart)="drawer.set(false)"
+                 class="nav" [class.slim]="slim() && !phone()" [class.phone]="phone()">
       <nav aria-label="Main">
         <div class="brand"><span class="mark" aria-hidden="true">{{ initial() }}</span>
-          @if (!slim()) { <span class="bname"><b>{{ api.brand() }}</b><small>Rumfa Room</small></span> }
+          @if (!slim() || phone()) { <span class="bname"><b>{{ api.brand() }}</b><small>Rumfa Room</small></span> }
+          @if (phone()) {
+            <button type="button" class="fold" (click)="drawer.set(false)" aria-label="Close the menu"><mat-icon aria-hidden="true">close</mat-icon></button>
+          } @else {
           <button type="button" class="fold" (click)="toggleNav()" [attr.aria-label]="slim() ? 'Expand the menu' : 'Collapse the menu'"
                   [attr.aria-expanded]="!slim()" [matTooltip]="(slim() ? 'Expand menu' : 'Collapse menu') + ' ( [ )'" matTooltipPosition="right">
             <mat-icon aria-hidden="true">{{ slim() ? 'left_panel_open' : 'left_panel_close' }}</mat-icon></button>
+          }
         </div>
         @for (g of nav(); track g.title) {
           <div class="group">
-            @if (slim()) { <div class="gsep" aria-hidden="true"></div> } @else { <div class="gtitle">{{ g.title }}</div> }
+            @if (thin()) { <div class="gsep" aria-hidden="true"></div> } @else { <div class="gtitle">{{ g.title }}</div> }
             @for (n of g.items; track n.path) {
               <a class="item" [routerLink]="n.path" routerLinkActive="active" [routerLinkActiveOptions]="{ exact: !!n.exact }" ariaCurrentWhenActive="page"
-                 [matTooltip]="slim() ? n.text : ''" matTooltipPosition="right" [attr.aria-label]="slim() ? n.text : null">
-                <mat-icon aria-hidden="true">{{ n.icon }}</mat-icon>@if (!slim()) { <span>{{ n.text }}</span> }
+                 [matTooltip]="thin() ? n.text : ''" matTooltipPosition="right" [attr.aria-label]="thin() ? n.text : null">
+                <mat-icon aria-hidden="true">{{ n.icon }}</mat-icon>@if (!thin()) { <span>{{ n.text }}</span> }
                 @if (n.count === 'inbox' && inbox.attention(); as u) { <span class="cnt" [attr.aria-label]="u + ' waiting'">{{ u > 99 ? '99+' : u }}</span> }
               </a>
             }
@@ -77,7 +84,11 @@ function readFold() { try { return localStorage.getItem('rumfa.nav.slim') === '1
       </nav>
     </mat-sidenav>
     <mat-sidenav-content>
-      <mat-toolbar class="top">
+      <mat-toolbar class="top" [class.phone]="phone()">
+        @if (phone()) {
+          <button mat-icon-button class="burger" (click)="drawer.set(true)" aria-label="Open the menu">
+            <mat-icon>menu</mat-icon>@if (inbox.attention()) { <span class="bdot" aria-hidden="true"></span> }</button>
+        }
         @if (api.isSupport()) { <span class="support" title="Signed in from Rumfa Console to help this client. Sign out to open another client.">Rumfa support access</span> }
         @if (api.isRoom()) { <app-search-box /> }
         <span class="spacer"></span>
@@ -85,7 +96,16 @@ function readFold() { try { return localStorage.getItem('rumfa.nav.slim') === '1
           <span class="live" [class.on]="e.status === 'live' || e.status === 'collation'" [matTooltip]="e.election_date">
             <i aria-hidden="true"></i>{{ e.status === 'live' ? 'Live' : e.status === 'collation' ? 'Collation' : e.status === 'closed' ? 'Closed' : 'Upcoming' }} · {{ e.name }}</span>
         }
-        @if (api.isRoom()) {
+        @if (api.isRoom() && phone()) {
+          <!-- a phone: one button with a dot for my status, the three choices in its menu -->
+          <button mat-stroked-button class="stbtn" [matMenuTriggerFor]="stMenu" [attr.aria-label]="'My status: ' + statusName(status())">
+            <i class="sdot" [class]="'sdot ' + status()" aria-hidden="true"></i>{{ statusName(status()) }}</button>
+          <mat-menu #stMenu="matMenu">
+            @for (x of statuses; track x) {
+              <button mat-menu-item (click)="setStatus(x)"><i class="sdot" [class]="'sdot ' + x" aria-hidden="true"></i> {{ statusName(x) }}</button>
+            }
+          </mat-menu>
+        } @else if (api.isRoom()) {
           <mat-button-toggle-group [value]="status()" (change)="setStatus($event.value)" hideSingleSelectionIndicator>
             <mat-button-toggle value="available">Available</mat-button-toggle>
             <mat-button-toggle value="away">Away</mat-button-toggle>
@@ -136,6 +156,13 @@ function readFold() { try { return localStorage.getItem('rumfa.nav.slim') === '1
     .shell { height: 100vh; }
     .nav { width: 240px; border: 0; background: var(--r-nav); color: #fff; transition: width .18s ease; }
     .nav.slim { width: 68px; }
+    .nav.phone { width: min(280px, 84vw); }
+    .burger { position: relative; margin-left: -8px; }
+    .bdot { position: absolute; top: 9px; right: 9px; width: 9px; height: 9px; border-radius: 50%; background: #b42318; border: 2px solid #fff; }
+    .top.phone { gap: 6px; padding: 0 8px; } .top.phone .spacer { display: none; }
+    .stbtn { flex: none; height: 34px; padding: 0 10px; font-size: 13px; border-radius: 999px; }
+    .sdot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; background: #9aa3ae; vertical-align: 0; }
+    .sdot.available { background: #1f9d55; } .sdot.away { background: #e0a800; } .sdot.offline { background: #9aa3ae; }
     .nav.slim nav { padding: 18px 10px 24px; }
     .nav.slim .brand { flex-direction: column; gap: 12px; padding: 0 0 4px; }
     .nav.slim .item { justify-content: center; padding: 9px 0; position: relative; }
@@ -177,6 +204,7 @@ function readFold() { try { return localStorage.getItem('rumfa.nav.slim') === '1
     .callbar button { border-radius: 999px; } .callbar .mat-mdc-outlined-button { color: #fff; border-color: #4b5563; }
     .callbar .ok { background: #16a34a; color: #fff; } .callbar .no { background: #dc2626; color: #fff; }
     .content { padding: 20px 24px 32px; background: var(--r-ground); min-height: calc(100vh - 56px); box-sizing: border-box; }
+    @media (max-width: 900px) { .content { padding: 12px 12px 24px; } .callbar { bottom: 12px; gap: 8px; } }
   `,
 })
 export class Shell {
@@ -191,7 +219,15 @@ export class Shell {
   inbox = inject(Inbox);
   /** Menu folded to an icon rail; remembered on this computer */
   slim = signal(readFold());
-  toggleNav() { this.slim.update((v) => !v); try { localStorage.setItem('rumfa.nav.slim', this.slim() ? '1' : '0'); } catch { /* private mode */ } }
+  /** A phone or small tablet: the menu is a drawer over the page */
+  phone = signal(false);
+  drawer = signal(false);
+  /** The menu as an icon rail (a choice on a computer; never on a phone, where it is a full drawer) */
+  thin = computed(() => this.slim() && !this.phone());
+  readonly statuses = ['available', 'away', 'offline'];
+  statusName(s: string) { return ({ available: 'Available', away: 'Away', offline: 'Offline' } as Record<string, string>)[s] ?? s; }
+  toggleNav() { if (this.phone()) { this.drawer.update((v) => !v); return; }
+    this.slim.update((v) => !v); try { localStorage.setItem('rumfa.nav.slim', this.slim() ? '1' : '0'); } catch { /* private mode */ } }
   @HostListener('document:keydown', ['$event'])
   key(e: KeyboardEvent) {
     const t = e.target as HTMLElement | null;
@@ -215,7 +251,13 @@ export class Shell {
     this.calls.watch();
     // Unread messages on the menu, from anywhere in the Room
     this.inbox.start();
-    inject(DestroyRef).onDestroy(() => this.stopCalls());
+    const mq = window.matchMedia('(max-width: 900px)');
+    this.phone.set(mq.matches);
+    const onMq = (e: MediaQueryListEvent) => { this.phone.set(e.matches); this.drawer.set(false); };
+    mq.addEventListener('change', onMq);
+    // picking a page closes the drawer
+    const nav = this.router.events.subscribe((e) => { if (e instanceof NavigationEnd) this.drawer.set(false); });
+    inject(DestroyRef).onDestroy(() => { this.stopCalls(); mq.removeEventListener('change', onMq); nav.unsubscribe(); });
   }
 
   async setStatus(s: string) {

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'rumfa-console-shell-v3';
+const CACHE_NAME = 'rumfa-console-shell-v4';
 const APP_SHELL = ['/', '/index.html', '/manifest.webmanifest', '/config.js', '/icons/app-192.png', '/icons/app-512.png'];
 
 self.addEventListener('install', (event) => {

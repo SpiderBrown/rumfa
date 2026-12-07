@@ -1572,6 +1572,17 @@ describe('API endpoints and webhooks (e2e)', () => {
     expect(await ds.query(`select volunteer_id from public.device_tokens where token = 'tok-e2e-1'`)).toEqual([{ volunteer_id: AGENT3 }]);
     await http.post(api('/me/device-tokens/remove')).set(as(AGENT3)).send({ token: 'tok-e2e-1' }).expect(204);
     expect(await ds.query(`select 1 from public.device_tokens where token = 'tok-e2e-1'`)).toEqual([]);
+
+    // The installed web app (Web Push): one public key for Rumfa, made once and kept; a browser's subscription
+    // (much longer than a phone token) is its "device"
+    const k1 = (await http.get(api('/me/push-key')).set(as(AGENT3)).expect(200)).body.publicKey;
+    expect(k1).toMatch(/^[A-Za-z0-9_-]{80,}$/);
+    expect((await http.get(api('/me/push-key')).set(as(SUP)).expect(200)).body.publicKey).toBe(k1);
+    const sub = JSON.stringify({ endpoint: 'https://push.example.test/' + 'x'.repeat(300), expirationTime: null,
+      keys: { p256dh: 'B'.repeat(87), auth: 'a'.repeat(22) } });
+    await http.post(api('/me/device-tokens')).set(as(AGENT3)).send({ token: sub, platform: 'web' }).expect(204);
+    expect(await ds.query(`select platform from public.device_tokens where token = $1`, [sub])).toEqual([{ platform: 'web' }]);
+    await http.post(api('/me/device-tokens/remove')).set(as(AGENT3)).send({ token: sub }).expect(204);
   });
 
   it('search: cases, people and places from the top bar', async () => {

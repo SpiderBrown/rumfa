@@ -9,6 +9,7 @@ import { PushNotifications } from '@capacitor/push-notifications';
 import { Api } from '../core/api';
 import { I18n } from '../core/i18n';
 import { Ui } from '../core/ui';
+import { WebPush } from '../core/web-push';
 
 type Perm = 'camera' | 'location' | 'notifications' | 'microphone';
 type State = 'ask' | 'ok' | 'no';
@@ -81,6 +82,7 @@ export default class OnboardingPage {
   api = inject(Api);
   private router = inject(Router);
   private ui = inject(Ui);
+  private webPush = inject(WebPush);
   t = inject(I18n).t;
   readonly perms: { key: Perm; name: string; why: string; icon: string; tone: string }[] = [
     { key: 'camera', name: 'Camera', why: 'Photos of the result sheet and incidents', icon: 'camera', tone: 'ico teal' },
@@ -133,7 +135,7 @@ export default class OnboardingPage {
         else ok = await new Promise<boolean>((res) => navigator.geolocation.getCurrentPosition(() => res(true), () => res(false), { timeout: 15000 }));
       } else if (k === 'notifications') {
         if (native) ok = (await PushNotifications.requestPermissions()).receive === 'granted';
-        else ok = typeof Notification !== 'undefined' && (await Notification.requestPermission()) === 'granted';
+        else ok = (await this.webPush.ensure(true)) === 'on';
       } else {
         ok = await this.media({ audio: true });
       }

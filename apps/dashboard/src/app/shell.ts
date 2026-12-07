@@ -12,6 +12,7 @@ import { Calls } from './core/calls';
 import { GroupCall } from './core/group-call';
 import { SearchBox } from './core/search-box';
 import { Inbox } from './core/inbox';
+import { WebPush } from './core/web-push';
 import { Ui, label } from './core/ui';
 
 interface NavItem { path: string; icon: string; text: string; roles?: string[]; addon?: 'voice' | 'airtime'; exact?: boolean; count?: 'inbox' }
@@ -112,6 +113,12 @@ function readFold() { try { return localStorage.getItem('rumfa.nav.slim') === '1
             <mat-button-toggle value="offline">Offline</mat-button-toggle>
           </mat-button-toggle-group>
         }
+        <!-- Notifications when the Room is in the background or closed: offered until they're on -->
+        @if (push.state() === 'off' || push.state() === 'denied') {
+          <button mat-icon-button class="pushbtn" [class.denied]="push.state() === 'denied'" (click)="turnOnPush()"
+            [matTooltip]="push.state() === 'denied' ? 'Notifications are blocked for this site: allow them in the site settings of this browser' : 'Turn on notifications: new cases, calls and messages even when this tab is in the background'"
+            aria-label="Turn on notifications"><mat-icon>{{ push.state() === 'denied' ? 'notifications_off' : 'notification_add' }}</mat-icon></button>
+        }
         <span class="who" [matTooltip]="label(api.me()?.role) + ' · ' + api.me()?.area_code">{{ api.me()?.full_name }}</span>
         <button mat-icon-button matTooltip="Sign out" (click)="signOut()"><mat-icon>logout</mat-icon></button>
       </mat-toolbar>
@@ -193,6 +200,7 @@ function readFold() { try { return localStorage.getItem('rumfa.nav.slim') === '1
     .live.on { background: #e3f4ea; color: #146c3a; } .live.on i { background: #1f9d55; }
     @media (max-width: 1100px) { .live, .who { display: none; } }
     .spacer { flex: 1; }
+    .pushbtn { color: var(--r-accent); } .pushbtn.denied { color: var(--r-muted); }
     .callbar { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 1000; display: flex; align-items: center; gap: 12px;
       padding: 10px 12px 10px 10px; border-radius: 999px; background: #111827; color: #fff; box-shadow: 0 10px 30px rgba(0,0,0,.3); max-width: calc(100vw - 32px); }
     .callbar.ringing { background: #0f5132; }
@@ -217,6 +225,12 @@ export class Shell {
   status = signal('offline');
   // Premium add-ons (voice, airtime) show only when Rumfa has switched them on for the organisation
   inbox = inject(Inbox);
+  push = inject(WebPush);
+  async turnOnPush() {
+    const s = await this.push.ensure(true);
+    if (s === 'on') this.ui.toast('Notifications are on for this browser');
+    else if (s === 'denied') this.ui.toast('Notifications are blocked: allow them for this site in the browser settings, then try again');
+  }
   /** Menu folded to an icon rail; remembered on this computer */
   slim = signal(readFold());
   /** A phone or small tablet: the menu is a drawer over the page */
@@ -251,6 +265,8 @@ export class Shell {
     this.calls.watch();
     // Unread messages on the menu, from anywhere in the Room
     this.inbox.start();
+    // notifications already allowed in this browser: keep its subscription current
+    void this.push.ensure(false);
     const mq = window.matchMedia('(max-width: 900px)');
     this.phone.set(mq.matches);
     const onMq = (e: MediaQueryListEvent) => { this.phone.set(e.matches); this.drawer.set(false); };

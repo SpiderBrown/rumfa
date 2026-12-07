@@ -13,14 +13,12 @@ addIcons({
 bootstrapApplication(App, appConfig)
   .then(() => {
     if (!Capacitor.isNativePlatform() && 'serviceWorker' in navigator) {
-      // On a local copy (ng serve, a dev build) the offline cache would keep serving the first code it saw, since
-      // file names there don't change with the code: no offline cache there, and any left from before is removed.
+      // The service worker shows notifications (and, online, keeps the app for offline use). On a local copy it
+      // caches nothing (file names there don't change with the code), and any cache left from before is removed.
       if (['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname)) {
-        void navigator.serviceWorker.getRegistrations().then((rs) => rs.forEach((r) => void r.unregister()));
         void caches?.keys().then((ks) => ks.filter((k) => k.startsWith('rumfa-')).forEach((k) => void caches.delete(k)));
-      } else {
-        void navigator.serviceWorker.register('/service-worker.js').catch((err) => console.error('PWA service worker registration failed', err));
       }
+      void navigator.serviceWorker.register('/service-worker.js').catch((err) => console.error('PWA service worker registration failed', err));
     }
   })
   .catch((err) => console.error(err));

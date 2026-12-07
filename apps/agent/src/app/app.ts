@@ -3,6 +3,7 @@ import { Router } from '@angular/router';
 import { IonApp, IonButton, IonIcon, IonRouterOutlet, AlertController } from '@ionic/angular';
 import { Capacitor } from '@capacitor/core';
 import { PushNotifications } from '@capacitor/push-notifications';
+import { WebPush } from './core/web-push';
 import { Api } from './core/api';
 import { I18n } from './core/i18n';
 import { Calls } from './core/calls';
@@ -48,6 +49,7 @@ export class App {
   private alert = inject(AlertController);
   private i18n = inject(I18n);
   calls = inject(Calls);
+  private webPush = inject(WebPush);
   t = (s: string) => this.i18n.t(s);
   private stopCalls?: () => void;
   private stopLive?: () => void;
@@ -72,7 +74,8 @@ export class App {
   }
 
   private async registerPush() {
-    if (!Capacitor.isNativePlatform()) return;
+    // the app installed from the browser: Web Push (already allowed: refresh this browser's subscription)
+    if (!Capacitor.isNativePlatform()) { void this.webPush.ensure(false); return; }
     const perm = await PushNotifications.requestPermissions();
     if (perm.receive !== 'granted') return;
     await PushNotifications.addListener('registration', (t) => { this.api.pushToken = t.value; void this.api.post('/me/device-tokens', { token: t.value, platform: Capacitor.getPlatform() }).catch(() => undefined); });

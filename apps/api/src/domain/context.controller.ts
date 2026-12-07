@@ -8,6 +8,7 @@ import { Db } from '../database/db.service';
 import { callFn, elections } from '../common/fn';
 import { ROOM } from './roles';
 import { addonSettings, callSettings, ownParty, tenantSettings } from '../common/tenant-settings';
+import { webPushKeys } from '../common/web-push';
 
 class OnboardingDto {
   @ApiProperty({ enum: ['mtn', 'airtel', 'glo', '9mobile'] }) @IsIn(['mtn', 'airtel', 'glo', '9mobile']) network: string;
@@ -20,10 +21,11 @@ class ProfileDto {
   @ApiPropertyOptional({ enum: ['mtn', 'airtel', 'glo', '9mobile'] }) @IsOptional() @IsIn(['mtn', 'airtel', 'glo', '9mobile']) network?: string;
 }
 class DeviceTokenDto {
-  @ApiProperty() @IsString() @MaxLength(400) token: string;
+  /** a phone's FCM token, or a browser's Web Push subscription as JSON (longer) */
+  @ApiProperty() @IsString() @MaxLength(2000) token: string;
   @ApiProperty({ enum: ['android', 'ios', 'web'] }) @IsIn(['android', 'ios', 'web']) platform: string;
 }
-class RemoveTokenDto { @ApiProperty() @IsString() @MaxLength(400) token: string; }
+class RemoveTokenDto { @ApiProperty() @IsString() @MaxLength(2000) token: string; }
 class StatusDto {
   @ApiProperty({ enum: ['available', 'busy', 'away', 'offline'] }) @IsIn(['available', 'busy', 'away', 'offline']) status: string;
 }
@@ -106,8 +108,14 @@ export class ContextController {
     return me;
   }
 
+  @Get('push-key')
+  @ApiOperation({ summary: 'The public key a browser needs to allow notifications from Rumfa (Web Push)' })
+  async pushKey() {
+    return { publicKey: (await webPushKeys((sql, p) => this.db.system(sql, p))).publicKey };
+  }
+
   @Post('device-tokens') @HttpCode(204)
-  @ApiOperation({ summary: 'Register this phone for push notifications' })
+  @ApiOperation({ summary: 'Register this phone (FCM token) or browser (its Web Push subscription, as JSON) for notifications' })
   async deviceToken(@CurrentUser() user: AuthUser, @Body() dto: DeviceTokenDto) {
     await this.db.asUser(user, (q) => callFn(q, 'register_device', { p_token: dto.token, p_platform: dto.platform }));
   }

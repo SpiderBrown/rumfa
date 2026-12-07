@@ -7,6 +7,7 @@ import { workerConfig as config } from '../config';
 import { log, one, q } from '../context';
 import { sendSmsVia, type SmsSent } from '../../common/vendors';
 import { SMS_KIND_OF, rulesOf, type Rules } from '../../common/rules';
+import { SubscriptionGone, sendWebPush } from '../../common/web-push';
 
 interface OutboxRow {
   id: number; tenant_id: string | null; channel: 'push' | 'sms' | 'whatsapp'; to_volunteer: string | null;
@@ -82,11 +83,37 @@ async function fcmAccessToken(): Promise<string> {
   return fcmToken.token;
 }
 
+/** Nobody to send to: no phone or browser of theirs has allowed notifications (they see it in the app) */
+export class NoDevice extends Error {}
+
+/**
+ * A notification to every phone and browser the person allowed: installed web apps through Web Push, the native
+ * app through Firebase (FCM). It counts as sent if any one took it.
+ */
 async function sendPush(volunteerId: string, msg: { title: string; body: string }, data: Record<string, any>): Promise<void> {
-  const tokens = await q(`select token from public.device_tokens where volunteer_id = $1`, [volunteerId]);
-  if (!tokens.length) throw new Error('No device token');
+  const tokens = await q<{ token: string; platform: string }>(`select token, platform from public.device_tokens where volunteer_id = $1`, [volunteerId]);
+  if (!tokens.length) throw new NoDevice('No phone or browser of theirs allows notifications yet');
+  let ok = 0; let lastError: Error | null = null;
+  for (const t of tokens.filter((x) => x.platform === 'web')) {
+    try { await sendWebPush(q, t.token, msg, data); ok++; }
+    catch (e) {
+      if (e instanceof SubscriptionGone) await q(`delete from public.device_tokens where token = $1`, [t.token]);
+      else lastError = e as Error;
+    }
+  }
+  const native = tokens.filter((x) => x.platform !== 'web');
+  if (native.length) {
+    try { await sendFcm(native.map((x) => x.token), msg, data); ok++; } catch (e) { lastError = e as Error; }
+  }
+  if (ok) return;
+  if (lastError) throw lastError;
+  throw new NoDevice('Their notification subscriptions had expired (removed)');
+}
+
+async function sendFcm(tokens: string[], msg: { title: string; body: string }, data: Record<string, any>): Promise<void> {
+  if (!config.fcm.projectId || !config.fcm.clientEmail || !config.fcm.privateKey) throw new Error('The Android/iPhone app needs Firebase (FCM_*) set on the server');
   const access = await fcmAccessToken();
-  for (const t of tokens) {
+  for (const t of tokens.map((token) => ({ token }))) {
     const res = await fetch(`https://fcm.googleapis.com/v1/projects/${config.fcm.projectId}/messages:send`, {
       method: 'POST', headers: { Authorization: `Bearer ${access}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ message: {
@@ -188,6 +215,11 @@ export async function drainOutbox(batch = 50, send: Senders = realSenders): Prom
     } catch (e) {
       if (e instanceof SmsOff) {
         await q(`update public.outbox set status = 'skipped', last_error = 'Automatic SMS of this kind is off (Settings → Automatic SMS)' where id = $1`, [r.id]);
+        continue;
+      }
+      // Nobody to push to: not a failure to try again (they see it in the app when they open it)
+      if (e instanceof NoDevice) {
+        await q(`update public.outbox set status = 'skipped', attempts = attempts + 1, last_error = $2 where id = $1`, [r.id, e.message]);
         continue;
       }
       await q(`update public.outbox set attempts = attempts + 1, last_error = $2, status = case when attempts + 1 >= 5 then 'failed' else 'queued' end where id = $1`,

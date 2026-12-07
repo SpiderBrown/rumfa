@@ -1,4 +1,5 @@
 import { INestApplication } from '@nestjs/common';
+import { createDecipheriv, createECDH, hkdfSync, randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DataSource } from 'typeorm';
@@ -48,6 +49,49 @@ describe('Worker jobs on the database (e2e, providers faked)', () => {
     expect(sent).toEqual(['+2348000000020 ALAWA: hello']);
     const [bad] = await ds.query(`select status, attempts, last_error from public.outbox where data->>'text' = 'boom'`);
     expect(bad).toEqual({ status: 'queued', attempts: 1, last_error: 'network down' });
+  });
+
+  it('push to an installed web app: encrypted for that browser, signed with our key; a gone subscription is dropped', async () => {
+    const [v] = await ds.query(`select id from public.volunteers where tenant_id = $1 and role = 'agent' limit 1`, [T_A]);
+    await ds.query(`delete from public.device_tokens where volunteer_id = $1`, [v.id]);
+    await ds.query(`update public.outbox set status = 'sent' where status = 'queued'`);
+    // a browser: its own keys, and a push service address
+    const ua = createECDH('prime256v1'); const uaPub = ua.generateKeys(); const auth = randomBytes(16);
+    const sub = JSON.stringify({ endpoint: 'https://push.example.test/send/abc', keys: { p256dh: uaPub.toString('base64url'), auth: auth.toString('base64url') } });
+    await ds.query(`insert into public.device_tokens (token, volunteer_id, platform) values ($1, $2, 'web')`, [sub, v.id]);
+    const add = async () => (await ds.query(`insert into public.outbox (tenant_id, channel, to_volunteer, template, data) values ($1, 'push', $2, 'new_message', $3) returning id`,
+      [T_A, v.id, JSON.stringify({ sender: 'Supervisor Kano', text: 'Security is on the way', channel_id: 'c1' })]))[0].id;
+    const calls: { url: string; headers: Record<string, string>; body: Buffer }[] = [];
+    let answer = 201;
+    global.fetch = (async (url: any, init: any) => { calls.push({ url: String(url), headers: init.headers, body: Buffer.from(init.body) }); return new Response('', { status: answer }); }) as any;
+    try {
+      const first = await add();
+      await drainOutbox();
+      expect((await ds.query(`select status from public.outbox where id = $1`, [first]))[0].status).toBe('sent');
+      const [c] = calls;
+      expect(c.url).toBe('https://push.example.test/send/abc');
+      expect(c.headers).toMatchObject({ 'Content-Encoding': 'aes128gcm', Urgency: 'high' });
+      const { publicKey } = (await ds.query(`select value from public.platform_settings where key = 'web_push'`))[0].value;
+      expect(c.headers.Authorization).toMatch(new RegExp(`^vapid t=[^,]+, k=${publicKey}$`));
+      // the browser can read it
+      const salt = c.body.subarray(0, 16), asPub = c.body.subarray(21, 21 + c.body[20]), ct = c.body.subarray(21 + c.body[20]);
+      const ikm = Buffer.from(hkdfSync('sha256', ua.computeSecret(asPub), auth, Buffer.concat([Buffer.from('WebPush: info\0'), uaPub, asPub]), 32));
+      const d = createDecipheriv('aes-128-gcm', Buffer.from(hkdfSync('sha256', ikm, salt, Buffer.from('Content-Encoding: aes128gcm\0'), 16)),
+        Buffer.from(hkdfSync('sha256', ikm, salt, Buffer.from('Content-Encoding: nonce\0'), 12)));
+      d.setAuthTag(ct.subarray(ct.length - 16));
+      const plain = Buffer.concat([d.update(ct.subarray(0, ct.length - 16)), d.final()]);
+      expect(JSON.parse(plain.subarray(0, plain.length - 1).toString())).toMatchObject(
+        { title: 'Supervisor Kano', body: 'Security is on the way', data: { template: 'new_message', channel_id: 'c1' } });
+      // the browser unsubscribed: the push service says it's gone; we stop sending there, and with nothing left it's skipped
+      answer = 410;
+      const second = await add();
+      await drainOutbox();
+      expect(await ds.query(`select 1 from public.device_tokens where token = $1`, [sub])).toEqual([]);
+      expect((await ds.query(`select status from public.outbox where id = $1`, [second]))[0].status).toBe('skipped');
+    } finally {
+      global.fetch = realFetch;
+      await ds.query(`update public.outbox set status = 'sent' where status = 'queued'`);
+    }
   });
 
   it('IReV: downloads a sheet, stores it, and flags the same photo used for another unit', async () => {
@@ -354,7 +398,8 @@ describe('Worker jobs on the database (e2e, providers faked)', () => {
       const st = async (id: string) => (await ds.query(`select status, last_error from public.outbox where id = $1`, [id]))[0];
       expect(await st(task)).toMatchObject({ status: 'skipped' });
       expect((await st(task)).last_error).toContain('Automatic SMS');
-      expect((await st(req)).status).toBe('queued');            // the push failed; no SMS instead
+      // nobody to push to and no SMS instead: skipped at once (not retried five times as a failure)
+      expect(await st(req)).toMatchObject({ status: 'skipped', last_error: expect.stringContaining('allows notifications') });
       expect((await st(code)).status).toBe('sent');              // codes always go
       expect(sent).toEqual(['Code 111222']);
       // The client turns task SMS on

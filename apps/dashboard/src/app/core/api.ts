@@ -124,8 +124,11 @@ export class Api {
     await this.loadContext();
   }
 
+  /** This browser's notification subscription (removed when signing out, so the next person doesn't get mine) */
+  pushToken: string | null = null;
   async signOut() {
     const s = this.session;
+    if (s && this.pushToken) await this.post('/me/device-tokens/remove', { token: this.pushToken }).catch(() => undefined);
     if (this.isRoom()) await this.put('/me/status', { status: 'offline' }).catch(() => undefined);
     if (s) await this.post('/auth/logout', { refreshToken: s.refreshToken }, false).catch(() => undefined);
     this.clear();

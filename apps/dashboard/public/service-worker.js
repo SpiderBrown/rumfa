@@ -1,4 +1,6 @@
-const CACHE_NAME = 'rumfa-room-shell-v4';
+const CACHE_NAME = 'rumfa-room-shell-v5';
+// A local copy (ng serve, a dev build): file names don't change with the code, so nothing is cached there
+const LOCAL = ['localhost', '127.0.0.1', '[::1]'].includes(self.location.hostname);
 const APP_SHELL = ['/', '/index.html', '/manifest.webmanifest', '/config.js', '/icons/app-192.png', '/icons/app-512.png'];
 
 self.addEventListener('install', (event) => {
@@ -17,6 +19,7 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const request = event.request;
   const url = new URL(request.url);
+  if (LOCAL) return;
   if (request.method !== 'GET' || url.origin !== self.location.origin) return;
 
   if (request.mode === 'navigate') {
@@ -49,4 +52,40 @@ self.addEventListener('fetch', (event) => {
       })),
     );
   }
+});
+
+const ICON = '/icons/app-192.png';
+/** Where a tap on each kind of notification goes in the Room */
+function openPath(d) {
+  switch (d.template) {
+    case 'new_message': return d.channel_id ? `/messages?c=${d.channel_id}` : '/messages';
+    case 'callback_request': return '/messages';
+    case 'case_assigned': case 'case_escalated': case 'case_overdue': case 'case_updated': case 'case_task':
+      return d.case_id ? `/room/case/${d.case_id}` : '/room';
+    default: return d.case_id ? `/room/case/${d.case_id}` : '/';
+  }
+}
+
+// Notifications (Web Push): shown even when the app is closed; a tap opens the right screen
+self.addEventListener('push', (event) => {
+  let m = {};
+  try { m = event.data ? event.data.json() : {}; } catch { m = { title: 'Rumfa', body: event.data ? event.data.text() : '' }; }
+  const data = m.data || {};
+  event.waitUntil(self.registration.showNotification(m.title || 'Rumfa', {
+    body: m.body || '', data, icon: ICON, badge: ICON,
+    // one notification per conversation or case: a newer one replaces it instead of piling up
+    tag: data.channel_id ? `chat-${data.channel_id}` : data.case_id ? `case-${data.case_id}` : undefined,
+    renotify: !!(data.channel_id || data.case_id),
+    requireInteraction: data.template === 'app_call' || data.template === 'live_view_request',
+  }));
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const url = new URL(openPath(event.notification.data || {}), self.location.origin).href;
+  event.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((wins) => {
+    const w = wins.find((x) => new URL(x.url).origin === self.location.origin);
+    if (w) return w.focus().then(() => w.navigate(url)).catch(() => self.clients.openWindow(url));
+    return self.clients.openWindow(url);
+  }));
 });

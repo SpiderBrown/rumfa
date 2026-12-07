@@ -10,6 +10,8 @@ import { I18n, LANGUAGES } from '../core/i18n';
 import { Outbox } from '../core/outbox';
 import { OutboxSheet } from '../core/outbox-sheet';
 import { Ui } from '../core/ui';
+import { WebPush } from '../core/web-push';
+import { Capacitor } from '@capacitor/core';
 
 const ROLE: Record<string, string> = { agent: 'Party agent', volunteer: 'Volunteer', coordinator: 'Coordinator' };
 const LEVEL: Record<string, string> = { pu: 'Polling unit', ward: 'Ward', lga: 'LGA', state: 'State', national: 'National' };
@@ -50,6 +52,12 @@ const SPOKEN = [{ code: 'en', name: 'English' }, { code: 'ha', name: 'Hausa' }, 
     <div class="card flat">
       <button class="row-item" (click)="pickLanguage()"><span class="ico blue"><ion-icon name="language" /></span>
         <span class="grow">{{ t('App language') }}</span><span class="val">{{ langName() }}</span><ion-icon name="chevron-forward" class="go" /></button>
+      @if (!native) {
+        <!-- the app installed from the browser: new messages and tasks show even when it's closed -->
+        <button class="row-item" (click)="turnOnPush()"><span class="ico teal"><ion-icon name="notifications" /></span>
+          <span class="grow">{{ t('Notifications') }}<small>{{ t(pushHint()) }}</small></span><span class="val">{{ t(pushWord()) }}</span>
+          @if (webPush.state() !== 'on') { <ion-icon name="chevron-forward" class="go" /> }</button>
+      }
       <button class="row-item" (click)="pinOpen.set(true)"><span class="ico grey"><ion-icon name="lock-closed" /></span>
         <span class="grow">{{ t('Change PIN') }}</span><ion-icon name="chevron-forward" class="go" /></button>
       <button class="row-item" [disabled]="!api.otherMemberships().length" (click)="pickOrganisation()"><span class="ico teal"><ion-icon name="business" /></span>
@@ -183,6 +191,20 @@ export default class MePage {
 
   // ---- Change PIN (checked on the server, then saved on this phone for offline unlock) ----
   private pin = inject(Pin);
+  webPush = inject(WebPush);
+  readonly native = Capacitor.isNativePlatform();
+  pushWord = computed(() => ({ on: 'On', off: 'Off', denied: 'Blocked', install: 'Add to Home Screen', unsupported: 'Not available' } as Record<string, string>)[this.webPush.state()]);
+  pushHint = computed(() => ({
+    on: 'New messages, tasks and calls show even when the app is closed',
+    off: 'Tap to get new messages, tasks and calls when the app is closed',
+    denied: 'Blocked for this app. Allow notifications for it in your phone settings',
+    install: 'On iPhone: tap Share, then Add to Home Screen, and open the app from there',
+    unsupported: 'This browser cannot show notifications',
+  } as Record<string, string>)[this.webPush.state()]);
+  async turnOnPush() {
+    const s = await this.webPush.ensure(true);
+    if (s === 'on') void this.ui.toast(this.t('Notifications are on'));
+  }
   pinOpen = signal(false);
   pinStep = signal<'current' | 'next' | 'repeat'>('current');
   private pinOld = ''; private pinNew = '';

@@ -1,5 +1,5 @@
 import { Component, ElementRef, OnDestroy, computed, effect, inject, signal, viewChild } from '@angular/core';
-import { ActivatedRoute, NavigationEnd, Router } from '@angular/router';
+import { NavigationEnd, Router } from '@angular/router';
 import { toSignal } from '@angular/core/rxjs-interop';
 import { filter as rxFilter, map as rxMap, startWith } from 'rxjs';
 import { MatButtonModule } from '@angular/material/button';
@@ -40,7 +40,7 @@ const ROOM_NAME: Record<string, string> = { lga: 'LGA room', state: 'state room'
   selector: 'app-queue',
   imports: [MatButtonModule, MatIconModule, MatTooltipModule, AgoPipe, CaseDetailPage, RefImg],
   template: `
-  <div class="room">
+  <div class="room" [class.case-open]="!!id()">
     <header class="head">
       <div>
         <p class="eyebrow">{{ onShiftLine() }}</p>
@@ -178,6 +178,8 @@ const ROOM_NAME: Record<string, string> = { lga: 'LGA room', state: 'state room'
       <!-- Right: the case being worked -->
       <section class="detail" aria-label="Case">
         @if (id(); as cid) {
+          <!-- a phone: the case has the screen; this goes back to the list where it was -->
+          <button type="button" class="mback r-focus" (click)="backToList()"><mat-icon aria-hidden="true">arrow_back</mat-icon> Situation room</button>
           <app-case-detail [id]="cid" [embedded]="true" />
         } @else {
           <div class="pick r-card">
@@ -238,7 +240,18 @@ const ROOM_NAME: Record<string, string> = { lga: 'LGA room', state: 'state room'
     .list { flex: 0 1 440px; min-width: 300px; display: flex; flex-direction: column; gap: 10px; }
     /* The case stays in view while the list scrolls */
     .detail { flex: 999 1 560px; min-width: 0; position: sticky; top: 72px; max-height: calc(100vh - 88px); overflow: auto; border-radius: var(--r-radius); }
-    @media (max-width: 900px) { .detail { position: static; max-height: none; } }
+    .mback { display: none; }
+    /* A phone or small tablet: the list, or the open case, on the whole screen (like Messages) */
+    @media (max-width: 900px) {
+      .detail { position: static; max-height: none; }
+      .room:not(.case-open) .detail { display: none; }
+      .room.case-open > :not(.body) { display: none; }
+      .room.case-open .list { display: none; }
+      .room.case-open .detail { flex: 1 1 100%; }
+      .mback { display: inline-flex; align-items: center; gap: 6px; border: 0; background: none; padding: 4px 2px 10px; font: inherit; font-size: 14px;
+        font-weight: 700; color: var(--r-accent); cursor: pointer; }
+      .mback mat-icon { font-size: 20px; width: 20px; height: 20px; }
+    }
     /* Nothing open yet: the list gets the room, the hint stays narrow */
     .body.none .list { flex: 1 1 620px; } .body.none .detail { flex: 0 1 380px; }
     .tools { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -273,10 +286,20 @@ export class QueuePage implements OnDestroy {
   private api = inject(Api);
   private ui = inject(Ui);
   private router = inject(Router);
-  private route = inject(ActivatedRoute);
   /** The case open on the right, from /room/case/:id (a child of this page, so the list stays while cases change) */
   id = toSignal(this.router.events.pipe(rxFilter((e) => e instanceof NavigationEnd), startWith(null),
-    rxMap(() => this.route.firstChild?.snapshot.paramMap.get('id') ?? undefined)), { initialValue: undefined });
+    rxMap(() => this.openCaseId())), { initialValue: undefined });
+  /**
+   * The :id of /room/case/:id, read from the router's finished state. (Reading this page's child route mid-navigation
+   * found it not filled in yet; the error ended this signal for good and broke the page until a refresh.)
+   */
+  private openCaseId(): string | undefined {
+    try {
+      let r = this.router.routerState.snapshot.root;
+      while (r.firstChild) r = r.firstChild;
+      return r.routeConfig?.path?.includes(':id') ? r.paramMap.get('id') ?? undefined : undefined;
+    } catch { return undefined; }
+  }
   readonly sevLabel = SEV_LABEL;
   readonly tabs = [{ id: 'open' as const, label: 'Open' }, { id: 'urgent' as const, label: 'Urgent' }, { id: 'mine' as const, label: 'Mine' },
     { id: 'untaken' as const, label: 'Not taken' }, { id: 'resolved' as const, label: 'Resolved today' }];
@@ -502,7 +525,29 @@ export class QueuePage implements OnDestroy {
 
   setView(v: View) { this.view.set(v); }
   toggleQueue(id: string) { this.queueFilter.set(this.queueFilter() === id ? null : id); }
-  select(id: string) { void this.router.navigate(['/room/case', id]); }
+  select(id: string) {
+    // a phone: remember where the list was, open the case at its top
+    if (this.narrow() && !this.id()) { this.listScroll = this.scroller()?.scrollTop ?? 0; this.fromList = true; }
+    void this.router.navigate(['/room/case', id]).then(() => { if (this.narrow()) this.scroller()?.scrollTo({ top: 0 }); });
+  }
+  /** A phone: back to the list, where it was (a step back when the case was opened from it) */
+  backToList() {
+    if (this.fromList) history.back();
+    else void this.router.navigate(['/room'], { replaceUrl: true });
+  }
+  /** Back on a phone (the arrow or the phone's own button): the list comes back where it was */
+  private restoreList = effect(() => {
+    const open = !!this.id();
+    if (open || !this.fromList) return;
+    this.fromList = false;
+    const y = this.listScroll;
+    setTimeout(() => this.scroller()?.scrollTo({ top: y }), 60);
+  });
+  private fromList = false;
+  private listScroll = 0;
+  private narrow() { return window.matchMedia('(max-width: 900px)').matches; }
+  /** the page's scrolling area (the shell's content) */
+  private scroller() { return document.querySelector('mat-sidenav-content') as HTMLElement | null; }
 
   setMap(on: boolean) {
     this.mapMode.set(on);

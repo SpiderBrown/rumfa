@@ -14,6 +14,8 @@ export interface ChannelLabel {
   category?: string; categoryCode?: string; caseStatus?: 'open' | 'closed'; unit?: string | null;
   /** a case's severity (critical, high, medium, low): its colour in lists */
   severity?: string;
+  /** which desk handles the kind of problem (security, legal, state, helpdesk): its filter in lists */
+  desk?: string;
 }
 export interface ChannelSummary {
   label: ChannelLabel;
@@ -32,7 +34,7 @@ export async function describeChannels(db: Db, me: string, ids: string[]): Promi
             s.name as state, l.name as lga, w.name as ward,
             ps.name as p_state, pl.name as p_lga,
             other.full_name as person, other.role as person_role,
-            ic.label as category, k.category as case_category, k.status as case_status, k.severity as case_severity, k.pu_code as case_pu, pu.name as unit,
+            ic.label as category, k.category as case_category, k.status as case_status, k.severity as case_severity, ic.queue_kind as case_desk, k.pu_code as case_pu, pu.name as unit,
             lm.body, lm.kind as last_kind, lm.sender_id, sv.full_name as sender, lm.created_at as last_at,
             lc.started_at as call_at, lc.status as call_status, lc.duration_s as call_s, lc.caller_id as call_by,
             (select count(*)::int from (select 1 from public.messages m
@@ -65,7 +67,7 @@ export async function describeChannels(db: Db, me: string, ids: string[]): Promi
     if (r.kind === 'direct') label = { person: r.person ?? 'Someone', role: r.person_role ?? undefined };
     else if (r.kind === 'case') {
       label = { category: r.category ?? 'Problem', categoryCode: r.case_category ?? undefined, caseStatus: ['resolved', 'closed', 'merged'].includes(r.case_status) ? 'closed' : 'open',
-        unit: r.unit ? placeName(r.unit) : null, code: r.case_pu ?? null, severity: r.case_severity ?? undefined };
+        unit: r.unit ? placeName(r.unit) : null, code: r.case_pu ?? null, severity: r.case_severity ?? undefined, desk: r.case_desk ?? undefined };
     } else {
       const place = placeName(r.ward ?? r.lga ?? r.state) || r.area_code;
       const parents = r.kind === 'ward' ? [r.p_lga && `${placeName(r.p_lga)} LGA`, r.p_state && placeName(r.p_state)]

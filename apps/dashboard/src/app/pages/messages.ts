@@ -1,8 +1,9 @@
-import { Component, ElementRef, OnDestroy, computed, effect, inject, input, signal, viewChild } from '@angular/core';
+import { Component, ElementRef, OnDestroy, computed, effect, inject, input, signal, untracked, viewChild } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { Router, RouterLink } from '@angular/router';
 import { MatButtonModule } from '@angular/material/button';
 import { MatIconModule } from '@angular/material/icon';
+import { MatMenuModule } from '@angular/material/menu';
 import { MatTooltipModule } from '@angular/material/tooltip';
 import { INCIDENT_CATEGORIES } from '@rumfa/shared';
 import { Api } from '../core/api';
@@ -14,6 +15,7 @@ import { caseIcon, caseTone, SEVERITY_NAME } from '../core/case-look';
 import { AgoPipe, Ui } from '../core/ui';
 import { CallLog, CallRequest, Conversation, Inbox, REQUEST_REASON, convIcon, convSub, convTitle } from '../core/inbox';
 import { MediaItem, MediaThumb, MediaViewer, mediaType } from '../core/media';
+import { CaseStrip, type CaseActivity } from './room/case-strip';
 
 type Filter = 'chats' | 'groups' | 'case' | 'calls';
 /** A group in the Groups tab (a conversation, and whether I pinned it) */
@@ -30,7 +32,7 @@ interface PCall { id: string; caller_id: string | null; callee_id: string | null
 interface PRequest { id: string; reason: string; status: string; channel: string; attempts: number; escalation_level: number; due_at: string; outcome: string | null;
   case_id: string | null; created_at: string; updated_at: string; has_voice_note: boolean; assigned_name: string | null }
 /** One line in a conversation: a message, a call, or a call request */
-type Line = { at: string; key: string } & ({ t: 'msg'; m: Msg } | { t: 'call'; c: PCall } | { t: 'req'; r: PRequest });
+type Line = { at: string; key: string } & ({ t: 'msg'; m: Msg } | { t: 'call'; c: PCall } | { t: 'req'; r: PRequest } | { t: 'act'; a: CaseActivity });
 
 function readTab(): Filter | null {
   try { const t = localStorage.getItem('rumfa.messages.tab'); return t && ['chats', 'groups', 'case', 'calls'].includes(t) ? (t as Filter) : null; } catch { return null; }
@@ -46,15 +48,15 @@ const ROLE: Record<string, string> = { agent: 'Agent', volunteer: 'Volunteer', c
  */
 @Component({
   selector: 'app-messages',
-  imports: [FormsModule, RouterLink, MatButtonModule, MatIconModule, MatTooltipModule, AgoPipe, MediaThumb, CallGlyph, LastPreview],
+  imports: [FormsModule, RouterLink, MatButtonModule, MatIconModule, MatMenuModule, MatTooltipModule, AgoPipe, MediaThumb, CallGlyph, LastPreview, CaseStrip],
   template: `
-  <header class="head">
+  <header class="head" [class.hide-narrow]="chatShown()">
     <div><p class="eyebrow">Chats, cases and calls</p><h1>Messages and calls</h1>
       <p class="lede">Anyone waiting for a call comes first. Team groups have their own tab: pin the ones you work in to keep them on top of Chats.</p></div>
     <button mat-flat-button (click)="startNew()"><mat-icon>edit_square</mat-icon> New message</button>
   </header>
 
-  <div class="r-card panes">
+  <div class="r-card panes" [class.chat-open]="chatShown()">
     <aside class="list" aria-label="Conversations and calls">
       <div class="tabs" role="tablist" aria-label="Show">
         @for (f of filters; track f.k) {
@@ -65,7 +67,8 @@ const ROLE: Record<string, string> = { agent: 'Agent', volunteer: 'Volunteer', c
         }
       </div>
       <div class="tools">
-        <label class="search"><mat-icon aria-hidden="true">search</mat-icon><input [ngModel]="q()" (ngModelChange)="q.set($event)" [placeholder]="searchHint()" aria-label="Search" /></label>
+        <label class="search"><mat-icon aria-hidden="true">search</mat-icon><input [ngModel]="q()" (ngModelChange)="setQ($event)" [placeholder]="searchHint()" aria-label="Search" />
+          @if (q()) { <button type="button" class="qclear r-focus" (click)="setQ('')" aria-label="Clear the search"><mat-icon>close</mat-icon></button> }</label>
       </div>
 
       <div class="rows">
@@ -101,18 +104,23 @@ const ROLE: Record<string, string> = { agent: 'Agent', volunteer: 'Volunteer', c
           }
         } @else if (filter() === 'groups') {
           <!-- Every team group the room can open: the busy ones, or by area (unread totals lead the way down) -->
-          <div class="gbar">
+          <div class="fbar">
             <div class="seg" role="radiogroup" aria-label="Show groups">
-              <button type="button" role="radio" [class.on]="groupView() === 'active'" [attr.aria-checked]="groupView() === 'active'" (click)="setGroupView('active')">Active</button>
-              <button type="button" role="radio" [class.on]="groupView() === 'area'" [attr.aria-checked]="groupView() === 'area'" (click)="setGroupView('area')">By area</button>
+              @for (v of groupViews; track v.k) {
+                <button type="button" role="radio" [class.on]="groupView() === v.k" [attr.aria-checked]="groupView() === v.k" (click)="setGroupView(v.k)">{{ v.label }}</button>
+              }
             </div>
-            @if (groupView() === 'active') {
-              <div class="lvls" role="radiogroup" aria-label="Level">
-                @for (l of levels; track l.k) { <button type="button" role="radio" [class.on]="groupLevel() === l.k" [attr.aria-checked]="groupLevel() === l.k" (click)="setGroupLevel(l.k)">{{ l.label }}</button> }
-              </div>
+            @if (groupView() !== 'area') {
+              <button type="button" class="fbtn r-focus" [class.set]="groupLevel()" [matMenuTriggerFor]="lvlMenu" aria-label="Level">
+                {{ groupLevel() ? levelName[groupLevel()] + 's' : 'All levels' }}<mat-icon aria-hidden="true">expand_more</mat-icon></button>
+              <mat-menu #lvlMenu="matMenu">
+                @for (l of levels; track l.k) {
+                  <button mat-menu-item type="button" (click)="setGroupLevel(l.k)"><mat-icon>{{ groupLevel() === l.k ? 'check' : '' }}</mat-icon>{{ l.k ? l.label + 's' : 'All levels' }}</button>
+                }
+              </mat-menu>
             }
           </div>
-          @if (groupView() === 'active') {
+          @if (groupView() !== 'area') {
             @for (c of groupRows(); track c.id) {
               <div class="conv" [class.on]="c.id === openId()" [class.unread]="c.unread > 0">
                 <button type="button" class="hit r-focus" (click)="openGroup(c)" [attr.aria-label]="'Open ' + title(c)"></button>
@@ -126,7 +134,12 @@ const ROLE: Record<string, string> = { agent: 'Agent', volunteer: 'Volunteer', c
                 @if (c.unread) { <span class="badge">{{ c.unread > 99 ? '99+' : c.unread }}</span> }
               </div>
             } @empty {
-              <p class="empty">@if (!groupsLoaded()) { Loading… } @else if (q()) { No group matches "{{ q() }}". } @else { No group has had messages in the last two days. Look By area for all of them. }</p>
+              <p class="empty">@if (!groupsLoaded()) { Loading… } @else if (q()) { No group matches "{{ q() }}". } @else if (groupView() === 'all') { No groups yet. A group starts the first time its people open their chats. }
+                @else { No group has had messages in the last two days.
+                  <button type="button" class="sectlink inline" (click)="setGroupView('all')">See all groups</button> }</p>
+            }
+            @if (groupView() === 'all' && groupMore()) {
+              <button type="button" class="more r-focus" (click)="loadMoreGroups()" [disabled]="groupsBusy()">{{ groupsBusy() ? 'Loading…' : 'Show more groups' }}</button>
             }
           } @else {
             <nav class="tpath" aria-label="Area">
@@ -166,6 +179,41 @@ const ROLE: Record<string, string> = { agent: 'Agent', volunteer: 'Volunteer', c
             </button>
           } @empty { <p class="empty">No calls yet.</p> }
         } @else {
+          <!-- Open ones by default; Filter narrows by how serious, and by which desk handles that kind of problem -->
+          <div class="fbar">
+            <div class="seg" role="radiogroup" aria-label="Which cases">
+              @for (s of caseStates; track s.k) {
+                <button type="button" role="radio" [class.on]="caseState() === s.k" [attr.aria-checked]="caseState() === s.k" (click)="caseState.set(s.k)">
+                  {{ s.label }}@if (s.k !== 'all') { <span class="n">{{ caseCounts()[s.k] }}</span> }</button>
+              }
+            </div>
+            <button type="button" class="fbtn r-focus" [class.set]="caseSev() || caseDesk()" [matMenuTriggerFor]="caseMenu" aria-label="Filter cases">
+              <mat-icon aria-hidden="true">tune</mat-icon><span class="flabel">Filter</span>@if (caseSev() || caseDesk()) { <span class="fn">{{ (caseSev() ? 1 : 0) + (caseDesk() ? 1 : 0) }}</span> }</button>
+            <mat-menu #caseMenu="matMenu" class="case-filter-menu">
+              <div class="fmenu" (click)="$event.stopPropagation()" role="group" aria-label="Filter cases">
+                <p class="fh">Severity</p>
+                <div class="lvls">
+                  @for (s of caseSevs; track s.k) {
+                    <button type="button" [class.on]="caseSev() === s.k" [attr.aria-pressed]="caseSev() === s.k" (click)="caseSev.set(caseSev() === s.k ? '' : s.k)">
+                      @if (s.k) { <i class="dot" [class]="'dot sev-' + s.k" aria-hidden="true"></i> }{{ s.label }}</button>
+                  }
+                </div>
+                <p class="fh">Desk</p>
+                <div class="lvls">
+                  @for (d of caseDesks; track d.k) {
+                    <button type="button" [class.on]="caseDesk() === d.k" [attr.aria-pressed]="caseDesk() === d.k" (click)="caseDesk.set(caseDesk() === d.k ? '' : d.k)">
+                      @if (d.icon) { <mat-icon aria-hidden="true">{{ d.icon }}</mat-icon> }{{ d.label }}</button>
+                  }
+                </div>
+              </div>
+            </mat-menu>
+          </div>
+          @if (caseSev() || caseDesk()) {
+            <div class="fchips">
+              @if (caseSev(); as s) { <button type="button" class="fchip" (click)="caseSev.set('')" [attr.aria-label]="'Remove ' + sevName[s] + ' filter'"><i class="dot" [class]="'dot sev-' + s"></i>{{ sevName[s] }}<mat-icon aria-hidden="true">close</mat-icon></button> }
+              @if (caseDesk(); as d) { <button type="button" class="fchip" (click)="caseDesk.set('')" [attr.aria-label]="'Remove ' + deskName(d) + ' filter'">{{ deskName(d) }}<mat-icon aria-hidden="true">close</mat-icon></button> }
+            </div>
+          }
           @for (c of cases(); track c.id) {
             <button type="button" class="conv r-focus" [class.on]="c.id === openId()" [class.unread]="c.unread > 0" (click)="open(c.id)">
               <span class="av case" [class]="'av case ' + caseTone(c.label.severity, c.label.caseStatus === 'closed')"
@@ -179,7 +227,10 @@ const ROLE: Record<string, string> = { agent: 'Agent', volunteer: 'Volunteer', c
               </span>
               @if (c.unread) { <span class="badge" [attr.aria-label]="c.unread + ' unread'">{{ c.unread > 99 ? '99+' : c.unread }}</span> }
             </button>
-          } @empty { <p class="empty">@if (q()) { Nothing matches "{{ q() }}". } @else { No case chats yet. }</p> }
+          } @empty {
+            <p class="empty">@if (q()) { Nothing matches "{{ q() }}". } @else if (caseFiltered()) { No {{ caseState() === 'all' ? '' : caseState() }} case chats with these filters.
+              <button type="button" class="sectlink inline" (click)="clearCaseFilters()">Show all cases</button> } @else { No case chats yet. }</p>
+          }
         }
       </div>
     </aside>
@@ -201,15 +252,20 @@ const ROLE: Record<string, string> = { agent: 'Agent', volunteer: 'Volunteer', c
           </div>
         </div>
       } @else if (current(); as c) {
+        @if (c.kind !== 'case' || !c.case_id) {
         <div class="ch">
+          @if (narrow()) { <button mat-icon-button class="back" (click)="back()" aria-label="Back to the list"><mat-icon>arrow_back</mat-icon></button> }
           <span class="av" [class]="c.kind"><mat-icon aria-hidden="true">{{ icon(c) }}</mat-icon></span>
           <div class="grow">
             <h2>{{ person()?.full_name ?? title(c) }}</h2>
             <p class="t2">@if (person(); as p) { {{ roleName(p.role) }} · {{ p.area_code }} · @if (p.last_seen) { app seen {{ p.last_seen | ago }} } @else { app not used yet } } @else { {{ sub(c) }} }</p>
           </div>
           @if (person(); as p) { @if (!openRequest()) { <button mat-flat-button (click)="callFor(p.id, p.full_name)"><mat-icon>call</mat-icon> Call</button> } }
-          @if (c.kind === 'case' && c.case_id) { <a mat-stroked-button [routerLink]="['/room/case', c.case_id]"><mat-icon>open_in_new</mat-icon> Open case</a> }
         </div>
+        } @else {
+          <!-- A case chat: the case itself (its own header), its main actions, and its activity for the thread (room only) -->
+          <app-case-strip [caseId]="c.case_id" [compact]="narrow()" (back)="back()" />
+        }
 
         @if (openRequest(); as r) {
           <div class="banner" [class.late]="late(r)" role="status">
@@ -256,6 +312,15 @@ const ROLE: Record<string, string> = { agent: 'Agent', volunteer: 'Volunteer', c
                   @if (l.c.case_id) { <a [routerLink]="['/room/case', l.c.case_id]">case</a> }
                 </div>
               }
+              @case ('act') {
+                <!-- the case's activity: room only (the field's chat never has these) -->
+                <div class="act" [class.note]="l.a.note" [class.alert]="l.a.alert">
+                  <mat-icon aria-hidden="true">{{ l.a.icon }}</mat-icon>
+                  <span class="atx"><b>{{ l.a.text }}</b>@if (l.a.note) { <span class="ronly">Room only</span> }
+                    @if (l.a.body) { <span class="abody">{{ l.a.body }}</span> }</span>
+                  <span class="at">{{ time(l.at) }}</span>
+                </div>
+              }
               @case ('req') {
                 <div class="event req">
                   <mat-icon aria-hidden="true">phone_callback</mat-icon>
@@ -276,11 +341,25 @@ const ROLE: Record<string, string> = { agent: 'Agent', volunteer: 'Volunteer', c
             <button mat-flat-button type="button" (click)="sendNote()"><mat-icon>send</mat-icon> Send</button>
           </div>
         } @else {
-        <form class="send" (submit)="$event.preventDefault(); send()">
-          <input #file type="file" accept="image/*" hidden (change)="attach($event)" />
-          <button mat-icon-button type="button" (click)="file.click()" matTooltip="Send a photo" aria-label="Send a photo" [disabled]="sending()"><mat-icon>add_photo_alternate</mat-icon></button>
-          <textarea [(ngModel)]="draft" name="draft" rows="1" placeholder="Write a message" aria-label="Message" (keydown.enter)="enter($any($event))"></textarea>
-          @if (draft.trim()) { <button mat-flat-button type="submit" [disabled]="sending()">Send</button> }
+        @if (c.kind === 'case' && c.case_id) {
+          <!-- a message goes to everyone on the case; a room note stays in the room -->
+          <div class="wrow" [class.notemode]="noteMode()">
+            <div class="wseg" role="radiogroup" aria-label="Write a">
+              <button type="button" role="radio" [class.on]="!noteMode()" [attr.aria-checked]="!noteMode()" (click)="noteMode.set(false)"><mat-icon>chat</mat-icon>Message</button>
+              <button type="button" role="radio" [class.on]="noteMode()" [attr.aria-checked]="noteMode()" (click)="noteMode.set(true)"><mat-icon>lock</mat-icon>Room note</button>
+            </div>
+            <span class="whint">{{ noteMode() ? 'Only the room sees it' : 'Everyone on the case sees it' }}</span>
+          </div>
+        }
+        <form class="send" [class.notemode]="noteMode()" (submit)="$event.preventDefault(); send()">
+          @if (!noteMode()) {
+            <input #file type="file" accept="image/*" hidden (change)="attach($event)" />
+            <button mat-icon-button type="button" (click)="file.click()" matTooltip="Send a photo" aria-label="Send a photo" [disabled]="sending()"><mat-icon>add_photo_alternate</mat-icon></button>
+          }
+          <textarea [(ngModel)]="draft" name="draft" rows="1" [placeholder]="noteMode() ? 'A note only the room sees (the field never does)' : 'Write a message'"
+            [attr.aria-label]="noteMode() ? 'Room note' : 'Message'" (keydown.enter)="enter($any($event))"></textarea>
+          @if (noteMode()) { <button mat-flat-button type="submit" [disabled]="sending() || !draft.trim()">Add note</button> }
+          @else if (draft.trim()) { <button mat-flat-button type="submit" [disabled]="sending()">Send</button> }
           @else { <button mat-flat-button type="button" class="micbtn" (click)="startNote()" [disabled]="sending()" matTooltip="Record a voice note" aria-label="Record a voice note"><mat-icon>mic</mat-icon></button> }
         </form>
         }
@@ -306,6 +385,7 @@ const ROLE: Record<string, string> = { agent: 'Agent', volunteer: 'Volunteer', c
     .search { display: flex; align-items: center; gap: 6px; border: 1px solid var(--r-line); border-radius: 9px; padding: 0 10px; background: var(--r-ground); color: var(--r-muted); }
     .search:focus-within { outline: 2px solid var(--r-accent); outline-offset: 1px; }
     .search input { flex: 1; border: 0; background: none; padding: 9px 0; font: inherit; font-size: 14px; outline: none; color: var(--r-ink); }
+    .qclear { flex: none; border: 0; background: none; padding: 2px; display: grid; place-items: center; cursor: pointer; color: var(--r-muted); border-radius: 50%; } .qclear:hover { background: #e7ebef; } .qclear mat-icon { font-size: 18px; width: 18px; height: 18px; }
     .search.big { margin: 0 18px; }
     .tabs { display: grid; grid-template-columns: repeat(4, 1fr); border-bottom: 1px solid var(--r-line); }
     .tab { position: relative; display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 10px 4px 9px; border: 0; background: none; font: inherit; font-size: 12.5px; font-weight: 600; color: var(--r-muted); cursor: pointer; border-bottom: 2px solid transparent; margin-bottom: -1px; }
@@ -330,7 +410,25 @@ const ROLE: Record<string, string> = { agent: 'Agent', volunteer: 'Volunteer', c
     .seg, .lvls { display: flex; gap: 6px; flex-wrap: wrap; }
     .seg button, .lvls button { border: 1px solid var(--r-line); background: #fff; border-radius: 999px; padding: 4px 12px; font: inherit; font-size: 13px; cursor: pointer; color: var(--r-ink); }
     .seg button.on, .lvls button.on { background: var(--r-ink); color: #fff; border-color: var(--r-ink); }
-    .lvls button { padding: 2px 10px; font-size: 12.5px; }
+    .lvls button { padding: 2px 10px; font-size: 12.5px; display: inline-flex; align-items: center; gap: 4px; }
+    .lvls button mat-icon { font-size: 14px; width: 14px; height: 14px; }
+    .seg .n { margin-left: 5px; font-size: 11.5px; font-weight: 700; opacity: .7; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+    .dot.sev-critical { background: var(--r-urgent); } .dot.sev-high { background: #ea580c; } .dot.sev-medium { background: #e0a800; } .dot.sev-low { background: #3f9a52; }
+    .fbar { display: flex; align-items: center; gap: 8px; padding: 8px 14px; border-bottom: 1px solid var(--r-line-soft); background: #fafbfc; }
+    .fbar .seg { flex-wrap: nowrap; gap: 0; border: 1px solid var(--r-line); border-radius: 999px; overflow: hidden; background: #fff; }
+    .fbar .seg button { border: 0; border-radius: 0; padding: 4px 11px; font-size: 12.5px; }
+    .fbar .seg button + button { border-left: 1px solid var(--r-line); }
+    .fbtn { margin-left: auto; display: inline-flex; align-items: center; gap: 3px; border: 1px solid var(--r-line); background: #fff; border-radius: 999px;
+      padding: 3px 9px; font: inherit; font-size: 12.5px; cursor: pointer; color: var(--r-ink); white-space: nowrap; }
+    .fbtn mat-icon { font-size: 16px; width: 16px; height: 16px; } .fbtn.set { border-color: var(--r-ink); font-weight: 700; }
+    .fbtn .fn { background: var(--r-ink); color: #fff; border-radius: 999px; font-size: 10.5px; padding: 0 5px; margin-left: 2px; }
+    .fmenu { padding: 4px 14px 10px; max-width: 280px; } .fmenu .fh { margin: 8px 0 6px; font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: .05em; color: var(--r-muted); }
+    .fchips { display: flex; gap: 6px; flex-wrap: wrap; padding: 6px 14px; border-bottom: 1px solid var(--r-line-soft); }
+    .fchip { display: inline-flex; align-items: center; gap: 4px; border: 0; background: #eef1f4; border-radius: 999px; padding: 2px 4px 2px 9px; font: inherit; font-size: 12px; cursor: pointer; }
+    .fchip mat-icon { font-size: 14px; width: 14px; height: 14px; }
+    .more { display: block; margin: 8px auto 12px; border: 1px solid var(--r-line); background: #fff; border-radius: 999px; padding: 5px 14px; font: inherit; font-size: 13px; cursor: pointer; }
+    .sectlink.inline { display: block; margin: 6px auto 0; font-size: 13px; }
     .tpath { display: flex; align-items: center; flex-wrap: wrap; gap: 2px; padding: 8px 14px; font-size: 13.5px; border-bottom: 1px solid var(--r-line-soft); }
     .tpath .crumb { border: 0; background: none; padding: 2px 4px; font: inherit; color: #0f5e8c; cursor: pointer; border-radius: 6px; } .tpath .crumb:hover { background: #eaf2f8; }
     .tpath .sep { font-size: 16px; width: 16px; height: 16px; color: var(--r-muted); }
@@ -383,6 +481,21 @@ const ROLE: Record<string, string> = { agent: 'Agent', volunteer: 'Volunteer', c
     .at { font-size: 11px; color: var(--r-muted); } .msg .at { align-self: flex-end; }
     .event { align-self: center; display: flex; align-items: center; gap: 8px; max-width: 90%; background: #fff; border: 1px solid var(--r-line); border-radius: 18px; padding: 5px 12px; font-size: 12.5px; color: var(--r-ink-2); }
     .event mat-icon { font-size: 17px; width: 17px; height: 17px; color: var(--r-accent); flex: none; }
+    .act { align-self: center; display: flex; align-items: flex-start; gap: 7px; max-width: 86%; padding: 4px 10px; font-size: 12.5px; color: var(--r-muted); }
+    .act mat-icon { font-size: 16px; width: 16px; height: 16px; flex: none; margin-top: 1px; }
+    .act b { font-weight: 600; color: var(--r-ink-2); } .act .atx { display: flex; flex-direction: column; min-width: 0; }
+    .act .abody { color: var(--r-ink-2); white-space: pre-wrap; } .act .at { margin-left: 4px; white-space: nowrap; }
+    .act.alert mat-icon { color: #b54708; }
+    .act.note { background: #fff8db; border: 1px solid #f3e2a0; border-radius: 10px; align-self: center; } .act.note mat-icon { color: #8a6d00; }
+    .ronly { display: inline-block; margin-left: 6px; font-size: 10.5px; font-weight: 800; text-transform: uppercase; letter-spacing: .04em; color: #8a6d00; }
+    .wrow { display: flex; align-items: center; gap: 10px; padding: 6px 14px 0; border-top: 1px solid var(--r-line); background: #fff; }
+    .wrow.notemode { background: #fffbea; } .whint { font-size: 12px; color: var(--r-muted); }
+    .wrow + .send { border-top: 0; }
+    .wseg { display: flex; flex: none; border: 1px solid var(--r-line); border-radius: 999px; overflow: hidden; align-self: center; }
+    .wseg mat-icon { font-size: 14px; width: 14px; height: 14px; margin-right: 4px; vertical-align: -2px; }
+    .wseg button { border: 0; background: #fff; padding: 4px 10px; font: inherit; font-size: 12px; cursor: pointer; color: var(--r-ink-2); }
+    .wseg button + button { border-left: 1px solid var(--r-line); } .wseg button.on { background: var(--r-ink); color: #fff; }
+    .send.notemode { background: #fffbea; } .send.notemode textarea { border-color: #f3e2a0; }
     .event.bad mat-icon { color: #b42318; } .event.req mat-icon { color: #b54708; }
     .send { display: flex; align-items: flex-end; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--r-line); }
     .recbar { align-items: center; background: #fff7f7; } .rdot { width: 10px; height: 10px; border-radius: 50%; background: var(--r-urgent); animation: rp 1s infinite; }
@@ -398,7 +511,20 @@ const ROLE: Record<string, string> = { agent: 'Agent', volunteer: 'Volunteer', c
     .none mat-icon { font-size: 44px; width: 44px; height: 44px; color: #c5ccd6; }
     .pick { display: flex; flex-direction: column; min-height: 0; flex: 1; } .pick .ph { display: flex; justify-content: space-between; align-items: center; padding: 14px 18px; }
     .people { overflow-y: auto; margin-top: 10px; border-top: 1px solid var(--r-line-soft); }
-    @media (max-width: 900px) { .panes { grid-template-columns: 1fr; height: auto; } .list { border-right: 0; max-height: 380px; } }
+    .back { flex: none; margin-left: -8px; }
+    /* A phone or small tablet: the list, or the open chat, on the whole screen */
+    @media (max-width: 900px) {
+      .head.hide-narrow { display: none; }
+      .panes { grid-template-columns: minmax(0, 1fr); height: auto; min-height: 0; overflow: visible; }
+      .list { border-right: 0; }
+      .panes:not(.chat-open) .conv-pane { display: none; }
+      .panes.chat-open { height: calc(100dvh - 80px); min-height: 420px; overflow: hidden; }
+      .panes.chat-open .list { display: none; }
+      .ch { padding: 8px 12px; gap: 8px; } .msgs { padding: 12px; }
+    }
+    @media (max-width: 480px) {
+      .fbtn .flabel { display: none; } .whint { display: none; } .fbar { padding: 8px 10px; } .fbar .seg button { padding: 4px 9px; }
+    }
   `,
 })
 export class MessagesPage implements OnDestroy {
@@ -417,8 +543,16 @@ export class MessagesPage implements OnDestroy {
     { k: 'calls', label: 'Calls', icon: 'call_log' }];
   /** The tab, remembered on this computer */
   filter = signal<Filter>(readTab() ?? 'chats');
-  q = signal('');
+  /** Each tab keeps its own search: a group search doesn't empty Chats, and coming back finds it as it was */
+  private qs = signal<Partial<Record<Filter, string>>>({});
+  q = computed(() => this.qs()[this.filter()] ?? '');
+  setQ(v: string) { const f = this.filter(); this.qs.update((m) => ({ ...m, [f]: v })); }
   openId = signal<string | null>(null);
+  /** A phone or small tablet: the list and a chat take turns on the whole screen (back arrow and Back go to the list) */
+  narrow = signal(false);
+  chatShown = computed(() => this.narrow() && (!!this.openId() || this.picking()));
+  /** We added the open chat to the browser's history (so back() can step back to the list) */
+  private pushed = false;
   msgs = signal<Msg[]>([]);
   person = signal<Person | null>(null);
   pcalls = signal<PCall[]>([]);
@@ -468,7 +602,35 @@ export class MessagesPage implements OnDestroy {
       .sort((a, b) => (a.req && b.req ? a.req.created_at.localeCompare(b.req.created_at) : a.req ? -1 : b.req ? 1 : at(b).localeCompare(at(a))));
   });
   waitingCount = computed(() => this.inbox.requests().length);
-  cases = computed(() => this.inbox.list().filter((c) => c.kind === 'case' && this.match(`${convTitle(c)} ${convSub(c)} ${c.last?.body ?? ''}`)));
+  /** Case chats: open ones by default, narrowed by severity and by the desk that handles that kind of problem */
+  readonly caseStates = [{ k: 'open', label: 'Open' }, { k: 'closed', label: 'Closed' }, { k: 'all', label: 'All' }] as const;
+  readonly caseSevs = [{ k: 'critical', label: 'Critical' }, { k: 'high', label: 'High' }, { k: 'medium', label: 'Medium' }, { k: 'low', label: 'Low' }];
+  readonly caseDesks = [{ k: 'security', label: 'Security', icon: 'local_police' },
+    { k: 'legal', label: 'Legal & results', icon: 'gavel' }, { k: 'state', label: 'Voting day', icon: 'how_to_vote' }, { k: 'helpdesk', label: 'App help', icon: 'support_agent' }];
+  caseState = signal<'open' | 'closed' | 'all'>('open');
+  caseSev = signal('');
+  caseDesk = signal('');
+  private caseChats = computed(() => this.inbox.list().filter((c) => c.kind === 'case' && this.match(`${convTitle(c)} ${convSub(c)} ${c.last?.body ?? ''}`)));
+  /** how many open and closed, with the other filters applied */
+  caseCounts = computed(() => {
+    const n = { open: 0, closed: 0 };
+    for (const c of this.caseChats()) if (this.caseFits(c)) n[c.label.caseStatus === 'closed' ? 'closed' : 'open']++;
+    return n;
+  });
+  cases = computed(() => {
+    const st = this.caseState();
+    const rank: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 };
+    return this.caseChats()
+      .filter((c) => this.caseFits(c) && (st === 'all' || (c.label.caseStatus === 'closed') === (st === 'closed')))
+      // open ones: unread first, then the most serious, then the latest
+      .sort((a, b) => st === 'closed' ? 0 : (+(b.unread > 0) - +(a.unread > 0)) || ((rank[a.label.severity ?? ''] ?? 2) - (rank[b.label.severity ?? ''] ?? 2)));
+  });
+  caseFiltered = computed(() => this.caseState() !== 'all' || !!this.caseSev() || !!this.caseDesk());
+  private caseFits(c: Conversation) {
+    return (!this.caseSev() || c.label.severity === this.caseSev()) && (!this.caseDesk() || c.label.desk === this.caseDesk());
+  }
+  deskName(k: string) { return this.caseDesks.find((d) => d.k === k)?.label ?? k; }
+  clearCaseFilters() { this.caseState.set('all'); this.caseSev.set(''); this.caseDesk.set(''); }
   searchHint = computed(() => ({ chats: 'Search people and pinned groups', groups: 'Search a ward, LGA or state', case: 'Search case chats', calls: 'Search calls' })[this.filter()]);
   callsShown = computed(() => this.inbox.callLog().filter((c) => this.match(`${this.otherName(c)} ${c.reason ?? ''}`)));
   media = computed<(MediaItem & { id: string })[]>(() => this.msgs().filter((m) => m.media_path).map((m) => ({
@@ -480,11 +642,29 @@ export class MessagesPage implements OnDestroy {
     ...this.msgs().map((m) => ({ t: 'msg' as const, m, at: m.created_at, key: 'm' + m.id })),
     ...this.pcalls().map((c) => ({ t: 'call' as const, c, at: c.started_at, key: 'c' + c.id })),
     ...this.preqs().map((r) => ({ t: 'req' as const, r, at: r.created_at, key: 'r' + r.id })),
+    ...this.caseActivity().map((a) => ({ t: 'act' as const, a, at: a.at, key: a.key })),
   ].sort((a, b) => a.at.localeCompare(b.at)));
+  /** A case chat: the case (summary, actions) and its activity, shown between the messages unless switched off */
+  private caseStrip = viewChild(CaseStrip);
+  private caseActivity = computed(() => { const k = this.caseStrip(); return k && k.showActivity() ? k.activity() : []; });
+  /** New lines (a message, or a case's activity arriving after the messages) bring the thread to its end */
+  private toEnd = effect(() => { this.lines().length; setTimeout(() => { const el = this.scroller()?.nativeElement; if (el) el.scrollTop = el.scrollHeight; }); });
+  /** In a case chat: write a room note instead of a message */
+  noteMode = signal(false);
 
   constructor() {
     this.inbox.start();
-    effect(() => { const id = this.c(); if (id && id !== this.openId()) void this.open(id); });
+    effect(() => {
+      const id = this.c();
+      if (id && id !== this.openId()) void this.open(id);
+      // Back (the arrow, or the phone's own button) took the chat out of the address: show the list again
+      else if (!id && untracked(this.openId)) untracked(() => this.closeChat());
+    });
+    const mq = window.matchMedia('(max-width: 900px)');
+    this.narrow.set(mq.matches);
+    const onMq = (e: MediaQueryListEvent) => this.narrow.set(e.matches);
+    mq.addEventListener('change', onMq);
+    this.stopMq = () => mq.removeEventListener('change', onMq);
     // ?f= from links (the old Callback requests page lands on requests; calls opens the call log)
     effect(() => {
       const f = this.f();
@@ -505,7 +685,7 @@ export class MessagesPage implements OnDestroy {
   }
   private groupsSoon: ReturnType<typeof setTimeout> | null = null;
   ngOnDestroy() {
-    this.stopFollow?.(); this.stopLive(); clearInterval(this.clock); if (this.groupsSoon) clearTimeout(this.groupsSoon);
+    this.stopFollow?.(); this.stopLive(); this.stopMq(); clearInterval(this.clock); if (this.groupsSoon) clearTimeout(this.groupsSoon);
     this.cancelNote(); this.noteAudio?.pause(); this.noteUrls.forEach((u) => URL.revokeObjectURL(u));
   }
   private soonReload() { this.reloadTimer ??= setTimeout(() => { this.reloadTimer = null; void this.loadMsgs(); }, 1000); }
@@ -527,7 +707,11 @@ export class MessagesPage implements OnDestroy {
   // ---- Groups ---------------------------------------------------------------------------------------------
   readonly levels = [{ k: '', label: 'All' }, { k: 'state', label: 'State' }, { k: 'lga', label: 'LGA' }, { k: 'ward', label: 'Ward' }];
   readonly levelName: Record<string, string> = { state: 'State', lga: 'LGA', ward: 'Ward' };
-  groupView = signal<'active' | 'area'>('active');
+  readonly groupViews = [{ k: 'active', label: 'Active' }, { k: 'all', label: 'All' }, { k: 'area', label: 'By area' }] as const;
+  groupView = signal<'active' | 'all' | 'area'>('active');
+  /** All: more groups to fetch after these, and whether a fetch is on */
+  groupMore = signal(false);
+  groupsBusy = signal(false);
   groupLevel = signal('');
   groupRows = signal<GroupRow[]>([]);
   groupsLoaded = signal(false);
@@ -545,11 +729,24 @@ export class MessagesPage implements OnDestroy {
   }
   async loadGroups() {
     if (this.groupView() === 'area') { await this.loadTree(); return; }
-    const want = JSON.stringify([this.groupLevel(), this.q()]);
-    const rows = await this.api.get<GroupRow[]>('/channels/groups', { view: 'active', level: this.groupLevel() || undefined, q: this.q().trim() || undefined }).catch(() => null);
-    if (!rows || want !== JSON.stringify([this.groupLevel(), this.q()])) return;
+    const view = this.groupView();
+    const want = JSON.stringify([view, this.groupLevel(), this.q()]);
+    const rows = await this.api.get<GroupRow[]>('/channels/groups', { view, level: this.groupLevel() || undefined, q: this.q().trim() || undefined }).catch(() => null);
+    if (!rows || want !== JSON.stringify([this.groupView(), this.groupLevel(), this.q()])) return;
     this.groupRows.set(rows); this.remember(rows); this.groupsLoaded.set(true);
-    if (!this.groupLevel() && !this.q().trim()) this.groupUnread.set(rows.reduce((n, r) => n + r.unread, 0));
+    this.groupMore.set(view === 'all' && rows.length === 200);
+    if (view === 'active' && !this.groupLevel() && !this.q().trim()) this.groupUnread.set(rows.reduce((n, r) => n + r.unread, 0));
+  }
+  async loadMoreGroups() {
+    if (this.groupsBusy()) return;
+    this.groupsBusy.set(true);
+    const want = JSON.stringify([this.groupView(), this.groupLevel(), this.q()]);
+    const rows = await this.api.get<GroupRow[]>('/channels/groups', { view: 'all', level: this.groupLevel() || undefined, q: this.q().trim() || undefined,
+      offset: String(this.groupRows().length) }).catch(() => null);
+    this.groupsBusy.set(false);
+    if (!rows || want !== JSON.stringify([this.groupView(), this.groupLevel(), this.q()])) return;
+    this.groupRows.update((xs) => [...xs, ...rows.filter((r) => !xs.some((x) => x.id === r.id))]); this.remember(rows);
+    this.groupMore.set(rows.length === 200);
   }
   async loadPinned() {
     const rows = await this.api.get<GroupRow[]>('/channels/groups', { view: 'pinned' }).catch(() => null);
@@ -561,7 +758,7 @@ export class MessagesPage implements OnDestroy {
     if (!nodes || parent !== this.treePath().at(-1)!.code) return;
     this.tree.set(nodes); this.remember(nodes.filter((n) => n.channel).map((n) => n.channel!)); this.groupsLoaded.set(true);
   }
-  setGroupView(v: 'active' | 'area') { this.groupView.set(v); this.groupsLoaded.set(false); void this.loadGroups(); }
+  setGroupView(v: 'active' | 'all' | 'area') { this.groupView.set(v); this.groupsLoaded.set(false); void this.loadGroups(); }
   setGroupLevel(l: string) { this.groupLevel.set(l); void this.loadGroups(); }
   treeGo(n: AreaNode) { if (!n.can_open_inside) return; this.treePath.update((p) => [...p, { code: n.code, name: n.name }]); this.tree.set([]); this.groupsLoaded.set(false); void this.loadTree(); }
   treeUp(i: number) { this.treePath.update((p) => p.slice(0, i + 1)); this.tree.set([]); this.groupsLoaded.set(false); void this.loadTree(); }
@@ -653,10 +850,13 @@ export class MessagesPage implements OnDestroy {
   }
   async open(id: string) {
     this.picking.set(false);
-    if (this.openId() !== id) { this.msgs.set([]); this.pcalls.set([]); this.preqs.set([]); this.person.set(null); this.draft = ''; }
+    if (this.openId() !== id) { this.msgs.set([]); this.pcalls.set([]); this.preqs.set([]); this.person.set(null); this.draft = ''; this.noteMode.set(false); }
     this.openId.set(id);
     this.stopFollow?.(); this.stopFollow = this.api.follow({ channel: id });
-    void this.router.navigate([], { queryParams: { c: id }, queryParamsHandling: 'merge', replaceUrl: true });
+    // On a phone, opening a chat from the list is a step the Back button can undo; switching chats is not
+    const push = this.narrow() && !this.c();
+    if (push) this.pushed = true;
+    void this.router.navigate([], { queryParams: { c: id }, queryParamsHandling: 'merge', replaceUrl: !push });
     this.inbox.read(id);
     await this.loadMsgs();
     if (!this.current()) await this.inbox.load();   // a conversation just started elsewhere
@@ -723,6 +923,14 @@ export class MessagesPage implements OnDestroy {
   async send(mediaPath?: string, kind: 'photo' | 'voice' = 'photo') {
     const id = this.openId(), body = this.draft.trim();
     if (!id || (!body && !mediaPath)) return;
+    if (this.noteMode() && !mediaPath) {
+      const k = this.caseStrip();
+      if (!k) return;
+      this.sending.set(true);
+      if (await k.addNote(body)) this.draft = '';
+      this.sending.set(false);
+      return;
+    }
     this.sending.set(true);
     try {
       await this.api.post(`/channels/${id}/messages`, { body: mediaPath ? undefined : body, mediaPath, kind: mediaPath ? kind : 'text', clientId: crypto.randomUUID() });
@@ -804,6 +1012,18 @@ export class MessagesPage implements OnDestroy {
   }
 
   startNew() { this.picking.set(true); this.pq = ''; this.found.set([]); }
+  /** Back to the list (a phone): the browser's own step back when we added one, else the chat leaves the address */
+  back() {
+    if (this.picking() && !this.openId()) { this.picking.set(false); return; }
+    if (this.pushed) { this.pushed = false; history.back(); return; }
+    void this.router.navigate([], { queryParams: { c: null }, queryParamsHandling: 'merge', replaceUrl: true });
+  }
+  private closeChat() {
+    this.stopFollow?.(); this.stopFollow = null;
+    this.openId.set(null); this.picking.set(false); this.pushed = false;
+    this.msgs.set([]); this.pcalls.set([]); this.preqs.set([]); this.person.set(null); this.draft = ''; this.noteMode.set(false);
+  }
+  private stopMq: () => void = () => undefined;
   findPeople() {
     if (this.searchTimer) clearTimeout(this.searchTimer);
     const q = this.pq.trim();

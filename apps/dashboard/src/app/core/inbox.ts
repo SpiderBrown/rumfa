@@ -3,7 +3,7 @@ import { Api } from './api';
 
 export interface ChannelLabel {
   place?: string; parents?: string[]; code?: string | null; person?: string; role?: string;
-  category?: string; categoryCode?: string; caseStatus?: 'open' | 'closed'; unit?: string | null; severity?: string;
+  category?: string; categoryCode?: string; caseStatus?: 'open' | 'closed'; unit?: string | null; severity?: string; desk?: string;
 }
 export interface Conversation {
   id: string; kind: 'direct' | 'case' | 'ward' | 'lga' | 'state'; case_id: string | null; area_code: string | null;

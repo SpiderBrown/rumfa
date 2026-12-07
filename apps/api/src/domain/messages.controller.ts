@@ -69,12 +69,15 @@ export class MessagesController {
    *  - view=area: one level of the area tree under `parent` (NG → states → LGAs → wards), each area with its own group
    *    (if it has one) and the unread count and latest message of everything inside it, so a room can follow the
    *    numbers down to where people are talking
+   *  - view=all: every group, states then LGAs then wards, by name (200 at a time: offset for the next)
    *  - view=pinned: the groups I pinned (they sit on top of Chats)
-   * level (state | lga | ward) and q (a name or code) narrow active and pinned.
+   * level (state | lga | ward) and q (a name or code) narrow them; a search looks through all groups, busy or not.
    */
   @Get('groups')
   async groups(@CurrentUser() u: AuthUser, @Query('view') view = 'active', @Query('parent') parentQ?: string,
-               @Query('level') level?: string, @Query('q') qQ?: string) {
+               @Query('level') level?: string, @Query('q') qQ?: string, @Query('offset') offsetQ?: string) {
+    const v = ['all', 'pinned'].includes(view) ? view : 'active';
+    const offset = Math.min(Math.max(Number.parseInt(offsetQ ?? '0', 10) || 0, 0), 20_000);
     const lvl = ['state', 'lga', 'ward'].includes(level ?? '') ? level! : null;
     const q = (qQ ?? '').trim().slice(0, 60) || null;
     if (view === 'area') return this.groupTree(u, (parentQ ?? 'NG').trim());
@@ -91,13 +94,16 @@ export class MessagesController {
             and ($3::text is null or coalesce(st.name, l.name, w.name, '') ilike '%' || $3 || '%' or c.area_code like $3 || '%' or c.name ilike '%' || $3 || '%')
             and ($4 <> 'pinned' or exists (select 1 from public.group_pins p where p.channel_id = c.id and p.volunteer_id = $5)))
        select g.* from g
-        where $4 = 'pinned' or g.last_at > now() - interval '2 days'
+        where $4 <> 'active' or $3::text is not null or g.last_at > now() - interval '2 days'
            or exists (select 1 from public.messages m left join public.channel_reads r on r.channel_id = g.id and r.volunteer_id = $5
                        where m.channel_id = g.id and m.created_at > coalesce(r.last_read_at, '-infinity') and m.sender_id is distinct from $5)
-        order by g.last_at desc nulls last limit 200`, [u.tid, lvl, q, view === 'pinned' ? 'pinned' : 'active', u.mid]));
+        order by case when $4 = 'all' then array_position(array['state', 'lga', 'ward'], g.kind) end, case when $4 = 'all' then g.area_name end,
+                 g.last_at desc nulls last
+        limit 200 offset $6`, [u.tid, lvl, q, v, u.mid, v === 'all' ? offset : 0]));
     const out = (await this.withLabels(u, rows)).map((r: any) => ({ ...r, pinned: false }));
     const pins = new Set((await this.db.system(`select channel_id from public.group_pins where volunteer_id = $1`, [u.mid])).map((p) => p.channel_id));
     out.forEach((r: any) => { r.pinned = pins.has(r.id); });
+    if (v === 'all') return out;
     // unread first, then newest
     const time = (x: any) => (x.last_at ? new Date(x.last_at).getTime() : 0);
     return out.sort((a: any, b: any) => (b.unread > 0 ? 1 : 0) - (a.unread > 0 ? 1 : 0) || time(b) - time(a));

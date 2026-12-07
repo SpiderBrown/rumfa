@@ -471,6 +471,12 @@ describe('API endpoints and webhooks (e2e)', () => {
     // Search by code
     expect((await http.get(api('/channels/groups')).query({ q: '19-28-02' }).set(as(SUP)).expect(200)).body.some((g: any) => g.id === ward.id)).toBe(true);
     // The tree: Kano → its LGA → the ward, the unread count following the way down
+    // All: every group, states before LGAs before wards, quiet or busy
+    const all = (await http.get(api('/channels/groups')).query({ view: 'all' }).set(as(SUP)).expect(200)).body;
+    const kinds = all.map((g: any) => g.kind);
+    expect(kinds.indexOf('ward')).toBeGreaterThan(kinds.lastIndexOf('lga'));
+    expect(all.some((g: any) => g.id === ward.id)).toBe(true);
+    expect((await http.get(api('/channels/groups')).query({ view: 'all', level: 'lga' }).set(as(SUP)).expect(200)).body.every((g: any) => g.kind === 'lga')).toBe(true);
     const states = (await http.get(api('/channels/groups')).query({ view: 'area', parent: 'NG' }).set(as(SUP)).expect(200)).body;
     const kano = states.find((x: any) => x.code === '19');
     expect(kano).toMatchObject({ level: 'state', can_open_inside: true });
@@ -1546,6 +1552,11 @@ describe('API endpoints and webhooks (e2e)', () => {
     expect(cov.childLevel).toBe('ward');
     expect(cov.children.find((k: any) => k.code === '19-28-02').by_agency).toMatchObject({ Police: 1, Media: 1 });
     await http.get(api('/contacts/coverage')).query({ area: '37' }).set(as(WARD)).expect(403);
+    // The whole country (the page's first view) and a state
+    const ng = (await http.get(api('/contacts/coverage')).query({ area: 'NG' }).set(as(ADMIN)).expect(200)).body;
+    expect(ng.childLevel).toBe('state');
+    expect(ng.children.find((k: any) => k.code === '19').total).toBeGreaterThanOrEqual(2);
+    expect((await http.get(api('/contacts/coverage')).query({ area: '19' }).set(as(SUP)).expect(200)).body.childLevel).toBe('lga');
     // The ward coordinator can delete their own, not the room's; the room can delete any of the organisation's
     await http.delete(api(`/contacts/${b}`)).set(as(WARD)).expect((r) => expect(r.status).toBeGreaterThanOrEqual(400));
     await http.delete(api(`/contacts/${a}`)).set(as(WARD)).expect(204);

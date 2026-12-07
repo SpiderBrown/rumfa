@@ -7,11 +7,20 @@ import { MatTooltipModule } from '@angular/material/tooltip';
 import { INCIDENT_CATEGORIES } from '@rumfa/shared';
 import { Api } from '../core/api';
 import { Calls } from '../core/calls';
+import { CallGlyph } from '../core/call-glyph';
+import { LastPreview } from '../core/last-preview';
+import { WavRecorder } from '../core/wav-recorder';
+import { caseIcon, caseTone, SEVERITY_NAME } from '../core/case-look';
 import { AgoPipe, Ui } from '../core/ui';
 import { CallLog, CallRequest, Conversation, Inbox, REQUEST_REASON, convIcon, convSub, convTitle } from '../core/inbox';
 import { MediaItem, MediaThumb, MediaViewer, mediaType } from '../core/media';
 
-type Filter = 'chats' | 'case' | 'calls';
+type Filter = 'chats' | 'groups' | 'case' | 'calls';
+/** A group in the Groups tab (a conversation, and whether I pinned it) */
+type GroupRow = Conversation & { pinned: boolean };
+/** One area in the Groups tab's tree: its own group (if it has one) and what is going on inside it */
+interface AreaNode { code: string; name: string; level: 'state' | 'lga' | 'ward'; channel_id: string | null; pinned: boolean; unread: number;
+  last_at: string | null; groups: number; can_open_inside: boolean; channel: GroupRow | null }
 /** One person in Chats: their direct chat, their open call request, or both */
 interface PersonRow { key: string; personId: string | null; name: string; conv: Conversation | null; req: CallRequest | null }
 interface Msg { id: string; sender_id: string | null; sender_name?: string | null; kind: string; body: string | null; media_path: string | null; created_at: string }
@@ -24,7 +33,7 @@ interface PRequest { id: string; reason: string; status: string; channel: string
 type Line = { at: string; key: string } & ({ t: 'msg'; m: Msg } | { t: 'call'; c: PCall } | { t: 'req'; r: PRequest });
 
 function readTab(): Filter | null {
-  try { const t = localStorage.getItem('rumfa.messages.tab'); return t && ['chats', 'case', 'calls'].includes(t) ? (t as Filter) : null; } catch { return null; }
+  try { const t = localStorage.getItem('rumfa.messages.tab'); return t && ['chats', 'groups', 'case', 'calls'].includes(t) ? (t as Filter) : null; } catch { return null; }
 }
 
 const ROLE: Record<string, string> = { agent: 'Agent', volunteer: 'Volunteer', coordinator: 'Coordinator', operator: 'Operator', supervisor: 'Supervisor',
@@ -37,11 +46,11 @@ const ROLE: Record<string, string> = { agent: 'Agent', volunteer: 'Volunteer', c
  */
 @Component({
   selector: 'app-messages',
-  imports: [FormsModule, RouterLink, MatButtonModule, MatIconModule, MatTooltipModule, AgoPipe, MediaThumb],
+  imports: [FormsModule, RouterLink, MatButtonModule, MatIconModule, MatTooltipModule, AgoPipe, MediaThumb, CallGlyph, LastPreview],
   template: `
   <header class="head">
     <div><p class="eyebrow">Chats, cases and calls</p><h1>Messages and calls</h1>
-      <p class="lede">Your teams sit on top; anyone waiting for a call comes first. Open anyone to see their messages and every call with them.</p></div>
+      <p class="lede">Anyone waiting for a call comes first. Team groups have their own tab: pin the ones you work in to keep them on top of Chats.</p></div>
     <button mat-flat-button (click)="startNew()"><mat-icon>edit_square</mat-icon> New message</button>
   </header>
 
@@ -61,10 +70,10 @@ const ROLE: Record<string, string> = { agent: 'Agent', volunteer: 'Volunteer', c
 
       <div class="rows">
         @if (filter() === 'chats') {
-          @if (teams().length) {
-            <div class="sect">Your teams</div>
+          @if (pinnedShown().length) {
+            <div class="sect">Pinned groups <button class="sectlink" (click)="setFilter('groups')">All groups</button></div>
             <div class="teams">
-              @for (c of teams(); track c.id) {
+              @for (c of pinnedShown(); track c.id) {
                 <button type="button" class="team r-focus" [class.on]="c.id === openId()" [class.unread]="c.unread > 0" (click)="open(c.id)" [attr.aria-label]="title(c) + (c.unread ? ', ' + c.unread + ' unread' : '')">
                   <span class="tname"><mat-icon aria-hidden="true">groups</mat-icon>{{ teamName(c) }}</span>
                   <span class="tlevel">{{ teamLevel(c) }}</span>
@@ -82,7 +91,7 @@ const ROLE: Record<string, string> = { agent: 'Agent', volunteer: 'Volunteer', c
                 <span class="t1"><b>{{ p.name }}</b>
                   @if (p.req) { <span class="due">{{ waitText(p.req) }}</span> } @else if (p.conv?.last) { <span class="when">{{ p.conv!.last!.at | ago }}</span> }</span>
                 @if (p.req) { <span class="t2 reqline">{{ p.req.status === 'calling' ? 'Being called' : 'Wants a call' }} · {{ reason(p.req.reason) }}{{ p.req.attempts ? ' · ' + p.req.attempts + (p.req.attempts === 1 ? ' try' : ' tries') : '' }}</span> }
-                @else { <span class="t2">{{ p.conv?.last ? (p.conv!.last!.mine ? 'You: ' : '') + preview(p.conv!) : sub(p.conv!) }}</span> }
+                @else if (p.conv?.last) { <app-last-preview class="t2" [c]="p.conv!" who="mine" /> } @else { <span class="t2">{{ sub(p.conv!) }}</span> }
               </span>
               @if (p.req) { <button type="button" class="callbtn r-focus" (click)="callFor(p.req.requester_id, p.name, p.req)" [attr.aria-label]="'Call ' + p.name" matTooltip="Call now"><mat-icon aria-hidden="true">call</mat-icon></button> }
               @else if (p.conv?.unread) { <span class="badge" [attr.aria-label]="p.conv!.unread + ' unread'">{{ p.conv!.unread > 99 ? '99+' : p.conv!.unread }}</span> }
@@ -90,23 +99,83 @@ const ROLE: Record<string, string> = { agent: 'Agent', volunteer: 'Volunteer', c
           } @empty {
             <p class="empty">@if (!inbox.loaded()) { Loading… } @else if (q()) { Nobody matches "{{ q() }}". } @else { No chats with people yet. Use New message to write to someone. }</p>
           }
+        } @else if (filter() === 'groups') {
+          <!-- Every team group the room can open: the busy ones, or by area (unread totals lead the way down) -->
+          <div class="gbar">
+            <div class="seg" role="radiogroup" aria-label="Show groups">
+              <button type="button" role="radio" [class.on]="groupView() === 'active'" [attr.aria-checked]="groupView() === 'active'" (click)="setGroupView('active')">Active</button>
+              <button type="button" role="radio" [class.on]="groupView() === 'area'" [attr.aria-checked]="groupView() === 'area'" (click)="setGroupView('area')">By area</button>
+            </div>
+            @if (groupView() === 'active') {
+              <div class="lvls" role="radiogroup" aria-label="Level">
+                @for (l of levels; track l.k) { <button type="button" role="radio" [class.on]="groupLevel() === l.k" [attr.aria-checked]="groupLevel() === l.k" (click)="setGroupLevel(l.k)">{{ l.label }}</button> }
+              </div>
+            }
+          </div>
+          @if (groupView() === 'active') {
+            @for (c of groupRows(); track c.id) {
+              <div class="conv" [class.on]="c.id === openId()" [class.unread]="c.unread > 0">
+                <button type="button" class="hit r-focus" (click)="openGroup(c)" [attr.aria-label]="'Open ' + title(c)"></button>
+                <span class="av grp"><mat-icon aria-hidden="true">groups</mat-icon></span>
+                <span class="txt">
+                  <span class="t1"><b>{{ title(c) }}</b>@if (c.last) { <span class="when">{{ c.last.at | ago }}</span> }</span>
+                  @if (c.last) { <app-last-preview class="t2" [c]="c" /> } @else { <span class="t2">{{ sub(c) }}</span> }
+                </span>
+                <button type="button" class="pinbtn r-focus" [class.on]="c.pinned" (click)="togglePin(c.id, c.pinned)"
+                  [matTooltip]="c.pinned ? 'Unpin from Chats' : 'Pin to Chats'" [attr.aria-label]="(c.pinned ? 'Unpin ' : 'Pin ') + title(c)"><mat-icon>{{ c.pinned ? 'star' : 'star_outline' }}</mat-icon></button>
+                @if (c.unread) { <span class="badge">{{ c.unread > 99 ? '99+' : c.unread }}</span> }
+              </div>
+            } @empty {
+              <p class="empty">@if (!groupsLoaded()) { Loading… } @else if (q()) { No group matches "{{ q() }}". } @else { No group has had messages in the last two days. Look By area for all of them. }</p>
+            }
+          } @else {
+            <nav class="tpath" aria-label="Area">
+              @for (n of treePath(); track n.code; let i = $index, last = $last) {
+                @if (last) { <b>{{ n.name }}</b> } @else { <button type="button" class="crumb" (click)="treeUp(i)">{{ n.name }}</button><mat-icon class="sep" aria-hidden="true">chevron_right</mat-icon> }
+              }
+            </nav>
+            @for (n of tree(); track n.code) {
+              <div class="conv tnode" [class.on]="!!n.channel_id && n.channel_id === openId()" [class.unread]="n.unread > 0">
+                <button type="button" class="hit r-focus" (click)="n.channel ? openGroup(n.channel) : treeGo(n)"
+                  [attr.aria-label]="n.channel ? 'Open the ' + n.name + ' group' : 'Show the groups in ' + n.name"></button>
+                <span class="av grp"><mat-icon aria-hidden="true">{{ n.channel ? 'groups' : 'folder_open' }}</mat-icon></span>
+                <span class="txt">
+                  <span class="t1"><b>{{ n.name }}</b>@if (n.last_at) { <span class="when">{{ n.last_at | ago }}</span> }</span>
+                  <span class="t2">{{ levelName[n.level] }}{{ n.channel ? ' group' : ' (no group of its own yet)' }}@if (n.groups > 1) { · {{ n.groups - (n.channel ? 1 : 0) }} {{ n.groups - (n.channel ? 1 : 0) === 1 ? 'group' : 'groups' }} inside }</span>
+                </span>
+                @if (n.channel) {
+                  <button type="button" class="pinbtn r-focus" [class.on]="n.pinned" (click)="togglePin(n.channel_id!, n.pinned)"
+                    [matTooltip]="n.pinned ? 'Unpin from Chats' : 'Pin to Chats'" [attr.aria-label]="(n.pinned ? 'Unpin ' : 'Pin ') + n.name"><mat-icon>{{ n.pinned ? 'star' : 'star_outline' }}</mat-icon></button>
+                }
+                @if (n.unread) { <span class="badge">{{ n.unread > 99 ? '99+' : n.unread }}</span> }
+                @if (n.can_open_inside && n.groups > (n.channel ? 1 : 0)) {
+                  <button type="button" class="inbtn r-focus" (click)="treeGo(n)" [matTooltip]="'Groups in ' + n.name" [attr.aria-label]="'Groups in ' + n.name"><mat-icon>chevron_right</mat-icon></button>
+                }
+              </div>
+            } @empty { <p class="empty">@if (!groupsLoaded()) { Loading… } @else { No groups here yet. A group starts the first time its people open their chats. }</p> }
+          }
         } @else if (filter() === 'calls') {
           @for (c of callsShown(); track c.id) {
             <button type="button" class="conv r-focus" [class.on]="otherOf(c) === personId()" (click)="openCall(c)" [disabled]="!otherOf(c) || !!c.contact_id">
-              <span class="av" [class.missed]="missed(c)"><mat-icon aria-hidden="true">{{ callIcon(c) }}</mat-icon></span>
+              <span class="av person">@if (c.contact_id) { <mat-icon aria-hidden="true">business</mat-icon> } @else { {{ initials(otherName(c)) }} }</span>
               <span class="txt">
-                <span class="t1"><b>{{ otherName(c) }}</b><span class="when">{{ c.started_at | ago }}</span></span>
-                <span class="t2" [class.bad]="missed(c)">{{ callLine(c) }}</span>
+                <span class="t1"><b [class.bad]="missed(c) && callDir(c) !== 'out'">{{ otherName(c) }}</b><span class="when">{{ c.started_at | ago }}</span></span>
+                <span class="t2 calline"><app-call-glyph [way]="callDir(c)" [missed]="missed(c)" [label]="callWord(c)" />{{ callLine(c) }}</span>
               </span>
+              <mat-icon class="route" [matTooltip]="routeName(c.route)" aria-hidden="true">{{ routeIcon(c.route) }}</mat-icon>
             </button>
           } @empty { <p class="empty">No calls yet.</p> }
         } @else {
           @for (c of cases(); track c.id) {
             <button type="button" class="conv r-focus" [class.on]="c.id === openId()" [class.unread]="c.unread > 0" (click)="open(c.id)">
-              <span class="av case"><mat-icon aria-hidden="true">report</mat-icon></span>
+              <span class="av case" [class]="'av case ' + caseTone(c.label.severity, c.label.caseStatus === 'closed')"
+                [matTooltip]="(c.label.caseStatus === 'closed' ? 'Closed' : sevName[c.label.severity ?? ''] ?? 'Open') + ' · ' + (c.label.category ?? 'Case')">
+                <mat-icon aria-hidden="true">{{ caseIcon(c.label.categoryCode) }}</mat-icon></span>
               <span class="txt">
-                <span class="t1"><b>{{ title(c) }}</b>@if (c.last) { <span class="when">{{ c.last.at | ago }}</span> }</span>
-                <span class="t2">{{ c.last ? (c.last.mine ? 'You: ' : (c.last.sender ? c.last.sender + ': ' : '')) + preview(c) : sub(c) }}</span>
+                <span class="t1"><b>{{ title(c) }}</b>
+                  @if (c.label.caseStatus !== 'closed' && (c.label.severity === 'critical' || c.label.severity === 'high')) { <span class="sevtag" [class]="'sevtag ' + c.label.severity">{{ sevName[c.label.severity!] }}</span> }
+                  @if (c.last) { <span class="when">{{ c.last.at | ago }}</span> }</span>
+                @if (c.last) { <app-last-preview class="t2" [c]="c" /> } @else { <span class="t2">{{ sub(c) }}</span> }
               </span>
               @if (c.unread) { <span class="badge" [attr.aria-label]="c.unread + ' unread'">{{ c.unread > 99 ? '99+' : c.unread }}</span> }
             </button>
@@ -167,14 +236,21 @@ const ROLE: Record<string, string> = { agent: 'Agent', volunteer: 'Volunteer', c
               @case ('msg') {
                 <div class="msg" [class.mine]="l.m.sender_id === api.me()?.id" [class.sys]="l.m.kind === 'system'">
                   @if (l.m.sender_id !== api.me()?.id && c.kind !== 'direct' && l.m.kind !== 'system') { <span class="who">{{ l.m.sender_name ?? 'Someone' }}</span> }
-                  @if (l.m.media_path) { <app-media-thumb [items]="media()" [index]="mediaIndex(l.m.id)" [size]="220" [height]="165" /> }
+                  @if (l.m.media_path && l.m.kind === 'voice') {
+                    <!-- a voice note plays right here, like a chat app -->
+                    <button type="button" class="vnote r-focus" (click)="playNote(l.m.id)" [attr.aria-label]="(playingNote() === l.m.id ? 'Pause' : 'Play') + ' voice note'">
+                      <mat-icon>{{ playingNote() === l.m.id ? 'pause_circle' : (loadingNote() === l.m.id ? 'hourglass_top' : 'play_circle') }}</mat-icon>
+                      <span class="vbar" aria-hidden="true"><span [style.width.%]="playingNote() === l.m.id ? noteProgress() : 0"></span></span>
+                      <span class="vtime">{{ noteTime(l.m.id) }}</span>
+                    </button>
+                  } @else if (l.m.media_path) { <app-media-thumb [items]="media()" [index]="mediaIndex(l.m.id)" [size]="220" [height]="165" /> }
                   @if (l.m.body) { <span class="body">{{ l.m.body }}</span> }
                   <span class="at">{{ time(l.at) }}</span>
                 </div>
               }
               @case ('call') {
                 <div class="event" [class.bad]="missed(l.c)">
-                  <mat-icon aria-hidden="true">{{ callIcon(l.c) }}</mat-icon>
+                  <app-call-glyph [way]="callDir(l.c)" [missed]="missed(l.c)" [size]="18" [label]="callWord(l.c)" />
                   <span><b>{{ pcallTitle(l.c) }}</b> · {{ pcallLine(l.c) }}</span>
                   <span class="at">{{ time(l.at) }}</span>
                   @if (l.c.case_id) { <a [routerLink]="['/room/case', l.c.case_id]">case</a> }
@@ -192,12 +268,22 @@ const ROLE: Record<string, string> = { agent: 'Agent', volunteer: 'Volunteer', c
             }
           } @empty { <p class="empty center">No messages or calls yet. Say hello.</p> }
         </div>
+        @if (recording()) {
+          <!-- Recording a voice note: stop sends it, the bin throws it away -->
+          <div class="send recbar">
+            <button mat-icon-button type="button" (click)="cancelNote()" matTooltip="Delete" aria-label="Delete the recording"><mat-icon>delete</mat-icon></button>
+            <span class="rdot" aria-hidden="true"></span><span class="rtime">{{ recClock() }}</span><span class="muted grow">Recording… up to 2 minutes</span>
+            <button mat-flat-button type="button" (click)="sendNote()"><mat-icon>send</mat-icon> Send</button>
+          </div>
+        } @else {
         <form class="send" (submit)="$event.preventDefault(); send()">
           <input #file type="file" accept="image/*" hidden (change)="attach($event)" />
           <button mat-icon-button type="button" (click)="file.click()" matTooltip="Send a photo" aria-label="Send a photo" [disabled]="sending()"><mat-icon>add_photo_alternate</mat-icon></button>
           <textarea [(ngModel)]="draft" name="draft" rows="1" placeholder="Write a message" aria-label="Message" (keydown.enter)="enter($any($event))"></textarea>
-          <button mat-flat-button type="submit" [disabled]="!draft.trim() || sending()">Send</button>
+          @if (draft.trim()) { <button mat-flat-button type="submit" [disabled]="sending()">Send</button> }
+          @else { <button mat-flat-button type="button" class="micbtn" (click)="startNote()" [disabled]="sending()" matTooltip="Record a voice note" aria-label="Record a voice note"><mat-icon>mic</mat-icon></button> }
         </form>
+        }
       } @else {
         <div class="none"><mat-icon aria-hidden="true">forum</mat-icon>
           @if (inbox.requests().length) { <p>{{ inbox.requests().length }} {{ inbox.requests().length === 1 ? 'person is' : 'people are' }} waiting for a call. Pick one on the left.</p> }
@@ -221,7 +307,7 @@ const ROLE: Record<string, string> = { agent: 'Agent', volunteer: 'Volunteer', c
     .search:focus-within { outline: 2px solid var(--r-accent); outline-offset: 1px; }
     .search input { flex: 1; border: 0; background: none; padding: 9px 0; font: inherit; font-size: 14px; outline: none; color: var(--r-ink); }
     .search.big { margin: 0 18px; }
-    .tabs { display: grid; grid-template-columns: repeat(3, 1fr); border-bottom: 1px solid var(--r-line); }
+    .tabs { display: grid; grid-template-columns: repeat(4, 1fr); border-bottom: 1px solid var(--r-line); }
     .tab { position: relative; display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 10px 4px 9px; border: 0; background: none; font: inherit; font-size: 12.5px; font-weight: 600; color: var(--r-muted); cursor: pointer; border-bottom: 2px solid transparent; margin-bottom: -1px; }
     .tab mat-icon { font-size: 20px; width: 20px; height: 20px; }
     .tab:hover { color: var(--r-ink); background: var(--r-ground); }
@@ -239,6 +325,18 @@ const ROLE: Record<string, string> = { agent: 'Agent', volunteer: 'Volunteer', c
     .hotnote { color: #b42318; text-transform: none; letter-spacing: 0; }
     .reqline { color: #b42318; font-weight: 600; }
     .rows { overflow-y: auto; flex: 1; }
+    .sectlink { margin-left: auto; border: 0; background: none; padding: 0; font: inherit; font-size: 11.5px; font-weight: 700; color: #0f5e8c; cursor: pointer; text-transform: none; letter-spacing: 0; }
+    .gbar { display: flex; flex-direction: column; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--r-line-soft); background: #fafbfc; }
+    .seg, .lvls { display: flex; gap: 6px; flex-wrap: wrap; }
+    .seg button, .lvls button { border: 1px solid var(--r-line); background: #fff; border-radius: 999px; padding: 4px 12px; font: inherit; font-size: 13px; cursor: pointer; color: var(--r-ink); }
+    .seg button.on, .lvls button.on { background: var(--r-ink); color: #fff; border-color: var(--r-ink); }
+    .lvls button { padding: 2px 10px; font-size: 12.5px; }
+    .tpath { display: flex; align-items: center; flex-wrap: wrap; gap: 2px; padding: 8px 14px; font-size: 13.5px; border-bottom: 1px solid var(--r-line-soft); }
+    .tpath .crumb { border: 0; background: none; padding: 2px 4px; font: inherit; color: #0f5e8c; cursor: pointer; border-radius: 6px; } .tpath .crumb:hover { background: #eaf2f8; }
+    .tpath .sep { font-size: 16px; width: 16px; height: 16px; color: var(--r-muted); }
+    .av.grp { background: #e6f2ef; color: var(--r-accent-strong); }
+    .pinbtn, .inbtn { position: relative; z-index: 1; flex: none; border: 0; background: none; padding: 4px; border-radius: 8px; color: var(--r-muted); cursor: pointer; display: grid; place-items: center; }
+    .pinbtn mat-icon, .inbtn mat-icon { font-size: 20px; width: 20px; height: 20px; } .pinbtn.on { color: #c58a00; } .pinbtn:hover, .inbtn:hover { background: #eef1f5; }
     .sect { display: flex; align-items: center; gap: 6px; padding: 10px 14px 6px; font-size: 11.5px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--r-muted); background: #fafbfc; border-bottom: 1px solid var(--r-line-soft); }
     .sect mat-icon { font-size: 16px; width: 16px; height: 16px; color: #b42318; }
     .conv { position: relative; box-sizing: border-box; width: 100%; display: flex; align-items: center; gap: 11px; padding: 11px 14px; border: 0; border-bottom: 1px solid var(--r-line-soft); background: none; text-align: left; font: inherit; cursor: pointer; color: var(--r-ink); }
@@ -252,6 +350,16 @@ const ROLE: Record<string, string> = { agent: 'Agent', volunteer: 'Volunteer', c
     .av mat-icon { font-size: 20px; width: 20px; height: 20px; }
     .av.direct { background: #e3ecf7; color: #1f4e8c; } .av.case { background: #fdeee4; color: #b4541a; } .av.ward, .av.lga, .av.state { background: #e6f4f2; color: var(--r-accent); }
     .av.req, .av.missed { background: #fdecea; color: #b42318; }
+    .av.person { border-radius: 50%; background: #e3ecf7; color: #1f4e8c; font-weight: 800; font-size: 13px; }
+    .av.case.sev-critical { background: var(--r-urgent); color: #fff; } .av.case.sev-high { background: #ea580c; color: #fff; }
+    .av.case.sev-medium { background: #fdf0c8; color: #8a5a00; } .av.case.sev-low { background: #e3f1e6; color: #2f6b3a; }
+    .av.case.closed { background: transparent; color: #94a3b8; box-shadow: inset 0 0 0 1.5px #d5dbe1; }
+    .sevtag { margin-left: 6px; font-size: 10.5px; font-weight: 800; letter-spacing: .03em; text-transform: uppercase; padding: 1px 6px; border-radius: 5px; }
+    .sevtag.critical { background: var(--r-urgent); color: #fff; } .sevtag.high { background: #fde3d3; color: #9a3412; }
+    .calline { display: flex; align-items: center; gap: 3px; }
+    mat-icon.dir { font-size: 16px; width: 16px; height: 16px; flex: none; color: #16a34a; } mat-icon.dir.miss { color: #dc2626; }
+    mat-icon.route { flex: none; font-size: 20px; width: 20px; height: 20px; color: var(--r-muted); align-self: center; }
+    b.bad { color: #b42318; }
     .txt { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
     .t1 { display: flex; justify-content: space-between; gap: 8px; } .t1 b { font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .when { font-size: 11.5px; color: var(--r-muted); flex: none; }
@@ -277,6 +385,13 @@ const ROLE: Record<string, string> = { agent: 'Agent', volunteer: 'Volunteer', c
     .event mat-icon { font-size: 17px; width: 17px; height: 17px; color: var(--r-accent); flex: none; }
     .event.bad mat-icon { color: #b42318; } .event.req mat-icon { color: #b54708; }
     .send { display: flex; align-items: flex-end; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--r-line); }
+    .recbar { align-items: center; background: #fff7f7; } .rdot { width: 10px; height: 10px; border-radius: 50%; background: var(--r-urgent); animation: rp 1s infinite; }
+    @keyframes rp { 50% { opacity: .2; } } .rtime { font-weight: 800; font-variant-numeric: tabular-nums; } .grow { flex: 1; } .muted { color: var(--r-muted); }
+    .micbtn { min-width: 44px; padding: 0 10px; } .micbtn mat-icon { margin: 0; }
+    .vnote { display: flex; align-items: center; gap: 8px; width: 230px; max-width: 100%; border: 0; background: none; padding: 2px 0; font: inherit; cursor: pointer; color: inherit; }
+    .vnote mat-icon { font-size: 34px; width: 34px; height: 34px; color: var(--r-accent); flex: none; }
+    .vbar { flex: 1; height: 4px; border-radius: 2px; background: rgba(15, 23, 42, .15); overflow: hidden; } .vbar span { display: block; height: 100%; background: var(--r-accent); }
+    .vtime { font-size: 12px; color: var(--r-muted); font-variant-numeric: tabular-nums; min-width: 34px; text-align: right; }
     .send textarea { flex: 1; resize: none; max-height: 120px; border: 1px solid var(--r-line); border-radius: 10px; padding: 9px 12px; font: inherit; font-size: 14px; }
     .send textarea:focus { outline: 2px solid var(--r-accent); outline-offset: 1px; }
     .none { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; color: var(--r-muted); text-align: center; padding: 24px; }
@@ -298,7 +413,8 @@ export class MessagesPage implements OnDestroy {
   f = input<string | undefined>(undefined);
 
   readonly filters: { k: Filter; label: string; icon: string }[] = [
-    { k: 'chats', label: 'Chats', icon: 'chat' }, { k: 'case', label: 'Cases', icon: 'report' }, { k: 'calls', label: 'Calls', icon: 'call_log' }];
+    { k: 'chats', label: 'Chats', icon: 'chat' }, { k: 'groups', label: 'Groups', icon: 'groups' }, { k: 'case', label: 'Cases', icon: 'report' },
+    { k: 'calls', label: 'Calls', icon: 'call_log' }];
   /** The tab, remembered on this computer */
   filter = signal<Filter>(readTab() ?? 'chats');
   q = signal('');
@@ -321,7 +437,8 @@ export class MessagesPage implements OnDestroy {
   private tick = signal(Date.now());
   private clock = setInterval(() => this.tick.set(Date.now()), 30_000);
 
-  current = computed(() => this.inbox.list().find((c) => c.id === this.openId()) ?? null);
+  /** The open conversation: from the inbox, or a group opened from the Groups tab (it may not be among the recent ones) */
+  current = computed(() => this.inbox.list().find((c) => c.id === this.openId()) ?? this.groupSeen().get(this.openId() ?? '') ?? null);
   personId = computed(() => this.person()?.id ?? null);
   /** The open person's request that still needs a call (from the live list) */
   openRequest = computed<CallRequest | null>(() => {
@@ -352,7 +469,7 @@ export class MessagesPage implements OnDestroy {
   });
   waitingCount = computed(() => this.inbox.requests().length);
   cases = computed(() => this.inbox.list().filter((c) => c.kind === 'case' && this.match(`${convTitle(c)} ${convSub(c)} ${c.last?.body ?? ''}`)));
-  searchHint = computed(() => ({ chats: 'Search people and teams', case: 'Search case chats', calls: 'Search calls' })[this.filter()]);
+  searchHint = computed(() => ({ chats: 'Search people and pinned groups', groups: 'Search a ward, LGA or state', case: 'Search case chats', calls: 'Search calls' })[this.filter()]);
   callsShown = computed(() => this.inbox.callLog().filter((c) => this.match(`${this.otherName(c)} ${c.reason ?? ''}`)));
   media = computed<(MediaItem & { id: string })[]>(() => this.msgs().filter((m) => m.media_path).map((m) => ({
     id: m.id, ref: { kind: 'message', id: m.id }, type: mediaType(m.kind === 'photo' ? m.media_path : m.kind),
@@ -372,14 +489,25 @@ export class MessagesPage implements OnDestroy {
     effect(() => {
       const f = this.f();
       if (f === 'requests' || f === 'chats') this.filter.set('chats');
-      else if (f === 'calls' || f === 'case') this.filter.set(f);
+      else if (f === 'calls' || f === 'case' || f === 'groups') this.filter.set(f);
     });
+    // Groups: pinned ones for Chats now; the Groups tab when shown, and again as you search (a moment after typing)
+    void this.loadPinned();
+    if (this.filter() === 'groups') void this.loadGroups(); else void this.loadGroups().catch(() => undefined);
+    let typing: ReturnType<typeof setTimeout> | null = null;
+    effect(() => { this.q(); if (this.filter() !== 'groups') return; if (typing) clearTimeout(typing); typing = setTimeout(() => void this.loadGroups(), 300); });
     this.stopLive = this.api.onChange((ch: any) => {
       if (ch.t === 'messages' && ch.channel_id && ch.channel_id === this.openId()) void this.loadMsgs();
       if ((ch.t === 'calls' || ch.t === 'callback_requests') && this.personId()) this.soonReload();
+      // a new group message: the busy list, the tree's counts and the pinned ones (a moment later, once for many)
+      if (ch.t === 'messages') this.groupsSoon ??= setTimeout(() => { this.groupsSoon = null; void this.loadPinned(); if (this.filter() === 'groups') void this.loadGroups(); }, 1500);
     }, ['messages', 'calls', 'callback_requests']);
   }
-  ngOnDestroy() { this.stopFollow?.(); this.stopLive(); clearInterval(this.clock); }
+  private groupsSoon: ReturnType<typeof setTimeout> | null = null;
+  ngOnDestroy() {
+    this.stopFollow?.(); this.stopLive(); clearInterval(this.clock); if (this.groupsSoon) clearTimeout(this.groupsSoon);
+    this.cancelNote(); this.noteAudio?.pause(); this.noteUrls.forEach((u) => URL.revokeObjectURL(u));
+  }
   private soonReload() { this.reloadTimer ??= setTimeout(() => { this.reloadTimer = null; void this.loadMsgs(); }, 1000); }
 
   // ---- words -------------------------------------------------------------------------------------------
@@ -389,8 +517,64 @@ export class MessagesPage implements OnDestroy {
   /** Chats: people waiting for a call plus unread people and team messages; Cases: unread case messages */
   countOf(f: Filter) {
     if (f === 'calls') return 0;
-    const kinds = f === 'chats' ? ['direct', 'ward', 'lga', 'state'] : ['case'];
-    return this.inbox.list().filter((c) => kinds.includes(c.kind)).reduce((n, c) => n + c.unread, 0) + (f === 'chats' ? this.inbox.requests().length : 0);
+    // Chats: people (and pinned groups); Groups: every group with unread messages (the busy ones)
+    if (f === 'groups') return this.groupUnread();
+    if (f === 'chats') return this.inbox.list().filter((c) => c.kind === 'direct').reduce((n, c) => n + c.unread, 0)
+      + this.pinned().reduce((n, c) => n + c.unread, 0) + this.inbox.requests().length;
+    return this.inbox.list().filter((c) => c.kind === 'case').reduce((n, c) => n + c.unread, 0);
+  }
+
+  // ---- Groups ---------------------------------------------------------------------------------------------
+  readonly levels = [{ k: '', label: 'All' }, { k: 'state', label: 'State' }, { k: 'lga', label: 'LGA' }, { k: 'ward', label: 'Ward' }];
+  readonly levelName: Record<string, string> = { state: 'State', lga: 'LGA', ward: 'Ward' };
+  groupView = signal<'active' | 'area'>('active');
+  groupLevel = signal('');
+  groupRows = signal<GroupRow[]>([]);
+  groupsLoaded = signal(false);
+  pinned = signal<GroupRow[]>([]);
+  treePath = signal<{ code: string; name: string }[]>([{ code: 'NG', name: 'All states' }]);
+  tree = signal<AreaNode[]>([]);
+  /** Unread in busy groups (the Groups tab's count) */
+  groupUnread = signal(0);
+  /** Every group row seen in this tab, by id (to open one that isn't among the recent conversations) */
+  groupSeen = signal(new Map<string, GroupRow>());
+  pinnedShown = computed(() => this.pinned().filter((c) => this.match(`${convTitle(c)} ${convSub(c)}`)));
+  private remember(rows: GroupRow[]) {
+    if (!rows.length) return;
+    this.groupSeen.update((m) => { const n = new Map(m); rows.forEach((r) => n.set(r.id, r)); return n; });
+  }
+  async loadGroups() {
+    if (this.groupView() === 'area') { await this.loadTree(); return; }
+    const want = JSON.stringify([this.groupLevel(), this.q()]);
+    const rows = await this.api.get<GroupRow[]>('/channels/groups', { view: 'active', level: this.groupLevel() || undefined, q: this.q().trim() || undefined }).catch(() => null);
+    if (!rows || want !== JSON.stringify([this.groupLevel(), this.q()])) return;
+    this.groupRows.set(rows); this.remember(rows); this.groupsLoaded.set(true);
+    if (!this.groupLevel() && !this.q().trim()) this.groupUnread.set(rows.reduce((n, r) => n + r.unread, 0));
+  }
+  async loadPinned() {
+    const rows = await this.api.get<GroupRow[]>('/channels/groups', { view: 'pinned' }).catch(() => null);
+    if (rows) { this.pinned.set(rows); this.remember(rows); }
+  }
+  async loadTree() {
+    const parent = this.treePath().at(-1)!.code;
+    const nodes = await this.api.get<AreaNode[]>('/channels/groups', { view: 'area', parent }).catch(() => null);
+    if (!nodes || parent !== this.treePath().at(-1)!.code) return;
+    this.tree.set(nodes); this.remember(nodes.filter((n) => n.channel).map((n) => n.channel!)); this.groupsLoaded.set(true);
+  }
+  setGroupView(v: 'active' | 'area') { this.groupView.set(v); this.groupsLoaded.set(false); void this.loadGroups(); }
+  setGroupLevel(l: string) { this.groupLevel.set(l); void this.loadGroups(); }
+  treeGo(n: AreaNode) { if (!n.can_open_inside) return; this.treePath.update((p) => [...p, { code: n.code, name: n.name }]); this.tree.set([]); this.groupsLoaded.set(false); void this.loadTree(); }
+  treeUp(i: number) { this.treePath.update((p) => p.slice(0, i + 1)); this.tree.set([]); this.groupsLoaded.set(false); void this.loadTree(); }
+  openGroup(c: GroupRow) { this.remember([c]); void this.open(c.id); }
+  async togglePin(id: string, on: boolean) {
+    try {
+      if (on) await this.api.delete(`/channels/${id}/pin`); else await this.api.post(`/channels/${id}/pin`);
+      const flip = <T extends { pinned: boolean }>(r: T): T => ({ ...r, pinned: !on });
+      this.groupRows.update((xs) => xs.map((x) => (x.id === id ? flip(x) : x)));
+      this.tree.update((xs) => xs.map((x) => (x.channel_id === id ? flip(x) : x)));
+      await this.loadPinned();
+      this.ui.toast(on ? 'Unpinned: no longer on top of Chats' : 'Pinned: on top of Chats');
+    } catch (e) { this.ui.error(e); }
   }
   teamName(c: Conversation) { return c.label.place ?? c.area_code ?? 'Team'; }
   teamLevel(c: Conversation) { return ({ ward: 'Ward', lga: 'LGA', state: 'State' } as Record<string, string>)[c.kind] ?? ''; }
@@ -419,10 +603,24 @@ export class MessagesPage implements OnDestroy {
     if (c.callee_id === me) return c.caller_name ?? 'Unknown';
     return `${c.caller_name ?? '?'} → ${c.callee_name ?? '?'}`;
   }
-  callIcon(c: { status: string; caller_id: string | null }) {
-    if (this.missed(c)) return 'phone_missed';
-    return c.caller_id === this.api.me()?.id ? 'call_made' : 'call_received';
+  /** Which way a call went, from my side (calls between two others read from the caller's side) */
+  callDir(c: { caller_id: string | null; callee_id?: string | null }): 'out' | 'in' {
+    const me = this.api.me()?.id;
+    return c.callee_id === me && c.caller_id !== me ? 'in' : 'out';
   }
+  /** As in WhatsApp: ↗ out, ↙ in; red when nobody answered */
+  callIcon(c: { status: string; caller_id: string | null; callee_id?: string | null }) {
+    const out = this.callDir(c) === 'out';
+    return this.missed(c) ? (out ? 'call_missed_outgoing' : 'call_missed') : (out ? 'call_made' : 'call_received');
+  }
+  callWord(c: { status: string; caller_id: string | null; callee_id?: string | null }) {
+    const out = this.callDir(c) === 'out';
+    return this.missed(c) ? (out ? 'Outgoing, not answered' : 'Missed call') : (out ? 'Outgoing call' : 'Incoming call');
+  }
+  routeIcon(route: string) { return route === 'inapp' || route === 'webrtc_pstn' ? 'wifi_calling_3' : 'call'; }
+  routeName(route: string) { return route === 'inapp' ? 'Call in the app' : route === 'webrtc_pstn' ? 'Internet call to a phone' : route === 'bridged' ? 'Rumfa phone call' : 'Phone call'; }
+  initials(name: string) { return name.replace(/[^\p{L}\s]/gu, ' ').split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]).join('').toUpperCase() || '?'; }
+  readonly caseIcon = caseIcon; readonly caseTone = caseTone; readonly sevName = SEVERITY_NAME;
   callLine(c: CallLog) { return [this.outcome(c), this.via(c.route), c.reason].filter(Boolean).join(' · '); }
   // calls inside a person's timeline
   pcallTitle(c: PCall) {
@@ -449,6 +647,7 @@ export class MessagesPage implements OnDestroy {
   // ---- navigation --------------------------------------------------------------------------------------
   setFilter(f: Filter) {
     this.filter.set(f);
+    if (f === 'groups') void this.loadGroups();
     try { localStorage.setItem('rumfa.messages.tab', f); } catch { /* private mode */ }
     void this.router.navigate([], { queryParams: { f: null }, queryParamsHandling: 'merge', replaceUrl: true });
   }
@@ -521,12 +720,12 @@ export class MessagesPage implements OnDestroy {
 
   // ---- sending -----------------------------------------------------------------------------------------
   enter(e: KeyboardEvent) { if (e.shiftKey) return; e.preventDefault(); void this.send(); }
-  async send(mediaPath?: string) {
+  async send(mediaPath?: string, kind: 'photo' | 'voice' = 'photo') {
     const id = this.openId(), body = this.draft.trim();
     if (!id || (!body && !mediaPath)) return;
     this.sending.set(true);
     try {
-      await this.api.post(`/channels/${id}/messages`, { body: mediaPath ? undefined : body, mediaPath, kind: mediaPath ? 'photo' : 'text', clientId: crypto.randomUUID() });
+      await this.api.post(`/channels/${id}/messages`, { body: mediaPath ? undefined : body, mediaPath, kind: mediaPath ? kind : 'text', clientId: crypto.randomUUID() });
       if (!mediaPath) this.draft = '';
       await this.loadMsgs(); this.inbox.soon();
     } catch (e) { this.ui.error(e); } finally { this.sending.set(false); }
@@ -540,6 +739,68 @@ export class MessagesPage implements OnDestroy {
     this.sending.set(true);
     try { const path = await this.api.upload('chat', f, ext); this.sending.set(false); await this.send(path); }
     catch (e) { this.sending.set(false); this.ui.error(e); }
+  }
+
+  // ---- voice notes -----------------------------------------------------------------------------------------
+  /** Recording one now: a clear WAV that every phone and browser plays */
+  recording = signal(false);
+  private rec: WavRecorder | null = null;
+  private recTimer: ReturnType<typeof setInterval> | null = null;
+  private recSecs = signal(0);
+  recClock = computed(() => `${Math.floor(this.recSecs() / 60)}:${String(this.recSecs() % 60).padStart(2, '0')}`);
+  async startNote() {
+    this.rec = new WavRecorder(16000);
+    try { await this.rec.start(); } catch (e) { this.ui.error(e); this.rec = null; return; }
+    this.recording.set(true); this.recSecs.set(0);
+    this.recTimer = setInterval(() => { const s = Math.floor(this.rec?.seconds ?? 0); this.recSecs.set(s); if (s >= 120) void this.sendNote(); }, 250);
+  }
+  private stopTimer() { if (this.recTimer) clearInterval(this.recTimer); this.recTimer = null; }
+  cancelNote() { this.stopTimer(); this.rec?.cancel(); this.rec = null; this.recording.set(false); }
+  async sendNote() {
+    if (!this.rec || !this.recording()) return;
+    this.stopTimer(); this.recording.set(false);
+    const r = await this.rec.stop(); this.rec = null;
+    if (r.seconds < 1) { this.ui.toast('Too short: hold on and speak, then press Send'); return; }
+    this.sending.set(true);
+    try { const path = await this.api.upload('chat', r.blob, 'wav'); this.sending.set(false); await this.send(path, 'voice'); }
+    catch (e) { this.sending.set(false); this.ui.error(e); }
+  }
+  /** Playing one in a bubble (one at a time); the recording is downloaded once */
+  playingNote = signal<string | null>(null);
+  loadingNote = signal<string | null>(null);
+  noteProgress = signal(0);
+  private noteLen = signal(new Map<string, number>());
+  private noteAudio: HTMLAudioElement | null = null;
+  private noteUrls = new Map<string, string>();
+  noteTime(id: string) {
+    const len = this.noteLen().get(id);
+    const t = this.playingNote() === id && this.noteAudio ? this.noteAudio.currentTime : len;
+    if (t == null || !Number.isFinite(t)) return 'Voice note';
+    const s = Math.round(t); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+  }
+  async playNote(id: string) {
+    if (this.playingNote() === id) { this.noteAudio?.pause(); this.playingNote.set(null); return; }
+    this.noteAudio?.pause(); this.playingNote.set(null);
+    this.loadingNote.set(id);
+    try {
+      let src = this.noteUrls.get(id);
+      if (!src) {
+        const { url } = await this.api.post<{ url: string }>('/media/view-url', { kind: 'message', id });
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(res.status === 404 || res.status === 400 ? 'This voice note is not there any more.' : `Could not load the voice note (error ${res.status}).`);
+        const blob = await res.blob();
+        src = URL.createObjectURL(blob.type && blob.type !== 'application/octet-stream' ? blob : new Blob([blob], { type: 'audio/wav' }));
+        this.noteUrls.set(id, src);
+      }
+      const a = new Audio(src);
+      this.noteAudio = a;
+      a.onloadedmetadata = () => this.noteLen.update((m) => new Map(m).set(id, a.duration));
+      a.ontimeupdate = () => { this.noteProgress.set(a.duration ? (a.currentTime / a.duration) * 100 : 0); this.noteLen.update((m) => new Map(m)); };
+      a.onended = () => { this.playingNote.set(null); this.noteProgress.set(0); };
+      await a.play();
+      this.playingNote.set(id);
+    } catch (e) { this.ui.error(e); }
+    finally { this.loadingNote.set(null); }
   }
 
   startNew() { this.picking.set(true); this.pq = ''; this.found.set([]); }

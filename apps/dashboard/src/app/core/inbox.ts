@@ -3,12 +3,12 @@ import { Api } from './api';
 
 export interface ChannelLabel {
   place?: string; parents?: string[]; code?: string | null; person?: string; role?: string;
-  category?: string; categoryCode?: string; caseStatus?: 'open' | 'closed'; unit?: string | null;
+  category?: string; categoryCode?: string; caseStatus?: 'open' | 'closed'; unit?: string | null; severity?: string;
 }
 export interface Conversation {
   id: string; kind: 'direct' | 'case' | 'ward' | 'lga' | 'state'; case_id: string | null; area_code: string | null;
   member_a: string | null; member_b: string | null; last_at: string | null; created_at: string;
-  label: ChannelLabel; last: { body: string | null; kind: string; sender: string | null; mine: boolean; at: string } | null; unread: number;
+  label: ChannelLabel; last: { body: string | null; kind: string; sender: string | null; mine: boolean; at: string; call?: { dir: 'out' | 'in'; missed: boolean } } | null; unread: number;
 }
 
 /** Someone in the field who asked to be called ("Ask my coordinator to call me") */

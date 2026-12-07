@@ -12,10 +12,12 @@ export interface ChannelLabel {
   place?: string; parents?: string[]; code?: string | null;
   person?: string; role?: string;
   category?: string; categoryCode?: string; caseStatus?: 'open' | 'closed'; unit?: string | null;
+  /** a case's severity (critical, high, medium, low): its colour in lists */
+  severity?: string;
 }
 export interface ChannelSummary {
   label: ChannelLabel;
-  last: { body: string | null; kind: string; sender: string | null; mine: boolean; at: string } | null;
+  last: { body: string | null; kind: string; sender: string | null; mine: boolean; at: string; call?: { dir: 'out' | 'in'; missed: boolean } } | null;
   unread: number;
 }
 
@@ -30,7 +32,7 @@ export async function describeChannels(db: Db, me: string, ids: string[]): Promi
             s.name as state, l.name as lga, w.name as ward,
             ps.name as p_state, pl.name as p_lga,
             other.full_name as person, other.role as person_role,
-            ic.label as category, k.category as case_category, k.status as case_status, k.pu_code as case_pu, pu.name as unit,
+            ic.label as category, k.category as case_category, k.status as case_status, k.severity as case_severity, k.pu_code as case_pu, pu.name as unit,
             lm.body, lm.kind as last_kind, lm.sender_id, sv.full_name as sender, lm.created_at as last_at,
             lc.started_at as call_at, lc.status as call_status, lc.duration_s as call_s, lc.caller_id as call_by,
             (select count(*)::int from (select 1 from public.messages m
@@ -63,7 +65,7 @@ export async function describeChannels(db: Db, me: string, ids: string[]): Promi
     if (r.kind === 'direct') label = { person: r.person ?? 'Someone', role: r.person_role ?? undefined };
     else if (r.kind === 'case') {
       label = { category: r.category ?? 'Problem', categoryCode: r.case_category ?? undefined, caseStatus: ['resolved', 'closed', 'merged'].includes(r.case_status) ? 'closed' : 'open',
-        unit: r.unit ? placeName(r.unit) : null, code: r.case_pu ?? null };
+        unit: r.unit ? placeName(r.unit) : null, code: r.case_pu ?? null, severity: r.case_severity ?? undefined };
     } else {
       const place = placeName(r.ward ?? r.lga ?? r.state) || r.area_code;
       const parents = r.kind === 'ward' ? [r.p_lga && `${placeName(r.p_lga)} LGA`, r.p_state && placeName(r.p_state)]
@@ -73,7 +75,9 @@ export async function describeChannels(db: Db, me: string, ids: string[]): Promi
     out.set(r.id, {
       label,
       last: r.call_at && (!r.last_at || new Date(r.call_at) > new Date(r.last_at))
-        ? { body: callLine(r.call_by === me, r.call_status, r.call_s), kind: 'call', sender: null, mine: false, at: r.call_at }
+        ? { body: callLine(r.call_by === me, r.call_status, r.call_s), kind: 'call', sender: null, mine: false, at: r.call_at,
+            // which way and whether anyone answered (the room draws it as an icon; the app keeps the 📞 text)
+            call: { dir: r.call_by === me ? 'out' : 'in', missed: !['completed', 'answered', 'initiated', 'ringing'].includes(r.call_status) } }
         : r.last_at ? { body: r.body, kind: r.last_kind, sender: r.sender ?? null, mine: r.sender_id === me, at: r.last_at } : null,
       unread: r.unread,
     });

@@ -458,6 +458,36 @@ describe('API endpoints and webhooks (e2e)', () => {
     expect(other.text).toContain('<Say>');
   });
 
+  it('groups for the room: busy ones first, the area tree with unread rolled up, pinned ones on top of Chats', async () => {
+    // An agent writes in the ward group 19-28-02 (and the LGA team exists too)
+    const ward = (await http.get(api('/channels/area')).set(as(WARD)).expect(200)).body.find((c: any) => c.kind === 'ward');
+    await http.get(api('/channels/area')).set(as(LGA)).expect(200);
+    await http.post(api(`/channels/${ward.id}/messages`)).set(as(AGENT4)).send({ body: 'Forms are short at PU 004', clientId: uuid() }).expect(201);
+    // Active: the ward group, with its unread count; the level chip narrows it
+    const active = (await http.get(api('/channels/groups')).set(as(SUP)).expect(200)).body;
+    expect(active.find((g: any) => g.id === ward.id)).toMatchObject({ kind: 'ward', pinned: false });
+    expect(active.find((g: any) => g.id === ward.id).unread).toBeGreaterThan(0);
+    expect((await http.get(api('/channels/groups')).query({ level: 'state' }).set(as(SUP)).expect(200)).body.some((g: any) => g.id === ward.id)).toBe(false);
+    // Search by code
+    expect((await http.get(api('/channels/groups')).query({ q: '19-28-02' }).set(as(SUP)).expect(200)).body.some((g: any) => g.id === ward.id)).toBe(true);
+    // The tree: Kano → its LGA → the ward, the unread count following the way down
+    const states = (await http.get(api('/channels/groups')).query({ view: 'area', parent: 'NG' }).set(as(SUP)).expect(200)).body;
+    const kano = states.find((x: any) => x.code === '19');
+    expect(kano).toMatchObject({ level: 'state', can_open_inside: true });
+    expect(kano.unread).toBeGreaterThan(0);
+    const lgas = (await http.get(api('/channels/groups')).query({ view: 'area', parent: '19' }).set(as(SUP)).expect(200)).body;
+    expect(lgas.find((x: any) => x.code === '19-28')).toMatchObject({ level: 'lga' });
+    const wards = (await http.get(api('/channels/groups')).query({ view: 'area', parent: '19-28' }).set(as(SUP)).expect(200)).body;
+    expect(wards.find((x: any) => x.code === '19-28-02')).toMatchObject({ level: 'ward', channel_id: ward.id, can_open_inside: false });
+    await http.get(api('/channels/groups')).query({ view: 'area', parent: '19-28-02' }).set(as(SUP)).expect(400);
+    // Pinned: on top of Chats
+    await http.post(api(`/channels/${ward.id}/pin`)).set(as(SUP)).expect(204);
+    expect((await http.get(api('/channels/groups')).query({ view: 'pinned' }).set(as(SUP)).expect(200)).body.map((g: any) => g.id)).toEqual([ward.id]);
+    await http.delete(api(`/channels/${ward.id}/pin`)).set(as(SUP)).expect(204);
+    expect((await http.get(api('/channels/groups')).query({ view: 'pinned' }).set(as(SUP)).expect(200)).body).toEqual([]);
+    await ds.query(`delete from public.outbox where template in ('new_message', 'new_message_sms')`);
+  });
+
   it('messages on the case channel', async () => {
     const d = await http.get(api(`/cases/${caseId}`)).set(as(SUP)).expect(200);
     const ch = d.body.channelId;
@@ -1309,6 +1339,32 @@ describe('API endpoints and webhooks (e2e)', () => {
     await ds.query(`delete from public.announcements where id = $1`, [sent.id]);
   });
 
+  it('one Announce for text and voice: agents only, a picked list, phone calls optional; one list of both', async () => {
+    // Text to agents only, in the ward: no coordinator gets it
+    const t = (await http.post(api('/team/announce')).set(as(SUP)).send({ area: '19-28-02', audience: 'all', roles: ['agent'], text: 'Agents: send turnout' }).expect(200)).body;
+    const got = await ds.query(`select v.role from public.announcement_recipients r join public.volunteers v on v.id = r.volunteer_id where r.announcement_id = $1`, [t.id]);
+    expect(got.length).toBeGreaterThan(0);
+    expect(got.every((x: any) => x.role === 'agent')).toBe(true);
+    // Voice to a picked list (one agent), phone calls off even if voice is set up
+    const up = (await http.post(api('/media/upload-url')).set(as(SUP)).send({ kind: 'announcement', ext: 'wav' }).expect((r) => expect(r.status).toBeLessThan(300))).body;
+    const pre = (await http.post(api('/announcements/voice/preview')).set(as(SUP)).send({ area: '19-28-02', roles: ['agent', 'coordinator', 'volunteer'], ids: [AGENT4] }).expect(200)).body;
+    expect(pre.count).toBe(1);
+    const voice = jest.spyOn(app.get(ProvidersService), 'atVoiceReady').mockReturnValue(true);
+    const v = (await http.post(api('/announcements/voice')).set(as(SUP)).send({ area: '19-28-02', roles: ['agent', 'coordinator', 'volunteer'], ids: [AGENT4],
+      audioPath: up.path, durationS: 5, title: 'Only you', call: false }).expect(200)).body;
+    voice.mockRestore();
+    expect(v).toMatchObject({ people: 1, canCall: false });
+    expect(await ds.query(`select 1 from public.voice_announcement_calls where announcement_id = $1`, [v.id])).toEqual([]);
+    expect((await http.get(api('/announcements/inbox')).set(as(AGENT4)).expect(200)).body.items.some((x: any) => x.body === 'Only you')).toBe(true);
+    expect((await http.get(api('/announcements/inbox')).set(as(AGENT3)).expect(200)).body.items.some((x: any) => x.body === 'Only you')).toBe(false);
+    // One list of both, newest first: the voice message knows its own id (to stop its calls)
+    const list = (await http.get(api('/announcements/sent')).set(as(SUP)).expect(200)).body;
+    expect(list.find((x: any) => x.body === 'Only you')).toMatchObject({ kind: 'voice', voice_id: v.id, sent: 1, seen: 0, copied: false, calls: null });
+    expect(list.find((x: any) => x.id === t.id)).toMatchObject({ kind: 'text', copied: false });
+    await ds.query(`delete from public.outbox where template = 'announcement'`);
+    await ds.query(`delete from public.announcements where id = $1 or body = 'Only you'`, [t.id]);
+  });
+
   it('voice messages: recorded once, every agent chosen gets a call that plays it; missed calls are tried again', async () => {
     const pre = (await http.post(api('/announcements/voice/preview')).set(as(SUP)).send({ area: '19-28-02', roles: ['agent'] }).expect(200)).body;
     expect(pre.count).toBe(2);
@@ -1348,7 +1404,12 @@ describe('API endpoints and webhooks (e2e)', () => {
     await http.post(api(`/webhooks/at/voice?key=${KEY}`)).type('form').send({ sessionId: 'ATVid_ann2', isActive: '0', durationInSeconds: '0', status: 'NotAnswered' }).expect(200);
     const d = (await http.get(api(`/announcements/voice/${sent.id}`)).set(as(SUP)).expect(200)).body;
     expect(Object.fromEntries(d.people.map((p: any) => [p.id, p.status]))).toEqual({ [calls[0].volunteer_id]: 'heard', [calls[1].volunteer_id]: 'no_answer' });
-    expect((await http.get(api('/announcements/voice')).set(as(SUP)).expect(200)).body[0].counts).toEqual({ heard: 1, no_answer: 1 });
+    // The room listens again from its list; an agent can't fetch it by the voice message's own id
+    await http.post(api('/media/view-url')).set(as(SUP)).send({ kind: 'announcement', id: sent.id }).expect((r) => expect(r.status).toBeLessThan(300));
+    await http.post(api('/media/view-url')).set(as(AGENT3)).send({ kind: 'announcement', id: sent.id }).expect(404);
+    const listed = (await http.get(api('/announcements/voice')).set(as(SUP)).expect(200)).body[0];
+    expect(listed.counts).toEqual({ heard: 1, no_answer: 1 });
+    expect(listed).toMatchObject({ in_app: 2, seen: 0 });                    // in both agents' announcements, not opened yet
     // Cancelled: no more tries
     await http.post(api(`/announcements/voice/${sent.id}/cancel`)).set(as(SUP)).expect(200);
     const [after] = await ds.query(`select status from public.voice_announcement_calls where id = $1`, [calls[1].id]);

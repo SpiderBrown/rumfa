@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Get, HttpCode, NotFoundException, Param, ParseUUIDPipe, Post, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, Get, HttpCode, NotFoundException, Param, ParseUUIDPipe, Post, Query, ServiceUnavailableException } from '@nestjs/common';
 import { ApiBearerAuth, ApiProperty, ApiPropertyOptional, ApiTags } from '@nestjs/swagger';
 import { IsIn, IsOptional, IsString, IsUUID, MaxLength } from 'class-validator';
 import { CurrentUser } from '../auth/decorators';
@@ -60,6 +60,93 @@ export class MessagesController {
   @Post('direct')
   async direct(@CurrentUser() u: AuthUser, @Body() d: DirectDto) {
     return { channelId: await this.db.asUser(u, (q) => callFn(q, 'open_direct_channel', { p_other: d.otherId })) };
+  }
+
+  // ---- Groups (the room can open almost every team group: they get a tab of their own) ----------------------------
+  /**
+   * Team groups the caller can open (ward, LGA, state), three ways:
+   *  - view=active: groups with a message in the last two days or unread, unread first then newest (the busy ones)
+   *  - view=area: one level of the area tree under `parent` (NG → states → LGAs → wards), each area with its own group
+   *    (if it has one) and the unread count and latest message of everything inside it, so a room can follow the
+   *    numbers down to where people are talking
+   *  - view=pinned: the groups I pinned (they sit on top of Chats)
+   * level (state | lga | ward) and q (a name or code) narrow active and pinned.
+   */
+  @Get('groups')
+  async groups(@CurrentUser() u: AuthUser, @Query('view') view = 'active', @Query('parent') parentQ?: string,
+               @Query('level') level?: string, @Query('q') qQ?: string) {
+    const lvl = ['state', 'lga', 'ward'].includes(level ?? '') ? level! : null;
+    const q = (qQ ?? '').trim().slice(0, 60) || null;
+    if (view === 'area') return this.groupTree(u, (parentQ ?? 'NG').trim());
+    const rows = await this.db.asUser(u, (qq) => qq(
+      // (row-level security: only groups the caller may open)
+      `with g as (
+         select c.*, (select max(m.created_at) from public.messages m where m.channel_id = c.id) as last_at,
+                coalesce(st.name, l.name, w.name) as area_name
+           from public.channels c
+           left join public.states st on c.kind = 'state' and st.code = c.area_code
+           left join public.lgas l on c.kind = 'lga' and l.code = c.area_code
+           left join public.wards w on c.kind = 'ward' and w.code = c.area_code
+          where c.tenant_id = $1 and c.kind in ('state', 'lga', 'ward') and ($2::text is null or c.kind = $2)
+            and ($3::text is null or coalesce(st.name, l.name, w.name, '') ilike '%' || $3 || '%' or c.area_code like $3 || '%' or c.name ilike '%' || $3 || '%')
+            and ($4 <> 'pinned' or exists (select 1 from public.group_pins p where p.channel_id = c.id and p.volunteer_id = $5)))
+       select g.* from g
+        where $4 = 'pinned' or g.last_at > now() - interval '2 days'
+           or exists (select 1 from public.messages m left join public.channel_reads r on r.channel_id = g.id and r.volunteer_id = $5
+                       where m.channel_id = g.id and m.created_at > coalesce(r.last_read_at, '-infinity') and m.sender_id is distinct from $5)
+        order by g.last_at desc nulls last limit 200`, [u.tid, lvl, q, view === 'pinned' ? 'pinned' : 'active', u.mid]));
+    const out = (await this.withLabels(u, rows)).map((r: any) => ({ ...r, pinned: false }));
+    const pins = new Set((await this.db.system(`select channel_id from public.group_pins where volunteer_id = $1`, [u.mid])).map((p) => p.channel_id));
+    out.forEach((r: any) => { r.pinned = pins.has(r.id); });
+    // unread first, then newest
+    const time = (x: any) => (x.last_at ? new Date(x.last_at).getTime() : 0);
+    return out.sort((a: any, b: any) => (b.unread > 0 ? 1 : 0) - (a.unread > 0 ? 1 : 0) || time(b) - time(a));
+  }
+
+  /** One level of the area tree, with what is going on in each area (its own group and everything inside it) */
+  private async groupTree(u: AuthUser, parent: string) {
+    if (!/^(NG|\d{2}(-\d{2}){0,1})$/.test(parent)) throw new BadRequestException('Choose a state or LGA');
+    const len = parent === 'NG' ? 2 : parent.length === 2 ? 5 : 8;
+    const kind = len === 2 ? 'state' : len === 5 ? 'lga' : 'ward';
+    const rows = await this.db.asUser(u, (qq) => qq(
+      `with g as (
+         select c.id, c.kind, c.area_code,
+                (select max(m.created_at) from public.messages m where m.channel_id = c.id) as last_at,
+                (select count(*)::int from (select 1 from public.messages m left join public.channel_reads r on r.channel_id = c.id and r.volunteer_id = $4
+                   where m.channel_id = c.id and m.created_at > coalesce(r.last_read_at, '-infinity') and m.sender_id is distinct from $4 limit 100) x) as unread
+           from public.channels c
+          where c.tenant_id = $1 and c.kind in ('state', 'lga', 'ward') and ($2 = 'NG' or c.area_code like $2 || '-%')
+            and length(c.area_code) >= $3)
+       select left(g.area_code, $3) as code,
+              (array_agg(g.id) filter (where g.kind = $5 and g.area_code = left(g.area_code, $3)))[1] as channel_id,
+              sum(g.unread)::int as unread, max(g.last_at) as last_at, count(*)::int as groups
+         from g group by 1 order by max(g.last_at) desc nulls last`, [u.tid, parent, len, u.mid, kind]));
+    if (!rows.length) return [];
+    const names = await this.db.system(
+      `select code, name from public.states where code = any($1) union all select code, name from public.lgas where code = any($1)
+       union all select code, name from public.wards where code = any($1)`, [rows.map((r) => r.code)]);
+    const nameOf = new Map(names.map((n) => [n.code, n.name]));
+    const pins = new Set((await this.db.system(`select channel_id from public.group_pins where volunteer_id = $1`, [u.mid])).map((p) => p.channel_id));
+    // each area's own group, as the conversation list has it (to open it with its name and last message)
+    const own = rows.filter((r) => r.channel_id).map((r) => r.channel_id);
+    const chans = own.length ? await this.withLabels(u, await this.db.asUser(u, (qq) => qq(`select * from public.channels where id = any($1)`, [own]))) : [];
+    const chanOf = new Map(chans.map((c: any) => [c.id, c]));
+    return rows.map((r) => ({ code: r.code, name: nameOf.get(r.code) ?? r.code, level: kind, channel_id: r.channel_id, pinned: !!r.channel_id && pins.has(r.channel_id),
+      unread: r.unread, last_at: r.last_at, groups: r.groups, can_open_inside: kind !== 'ward', channel: r.channel_id ? chanOf.get(r.channel_id) ?? null : null }));
+  }
+
+  /** Keep a group on top of Chats, or stop */
+  @Post(':id/pin') @HttpCode(204)
+  async pin(@CurrentUser() u: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
+    await this.db.asUser(u, async (q) => {
+      const [c] = await q(`select id from public.channels where id = $1 and tenant_id = $2 and kind in ('state', 'lga', 'ward')`, [id, u.tid]);
+      if (!c) throw new NotFoundException('Group not found');
+      await q(`insert into public.group_pins (volunteer_id, channel_id, tenant_id) values ($1, $2, $3) on conflict do nothing`, [u.mid, id, u.tid]);
+    });
+  }
+  @Delete(':id/pin') @HttpCode(204)
+  async unpin(@CurrentUser() u: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
+    await this.db.asUser(u, (q) => q(`delete from public.group_pins where volunteer_id = $1 and channel_id = $2`, [u.mid, id]));
   }
 
   @Get(':id')

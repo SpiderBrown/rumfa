@@ -137,18 +137,17 @@ function mediaOf(bytes: Buffer, contentType: string): 'image/jpeg' | 'image/png'
 }
 
 let client: Anthropic | null = null;
-const anthropic = (): Anthropic => (client ??= new Anthropic({ apiKey: config.ocr.anthropicApiKey || undefined, timeout: 180_000, maxRetries: 3 }));
+export const anthropic = (): Anthropic => (client ??= new Anthropic({ apiKey: config.ocr.anthropicApiKey || undefined, timeout: 180_000, maxRetries: 3 }));
 
-/** One read of a sheet by one model. Throws if the model refuses or runs out of room (the job is retried). */
-export async function readWithClaude(
-  bytes: Buffer, contentType: string, parties: string[], model: string, effort: 'low' | 'medium' | 'high',
-): Promise<ParsedSheet> {
+/** The request that reads one sheet: sent at once (readWithClaude) or as one line of a batch (batch.ts) */
+export function sheetParams(bytes: Buffer, contentType: string, parties: string[], model: string,
+                            effort: 'low' | 'medium' | 'high'): Anthropic.MessageCreateParamsNonStreaming {
   const media = mediaOf(bytes, contentType);
   const data = bytes.toString('base64');
   const sheet: Anthropic.ContentBlockParam = media === 'application/pdf'
     ? { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data } }
     : { type: 'image', source: { type: 'base64', media_type: media, data } };
-  const res = await anthropic().messages.create({
+  return {
     model,
     max_tokens: 16000,
     system: SYSTEM,
@@ -157,10 +156,21 @@ export async function readWithClaude(
       role: 'user',
       content: [sheet, { type: 'text', text: `Party rows on this ballot: ${parties.join(', ')}. Read the sheet.` }],
     }],
-  });
-  if (res.stop_reason === 'refusal') throw new Error(`${model} declined to read the sheet`);
-  if (res.stop_reason === 'max_tokens') throw new Error(`${model} ran out of output tokens`);
+  };
+}
+
+/** The model's answer as figures. Throws if it refused or ran out of room (the read is tried again or fails). */
+export function parseSheetMessage(res: Anthropic.Message, parties: string[]): ParsedSheet {
+  if (res.stop_reason === 'refusal') throw new Error(`${res.model} declined to read the sheet`);
+  if (res.stop_reason === 'max_tokens') throw new Error(`${res.model} ran out of output tokens`);
   const text = res.content.find((b): b is Anthropic.TextBlock => b.type === 'text')?.text;
-  if (!text) throw new Error(`${model} returned no answer`);
+  if (!text) throw new Error(`${res.model} returned no answer`);
   return toParsedSheet(JSON.parse(text) as ClaudeSheet, parties);
+}
+
+/** One read of a sheet by one model, straight away. */
+export async function readWithClaude(
+  bytes: Buffer, contentType: string, parties: string[], model: string, effort: 'low' | 'medium' | 'high',
+): Promise<ParsedSheet> {
+  return parseSheetMessage(await anthropic().messages.create(sheetParams(bytes, contentType, parties, model, effort)), parties);
 }

@@ -15,7 +15,7 @@ async function sheetFromLink(url: string): Promise<{ bytes: Buffer; contentType:
   return { bytes: sheet.bytes, contentType: sheet.contentType };
 }
 
-async function partiesOf(electionId: string): Promise<string[]> {
+export async function partiesOf(electionId: string): Promise<string[]> {
   return (await q(`select party from public.election_parties where election_id = $1 order by ballot_order`, [electionId])).map((r) => r.party);
 }
 
@@ -52,19 +52,25 @@ export async function readSheet(bytes: Buffer, contentType: string, parties: str
   }
 }
 
-/** Read one IReV sheet. Returns 'read' or 'needs_review'. */
-export async function ocrIrevSheet(electionId: string, pu: string): Promise<string> {
+/** An IReV sheet's bytes: our copy if we kept one, otherwise streamed from INEC's link (read, then dropped) */
+export async function irevSheetBytes(electionId: string, pu: string): Promise<{ bytes: Buffer; contentType: string; version: number }> {
   const av = await one(`select storage_path, sheet_url, seen_doc_ids from public.irev_availability where election_id = $1 and pu_code = $2`, [electionId, pu]);
   if (!av?.storage_path && !av?.sheet_url) throw new Error('No stored sheet or link');
   const version = Math.max(1, (av.seen_doc_ids ?? []).length);
-  // Our copy if we kept one; otherwise stream it from INEC's link (read, then dropped)
   const { bytes, contentType } = av.storage_path ? await storage().get('irev', av.storage_path) : await sheetFromLink(av.sheet_url);
-  const { parsed, provider } = await readSheet(bytes, contentType, await partiesOf(electionId), pu);
+  return { bytes, contentType, version };
+}
+
+/**
+ * Saves a reading of an IReV sheet: 'read' when it passes every check, otherwise 'needs_review' (Sheet review in the
+ * room). keepConfirmed: a bulk read never replaces figures a person already confirmed for that sheet.
+ */
+export async function saveIrevReading(electionId: string, pu: string, version: number, parsed: ParsedSheet, provider: string,
+                                      opts: { keepConfirmed?: boolean } = {}): Promise<string> {
   const issues = sheetIssues(parsed);
-  const ok = provider !== 'manual' && sheetIsClean(parsed, pu);
-  const status = ok ? 'read' : 'needs_review';
+  const status = provider !== 'manual' && sheetIsClean(parsed, pu) ? 'read' : 'needs_review';
   const f = parsed.figures;
-  await q(
+  const saved = await q(
     `insert into public.irev_sheet_results (election_id, pu_code, sheet_version, registered, accredited, rejected, total_valid, votes,
                                             confidence, min_confidence, sheet_pu_code, ocr_status, check_issues,
                                             ballots_received, unused, spoiled, used)
@@ -73,17 +79,29 @@ export async function ocrIrevSheet(electionId: string, pu: string): Promise<stri
        rejected = excluded.rejected, total_valid = excluded.total_valid, votes = excluded.votes, confidence = excluded.confidence,
        min_confidence = excluded.min_confidence, sheet_pu_code = excluded.sheet_pu_code, ocr_status = excluded.ocr_status,
        check_issues = excluded.check_issues, ballots_received = excluded.ballots_received, unused = excluded.unused,
-       spoiled = excluded.spoiled, used = excluded.used`,
+       spoiled = excluded.spoiled, used = excluded.used
+       where not $18 or irev_sheet_results.ocr_status <> 'confirmed'
+     returning 1`,
     [electionId, pu, version, f.registered, f.accredited, f.rejected, f.totalValid, json(f.votes), json(parsed.confidence),
      parsed.minConfidence, parsed.sheetPuCode, status, json(issues),
-     parsed.ballots.ballots_received ?? null, parsed.ballots.unused ?? null, parsed.ballots.spoiled ?? null, parsed.ballots.used ?? null]);
+     parsed.ballots.ballots_received ?? null, parsed.ballots.unused ?? null, parsed.ballots.spoiled ?? null, parsed.ballots.used ?? null,
+     !!opts.keepConfirmed]);
   await q(
     `insert into public.ocr_extractions (election_id, pu_code, source, sheet_version, sheet_pu_code, serial_no, figures, confidence, min_confidence, provider)
      values ($1, $2, 'irev', $3, $4, $5, $6, $7, $8, $9)`,
     [electionId, pu, version, parsed.sheetPuCode, parsed.serialNo, json(f), json(parsed.confidence), parsed.minConfidence, provider]);
-  await q(`update public.irev_availability set ocr_status = $3 where election_id = $1 and pu_code = $2`, [electionId, pu, status]);
+  if (!saved.length) return 'confirmed';   // a person's figures stay
+  await q(`update public.irev_availability set ocr_status = $3 where election_id = $1 and pu_code = $2 and ($4 = false or ocr_status <> 'confirmed')`,
+    [electionId, pu, status, !!opts.keepConfirmed]);
   if (status === 'read') await q(`select public.svc_verify_unit($1, $2)`, [electionId, pu]);
   return status;
+}
+
+/** Read one IReV sheet now. Returns 'read' or 'needs_review'. */
+export async function ocrIrevSheet(electionId: string, pu: string): Promise<string> {
+  const { bytes, contentType, version } = await irevSheetBytes(electionId, pu);
+  const { parsed, provider } = await readSheet(bytes, contentType, await partiesOf(electionId), pu);
+  return saveIrevReading(electionId, pu, version, parsed, provider);
 }
 
 /** Read one agent's EC8A photo; the database then tells the agent what it says (svc_sheet_read_done). */

@@ -7,6 +7,7 @@ import { MatMenuModule } from '@angular/material/menu';
 import { MatTooltipModule } from '@angular/material/tooltip';
 import { Api } from '../core/api';
 import { Ui, label } from '../core/ui';
+import { IrevBatch } from './irev-batch';
 
 interface Watcher { id: string; status: string; interval_min: number; area_code: string; next_run_at: string | null; error: string | null; counts: Record<string, number> }
 interface Election { id: string; name: string; election_type: string; election_date: string; irev_election_id: string | null; status: string; scope_state_code: string | null;
@@ -29,7 +30,7 @@ const ago = (t: string | null) => {
  */
 @Component({
   selector: 'page-irev',
-  imports: [DecimalPipe, FormsModule, MatButtonModule, MatIconModule, MatMenuModule, MatTooltipModule],
+  imports: [DecimalPipe, FormsModule, MatButtonModule, MatIconModule, MatMenuModule, MatTooltipModule, IrevBatch],
   template: `
   <div class="page">
     <div class="page-head">
@@ -97,7 +98,7 @@ const ago = (t: string | null) => {
                       <button mat-menu-item (click)="fetch(e, r.area_code, 'live', 'file')"><mat-icon>download</mat-icon> Download sheets</button>
                       <button mat-menu-item (click)="fetch(e, r.area_code, 'baseline', 'file')"><mat-icon>history</mat-icon> Baseline (past election), download</button>
                       <button mat-menu-item (click)="fetch(e, r.area_code, 'recheck', 'link')"><mat-icon>refresh</mat-icon> Recheck missing and replaced</button>
-                      <button mat-menu-item (click)="fetch(e, r.area_code, 'ocr', 'file')"><mat-icon>document_scanner</mat-icon> Read figures (OCR)</button>
+                      <button mat-menu-item (click)="fetch(e, r.area_code, 'ocr', 'file')"><mat-icon>document_scanner</mat-icon> Read figures now (full price)</button>
                     </mat-menu>
                   }
                 </td>
@@ -105,6 +106,8 @@ const ago = (t: string | null) => {
             } @empty { <tr><td colspan="6" class="hint">{{ loading() ? 'Loading…' : 'Nothing here.' }}</td></tr> }
           </tbody>
         </table>
+
+        <irev-batch [electionId]="e.id" [areaHint]="parent()" />
 
         <h3>Jobs</h3>
         <table class="grid">
@@ -207,6 +210,17 @@ export class IrevPage implements OnDestroy {
   }
 
   async fetch(e: Election, area: string, jobType: string, keep: 'file' | 'link') {
+    // Reading costs money: say roughly how much first (half price in bulk, below, when it can wait a few hours)
+    if (jobType === 'ocr') {
+      const est = await this.api.get<any>('/platform/irev/batch/estimate',
+        { election: e.id, area, purpose: 'baseline', model: 'claude-sonnet-5-5', effort: 'medium' }).catch(() => null);
+      const n = (x: number) => '₦' + Math.round(x).toLocaleString('en-NG');
+      const text = est
+        ? `${est.sheets} sheets not read yet in ${est.area_name ?? area}. If the worker reads with Claude (Sonnet), that is about ${n(est.live_estimate.totalNgn[0])}–${n(est.live_estimate.totalNgn[1])} at full price. `
+          + `If it can wait a few hours, "Read sheets in bulk" below does it for about ${n(est.estimate.totalNgn[0])}–${n(est.estimate.totalNgn[1])}.`
+        : 'Reading sheets costs money with a paid reader (Claude, Google or Azure).';
+      if (!(await this.ui.confirm('Read figures now, at full price?', text, 'Read now'))) return;
+    }
     const ok = await this.ui.run(() => this.api.post('/platform/irev/jobs', { electionId: e.id, jobType, areaCode: area, keep }),
       `${label(jobType)} queued for ${this.names()[area] ?? area}${keep === 'link' ? ' (links only)' : ''}`);
     if (ok) await this.loadJobs();

@@ -10,6 +10,8 @@ import { render } from './notify/outbox';
 import { parseEc8a, wordsToNumber } from './ocr/ec8a-parser';
 import { type ClaudeSheet, sheetSchema, toParsedSheet } from './ocr/claude-reader';
 import { readSheet, sheetIsClean } from './ocr/pipeline';
+import { figuresDiff, reviewReason } from './ocr/batch';
+import { actualCostUsd, estimateCost } from './ocr/cost';
 import { outliers } from './rules/trend';
 import { vtRequestId } from './topups/send';
 import { lagosMinutes } from './voice/dialer';
@@ -229,4 +231,35 @@ test('a full ballot result fits in one SMS and reads back the same', () => {
     for (const p of parties) expect(d.votes[p] ?? 0).toBe(votes[p]);
     // 13 parties with votes: still about one text (multi-part SMS also works; this keeps cost and delay down)
     expect(sms.length).toBeLessThanOrEqual(160);
+});
+
+test('bulk reads: the cost estimate in naira is half the live price, ranges by care, and actual cost follows the tokens', () => {
+  delete process.env.NGN_PER_USD;
+  const live = estimateCost(100, 'claude-sonnet-5-5', 'medium', false);
+  const batch = estimateCost(100, 'claude-sonnet-5-5', 'medium', true);
+  expect(batch.ngnPerUsd).toBe(1600);
+  // Sonnet, medium: (3,800 x $2 + 1,500..3,500 x $10) per million, at N1,600
+  expect(live.perSheetNgn).toEqual([36.16, 68.16]);
+  expect(batch.totalNgn).toEqual([1808, 3408]);
+  expect(batch.totalUsd[1] * 2).toBeCloseTo(live.totalUsd[1], 2);
+  const high = estimateCost(100, 'claude-sonnet-5-5', 'high', true);
+  expect(high.totalNgn[1]).toBeGreaterThan(batch.totalNgn[1]);
+  expect(estimateCost(100, 'claude-haiku-5-5', 'medium', true).totalNgn[1]).toBeLessThan(batch.totalNgn[0]);
+  process.env.NGN_PER_USD = '1500';
+  expect(estimateCost(1, 'claude-opus-5-5', 'low', false).perSheetNgn[0]).toBeCloseTo((3800 * 4 + 1000 * 20) / 1e6 * 1500, 2);
+  delete process.env.NGN_PER_USD;
+  expect(actualCostUsd('claude-opus-5-5', { input_tokens: 1_000_000, output_tokens: 100_000 }, true)).toBeCloseTo(3, 6);
+});
+
+test('bulk reads: what differs from confirmed figures, and why a reading goes to a person', () => {
+  const a = { registered: 500, accredited: 300, rejected: 5, totalValid: 295, votes: { APC: 150, PDP: 145 } };
+  expect(figuresDiff(a, { ...a, votes: { APC: 150, PDP: 145, LP: 0 } })).toEqual([]);
+  expect(figuresDiff(a, { ...a, rejected: 6, votes: { APC: 151, PDP: 145 } })).toEqual(['rejected', 'votes.APC']);
+  const parsed = (over: object = {}) => ({ figures: a, ballots: {}, confidence: { registered: 0.95 }, missing: [], minConfidence: 0.95,
+    sheetPuCode: '19-28-02-003', serialNo: null, ...over });
+  expect(reviewReason(parsed() as any, '19-28-02-003')).toBeNull();
+  expect(reviewReason(parsed({ sheetPuCode: '19-28-02-004' }) as any, '19-28-02-003')).toBe('other_unit');
+  expect(reviewReason(parsed({ missing: ['votes.LP'], minConfidence: 0 }) as any, '19-28-02-003')).toBe('not_read');
+  expect(reviewReason(parsed({ figures: { ...a, totalValid: 290 } }) as any, '19-28-02-003')).toBe('sums');
+  expect(reviewReason(parsed({ minConfidence: 0.4 }) as any, '19-28-02-003')).toBe('unsure');
 });

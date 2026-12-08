@@ -547,6 +547,78 @@ describe('Rumfa Console (e2e)', () => {
     await http.get(api('/platform/irev/elections')).set(as(clientAdmin)).expect(401);
     await ds.query(`update public.elections set irev_election_id = null where id = $1`, [LIVE]);
   });
+  it('bulk reads: estimate in naira before anything is spent, a random ward, refused when the estimate was not accepted, over the limit or live', async () => {
+    const st = await signUp('batch-staff@rumfa.test', 'staff');
+    const sup = await signUp('batch-support@rumfa.test', 'support');
+    const W = '19-28-02';
+    const units: string[] = (await ds.query(`select code from public.polling_units where code like $1 order by code`, [`${W}-%`])).map((r: any) => r.code);
+    for (const pu of units) {
+      await ds.query(`insert into public.irev_availability (election_id, pu_code, status, sheet_url, first_seen_at) values ($1, $2, 'on_irev', $3, now())
+                      on conflict (election_id, pu_code) do update set sheet_url = excluded.sheet_url, status = 'on_irev'`, [BASE, pu, `https://cdn.test/${pu}.jpg`]);
+    }
+    // One sheet a person already confirmed: the accuracy test compares against it; a past-election read skips it
+    await ds.query(`insert into public.irev_sheet_results (election_id, pu_code, sheet_version, registered, accredited, rejected, total_valid, votes, ocr_status)
+                    values ($1, $2, 1, 500, 300, 5, 295, '{"APC":150,"PDP":145}', 'confirmed') on conflict do nothing`, [BASE, units[0]]);
+    const q = { election: BASE, area: W, purpose: 'accuracy', model: 'claude-sonnet-5-5', effort: 'medium' };
+    try {
+      const est = (await http.get(api('/platform/irev/batch/estimate')).query(q).set(as(sup.access)).expect(200)).body;
+      expect(est).toMatchObject({ units: units.length, available: units.length, sheets: units.length, with_truth: 1, in_progress: false, staff_limit_ngn: 50000 });
+      expect(est.estimate).toMatchObject({ batch: true, sheets: units.length });
+      expect(est.estimate.totalNgn[0]).toBeGreaterThan(0);
+      expect(Math.abs(est.live_estimate.totalNgn[1] - est.estimate.totalNgn[1] * 2)).toBeLessThanOrEqual(1);
+      const base = (await http.get(api('/platform/irev/batch/estimate')).query({ ...q, purpose: 'baseline' }).set(as(st.access)).expect(200)).body;
+      expect(base).toMatchObject({ sheets: units.length - 1, already_read: 1 });
+      expect((await http.get(api('/platform/irev/batch/estimate')).query({ ...q, max: 2 }).set(as(st.access)).expect(200)).body.sheets).toBe(2);
+      await http.get(api('/platform/irev/batch/estimate')).query({ ...q, model: 'gpt-x' }).set(as(st.access)).expect(400);
+
+      expect((await http.get(api('/platform/irev/batch/random-area')).query({ election: BASE, level: 'ward', within: '19' }).set(as(st.access)).expect(200)).body)
+        .toMatchObject({ area_code: W, sheets: units.length });
+      expect((await http.get(api('/platform/irev/batch/random-area')).query({ election: BASE, level: 'lga' }).set(as(st.access)).expect(200)).body.area_code).toBe('19-28');
+      await http.get(api('/platform/irev/batch/random-area')).query({ election: LIVE, level: 'ward' }).set(as(st.access)).expect(400);
+
+      const body = { electionId: BASE, areaCode: W, purpose: 'accuracy', model: 'claude-sonnet-5-5', effort: 'medium', acceptNgn: est.estimate.totalNgn[1] };
+      await http.post(api('/platform/irev/batches')).set(as(sup.access)).send(body).expect(403);
+      // The estimate shown must be the one accepted
+      await http.post(api('/platform/irev/batches')).set(as(st.access)).send({ ...body, acceptNgn: est.estimate.totalNgn[1] - 1 }).expect(400);
+      await http.post(api('/platform/irev/batches')).set(as(st.access)).send({ ...body, acceptNgn: undefined }).expect(400);
+      // Over the staff limit: only the owner
+      process.env.NGN_PER_USD = '10000000';
+      const big = (await http.get(api('/platform/irev/batch/estimate')).query(q).set(as(st.access)).expect(200)).body.estimate.totalNgn[1];
+      expect(big).toBeGreaterThan(50000);
+      const over = await http.post(api('/platform/irev/batches')).set(as(st.access)).send({ ...body, acceptNgn: big }).expect(400);
+      expect(over.body.message).toContain('only the owner');
+      delete process.env.NGN_PER_USD;
+      // Not while an election is being counted
+      await ds.query(`update public.elections set status = 'live' where id = $1`, [BASE]);
+      await http.post(api('/platform/irev/batches')).set(as(st.access)).send(body).expect(400);
+      await ds.query(`update public.elections set status = 'closed' where id = $1`, [BASE]);
+
+      // Started: a random sample when capped, each with the figures a person confirmed (if any)
+      const run = (await http.post(api('/platform/irev/batches')).set(as(st.access)).send(body).expect(201)).body;
+      expect(run).toMatchObject({ status: 'queued', sheets: units.length, purpose: 'accuracy', model: 'claude-sonnet-5-5' });
+      const items = await ds.query(`select pu_code, truth from public.ocr_batch_items where run_id = $1 order by pu_code`, [run.id]);
+      expect(items).toHaveLength(units.length);
+      expect(items[0].truth).toMatchObject({ totalValid: 295, votes: { APC: 150 } });
+      expect(items.filter((i: any) => i.truth).length).toBe(1);
+      const small = (await http.post(api('/platform/irev/batches')).set(as(owner)).send({ ...body, maxSheets: 2 }).expect(201)).body;
+      expect((await ds.query(`select count(*)::int n from public.ocr_batch_items where run_id = $1`, [small.id]))[0].n).toBe(2);
+
+      const list = (await http.get(api('/platform/irev/batches')).query({ election: BASE }).set(as(sup.access)).expect(200)).body;
+      expect(list[0]).toMatchObject({ id: small.id, area_name: expect.any(String), requested_by_name: 'Test Staff' });
+      expect((await http.get(api(`/platform/irev/batches/${run.id}/items`)).set(as(st.access)).expect(200)).body).toHaveLength(units.length);
+      await http.post(api(`/platform/irev/batches/${run.id}/cancel`)).set(as(sup.access)).expect(403);
+      await http.post(api(`/platform/irev/batches/${run.id}/cancel`)).set(as(st.access)).expect(200);
+      await http.post(api(`/platform/irev/batches/${run.id}/cancel`)).set(as(st.access)).expect(400);
+      expect((await ds.query(`select count(*)::int n from public.platform_audit where action = 'irev.batch'`))[0].n).toBe(2);
+      await http.get(api('/platform/irev/batches')).query({ election: BASE }).set(as(clientAdmin)).expect(401);
+    } finally {
+      delete process.env.NGN_PER_USD;
+      await ds.query(`update public.elections set status = 'closed' where id = $1`, [BASE]);
+      await ds.query(`delete from public.ocr_batch_runs where election_id = $1`, [BASE]);
+      await ds.query(`delete from public.irev_sheet_results where election_id = $1 and pu_code like $2`, [BASE, `${W}-%`]);
+      await ds.query(`delete from public.irev_availability where election_id = $1 and pu_code like $2`, [BASE, `${W}-%`]);
+    }
+  });
   it('background jobs: worker heartbeats and every queue in one view; failed notifications can be tried again', async () => {
     const st = await signUp('jobs-staff@rumfa.test', 'staff');
     await ds.query(`insert into public.worker_heartbeats (task, every_s, last_run_at, last_ok_at, runs) values ('outbox', 5, now(), now(), 12)

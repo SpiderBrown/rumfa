@@ -5,6 +5,7 @@ import { log, q } from './context';
 import { claimJob, failJob, runJob } from './irev/jobs';
 import { drainOutbox } from './notify/outbox';
 import { processSheetReads } from './ocr/pipeline';
+import { processBatchRuns } from './ocr/batch';
 import { runTrendCheck } from './rules/trend';
 import { processTopups } from './topups/send';
 import { dialCampaigns } from './voice/dialer';
@@ -125,10 +126,24 @@ export function startWorker(ds: DataSource): { stop: () => Promise<void> } {
     }
   })();
 
+  // Bulk reads started in Rumfa Console (half price, answers within hours): fetching sheets for a run can take a while,
+  // so it has its own loop too; it looks for work every 30 s
+  const batches = (async () => {
+    while (!stopping) {
+      if (Date.now() < downUntil) { await new Promise((r) => setTimeout(r, downUntil - Date.now())); continue; }
+      await processBatchRuns().catch((e) => {
+        if (!noteOutage(e)) { log('batch', (e as Error).message); void beat('batches', 30, (e as Error).message.slice(0, 500)); }
+      });
+      await beat('batches', 30);
+      for (let i = 0; i < 30 && !stopping; i++) await new Promise((r) => setTimeout(r, 1000));
+    }
+  })();
+
   return {
     stop: async () => {
       stopping = true;
       timers.forEach(clearInterval);
+      await batches;
       await sheets;
       await irev;
     },

@@ -8,6 +8,8 @@ import { Db } from '../src/database/db.service';
 import { setWorkerContext } from '../src/worker/context';
 import { processUnit, type Job } from '../src/worker/irev/jobs';
 import { processSheetReads } from '../src/worker/ocr/pipeline';
+import * as claudeReader from '../src/worker/ocr/claude-reader';
+import { processBatchRuns } from '../src/worker/ocr/batch';
 import { drainOutbox, forgetSmsRules } from '../src/worker/notify/outbox';
 import { processTopups } from '../src/worker/topups/send';
 import { forgetProviderOrder, isNight, smsRoute, DEFAULT_NIGHT } from '../src/common/vendors';
@@ -189,6 +191,91 @@ describe('Worker jobs on the database (e2e, providers faked)', () => {
       await ds.query(`delete from public.irev_availability where election_id = $1 and pu_code = $2`, [LIVE, PU]);
       await ds.query(`delete from public.sheet_reads where election_id = $1 and pu_code = $2`, [LIVE, PU]);
       await ds.query(`delete from public.result_submissions where id = $1`, [sub.id]);
+    }
+  });
+
+  it('bulk read at half price: sheets sent in one batch, answers checked, compared with confirmed figures, saved for a past election', async () => {
+    const W = '19-28-02', A = `${W}-002`, B = `${W}-006`, NONE = `${W}-001`;
+    const sheet = (pu: string, totalValid: number) => ({
+      pu_code: pu, serial_no: null, total_valid_words: null, doubtful: [],
+      summary: { registered: 500, accredited: 300, ballots_received: null, unused: null, spoiled: null, rejected: 5, total_valid: totalValid, used: null },
+      parties: [{ party: 'APC', figure: 150, words: null, blank: false }, { party: 'PDP', figure: 145, words: null, blank: false },
+        { party: 'LP', figure: null, words: null, blank: true }, { party: 'NNPP', figure: null, words: null, blank: true }, { party: 'ADC', figure: null, words: null, blank: true }],
+    });
+    const msg = (s: object) => ({ model: 'claude-sonnet-5-5', stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify(s) }],
+      usage: { input_tokens: 3800, output_tokens: 2000 } });
+    const sent: any[] = [];
+    let ended = false;
+    const cancelled: string[] = [];
+    const fake = { messages: { batches: {
+      create: async (b: any) => { sent.push(b); return { id: `batch_${sent.length}` }; },
+      retrieve: async (id: string) => ({ id, processing_status: ended ? 'ended' : 'in_progress',
+        request_counts: { processing: ended ? 0 : 2, succeeded: ended ? 2 : 0, errored: 0, expired: 0, canceled: 0 } }),
+      results: async () => (async function* () {
+        yield { custom_id: A, result: { type: 'succeeded', message: msg(sheet(A, 295)) } };
+        yield { custom_id: B, result: { type: 'succeeded', message: msg(sheet(B, 290)) } };   // sums wrong: to a person
+      })(),
+      cancel: async (id: string) => { cancelled.push(id); return {}; },
+    } } };
+    const spy = jest.spyOn(claudeReader, 'anthropic').mockReturnValue(fake as any);
+    process.env.ANTHROPIC_API_KEY = 'test-key';
+    global.fetch = (async (url: any) => {
+      const r = new Response(readFileSync(resolve(SAMPLES, 'ec8a_19-28-02-003_thumb.jpg')), { headers: { 'content-type': 'image/jpeg' } });
+      Object.defineProperty(r, 'url', { value: String(url) });
+      return r;
+    }) as any;
+    const truth = { registered: 500, accredited: 300, rejected: 5, totalValid: 295, votes: { APC: 150, PDP: 145, LP: 0, NNPP: 0, ADC: 0 } };
+    for (const pu of [A, B]) {
+      await ds.query(`insert into public.irev_availability (election_id, pu_code, status, sheet_url, first_seen_at) values ($1, $2, 'on_irev', $3, now())`,
+        [LIVE, pu, `https://cdn.test/${pu}.jpg`]);
+    }
+    const [run] = await ds.query(
+      `insert into public.ocr_batch_runs (election_id, area_code, purpose, model, effort, sheets, estimate) values ($1, $2, 'baseline', 'claude-sonnet-5-5', 'medium', 3, '{}') returning id`,
+      [LIVE, W]);
+    await ds.query(`insert into public.ocr_batch_items (run_id, pu_code, truth) values ($1, $2, $3), ($1, $4, null), ($1, $5, null)`, [run.id, A, truth, B, NONE]);
+    const runRow = async () => (await ds.query(`select * from public.ocr_batch_runs where id = $1`, [run.id]))[0];
+    try {
+      // Prepared: both sheets in one batch, one request each; the unit with no sheet fails on its own
+      await processBatchRuns();
+      expect(sent).toHaveLength(1);
+      expect(sent[0].requests.map((r: any) => r.custom_id).sort()).toEqual([A, B]);
+      expect(sent[0].requests[0].params).toMatchObject({ model: 'claude-sonnet-5-5', output_config: { effort: 'medium' } });
+      expect(await runRow()).toMatchObject({ status: 'submitted', anthropic_batches: ['batch_1'] });
+      // Still being read: only progress is noted
+      await processBatchRuns();
+      expect(await runRow()).toMatchObject({ status: 'submitted', counts: { processing: 2, done: 0 } });
+      // Read: checked, compared, saved, costed
+      ended = true;
+      await processBatchRuns();
+      const r = await runRow();
+      expect(r.status).toBe('done');
+      expect(r.counts).toMatchObject({ read: 1, needs_review: 1, failed: 1, with_truth: 1, truth_match: 1, accepted_wrong: 0, reason_sums: 1 });
+      expect(r.usage).toEqual({ input_tokens: 7600, output_tokens: 4000 });
+      expect(Number(r.cost_usd)).toBeCloseTo((7600 * 2 + 4000 * 10) / 1e6 / 2, 6);
+      const items = await ds.query(`select pu_code, status, truth_diff, error from public.ocr_batch_items where run_id = $1 order by pu_code`, [run.id]);
+      expect(items.map((i: any) => [i.pu_code, i.status])).toEqual([[NONE, 'failed'], [A, 'read'], [B, 'needs_review']]);
+      expect(items[1].truth_diff).toEqual([]);
+      const saved = await ds.query(`select pu_code, ocr_status from public.irev_sheet_results where election_id = $1 and pu_code = any($2) order by pu_code`, [LIVE, [A, B]]);
+      expect(saved).toEqual([{ pu_code: A, ocr_status: 'read' }, { pu_code: B, ocr_status: 'needs_review' }]);
+
+      // A second run keeps what a person confirmed; cancelling a sent run stops Anthropic's side once
+      await ds.query(`update public.irev_sheet_results set ocr_status = 'confirmed', total_valid = 999 where election_id = $1 and pu_code = $2`, [LIVE, B]);
+      const [run2] = await ds.query(
+        `insert into public.ocr_batch_runs (election_id, area_code, purpose, model, effort, sheets, estimate, status, anthropic_batches, submitted_at)
+         values ($1, $2, 'baseline', 'claude-sonnet-5-5', 'medium', 2, '{}', 'submitted', '{batch_9}', now()) returning id`, [LIVE, W]);
+      await ds.query(`insert into public.ocr_batch_items (run_id, pu_code, status) values ($1, $2, 'submitted'), ($1, $3, 'submitted')`, [run2.id, A, B]);
+      await processBatchRuns();
+      expect((await ds.query(`select total_valid, ocr_status from public.irev_sheet_results where election_id = $1 and pu_code = $2`, [LIVE, B]))[0])
+        .toEqual({ total_valid: 999, ocr_status: 'confirmed' });
+      await ds.query(`update public.ocr_batch_runs set status = 'cancelled' where id = $1`, [run.id]);
+      await processBatchRuns();
+      await processBatchRuns();
+      expect(cancelled).toEqual(['batch_1']);
+    } finally {
+      spy.mockRestore();
+      delete process.env.ANTHROPIC_API_KEY;
+      await ds.query(`delete from public.ocr_batch_runs where election_id = $1`, [LIVE]);
+      for (const t of ['irev_sheet_results', 'irev_availability']) await ds.query(`delete from public.${t} where election_id = $1 and pu_code = any($2)`, [LIVE, [A, B]]);
     }
   });
 

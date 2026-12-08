@@ -8,6 +8,7 @@ import { Api, type Membership } from '../core/api';
 import { AppBar } from '../core/app-bar';
 import { I18n, LANGUAGES } from '../core/i18n';
 import { Outbox } from '../core/outbox';
+import { ChatStore } from '../core/chat-store';
 import { OutboxSheet } from '../core/outbox-sheet';
 import { Ui } from '../core/ui';
 import { WebPush } from '../core/web-push';
@@ -47,6 +48,11 @@ const SPOKEN = [{ code: 'en', name: 'English' }, { code: 'ha', name: 'Hausa' }, 
       @if (outbox.pending().length) { <span class="count">{{ outbox.pending().length }}</span> }
       <ion-icon name="chevron-forward" class="go" />
     </button>
+
+    <!-- every photo taken in the app, kept on this phone -->
+    <button class="card sync" routerLink="/photos"><span class="ico blue"><ion-icon name="images" /></span>
+      <span class="grow"><b>{{ t('Photos on this phone') }}</b><small>{{ t('Every photo you took in the app') }}</small></span>
+      <ion-icon name="chevron-forward" class="go" /></button>
 
     <p class="section-title">{{ t('Settings') }}</p>
     <div class="card flat">
@@ -174,6 +180,7 @@ const SPOKEN = [{ code: 'en', name: 'English' }, { code: 'ha', name: 'Hausa' }, 
 export default class MePage {
   api = inject(Api);
   outbox = inject(Outbox);
+  private chats = inject(ChatStore);
   sheet = inject(OutboxSheet);
   i18n = inject(I18n);
   private ui = inject(Ui);
@@ -291,9 +298,19 @@ export default class MePage {
   }
 
   async signOut() {
-    const waiting = this.outbox.pending().length;
-    const msg = waiting ? 'Some things have not been sent yet. They stay on this phone and send after you sign in again.' : 'You will need your PIN to sign in again.';
-    if (!(await this.ui.confirm('Sign out?', msg, 'Sign out', 'Cancel'))) return;
+    // with signal, what's waiting gets a chance to go first (up to 10 s)
+    if (this.outbox.pending().length && this.outbox.online()) {
+      await this.ui.toast(this.t('Sending what is waiting…'), 'medium');
+      await Promise.race([this.outbox.sync(), new Promise((r) => setTimeout(r, 10_000))]);
+    }
+    const left = this.outbox.pending(), msgs = left.filter((i) => i.kind === 'message').length, other = left.length - msgs;
+    const what = [msgs ? `${msgs} ${this.t(msgs === 1 ? 'message' : 'messages')}` : '', other ? `${other} ${this.t(other === 1 ? 'report or photo' : 'reports or photos')}` : '']
+      .filter(Boolean).join(` ${this.t('and')} `);
+    const ok = left.length
+      ? await this.ui.confirm('Not everything is sent', `${what} ${this.t('not sent yet. They stay on this phone and send after you sign in again. The chats saved on this phone will be removed.')}`, 'Sign out anyway', 'Stay signed in')
+      : await this.ui.confirm('Sign out?', 'The chats saved on this phone will be removed. You will need your PIN to sign in again.', 'Sign out', 'Cancel');
+    if (!ok) return;
+    await this.chats.clearMine();
     await this.api.signOut(); this.api.restart('/login');
   }
 

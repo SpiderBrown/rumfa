@@ -7,6 +7,7 @@ import { Pin } from '../core/pin';
 import { Api } from '../core/api';
 import { I18n } from '../core/i18n';
 import { Ui } from '../core/ui';
+import { ChatStore } from '../core/chat-store';
 
 /** Unlocks the app when it is opened again. Works offline (checked on the phone); online, an expired session is renewed with the same PIN. */
 @Component({
@@ -36,6 +37,7 @@ export default class LockPage {
   private router = inject(Router);
   private ui = inject(Ui);
   t = inject(I18n).t;
+  private chats = inject(ChatStore);
   first() { return (this.api.me()?.full_name ?? '').split(' ')[0]; }
   initials() { return (this.api.me()?.full_name ?? '').replace(/[^\p{L}\s]/gu, '').split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]).join('').toUpperCase(); }
 
@@ -56,6 +58,8 @@ export default class LockPage {
     await this.router.navigateByUrl(typeof next === 'string' && next.startsWith('/') && !next.startsWith('//') && !next.startsWith('/lock') ? next : '/');
   }
   async forgot() {
+    // activating again may be for someone else: no saved chats stay behind (unsent things stay, kept per person)
+    await this.chats.clearAll();
     await this.api.signOut();
     this.api.forgetDevice();
     localStorage.removeItem('rumfa.pin');

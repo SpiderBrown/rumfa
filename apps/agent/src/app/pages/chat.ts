@@ -11,6 +11,8 @@ import { takePhoto } from '../core/photo';
 import { Ui } from '../core/ui';
 import { Calls, type Callee } from '../core/calls';
 import { CallGlyph } from '../core/call-glyph';
+import { ChatStore, type ChatHeader } from '../core/chat-store';
+import { PhotoAlbum, saveToPhone } from '../core/photo-album';
 
 interface PollCard { id: string; question: string; options: string[]; multi: boolean; closed: boolean; counts: number[]; voters: number; mine: number[];
   answers?: { name: string; choices: number[] }[] }
@@ -18,6 +20,8 @@ interface TaskCard { id: string; title: string; body: string | null; type: strin
   mine: { taskId: string; status: string; progress: number | null } | null;
   people?: { name: string; status: string; progress: number | null; note: string | null }[] }
 const STEPS = [25, 50, 75, 100];
+/** messages shown per page (the server's page size) */
+const PAGE = 40;
 interface LogEntry { icon: string; tone: string; text: string; sub: string | null; link: string[] | null;
   /** a call: drawn like a chat app's call log (which way, answered or not) */
   call?: { way: 'out' | 'in'; missed: boolean } }
@@ -38,6 +42,11 @@ const REQ: Record<string, string> = { waiting: 'waiting', calling: 'being called
   </ion-toolbar>
   </ion-header>
   <ion-content class="ion-padding" [scrollEvents]="true" (ionScroll)="onScroll($event)">
+    @if (offline()) {
+      <!-- no signal: what's saved on this phone, and it catches up by itself when the signal is back -->
+      <div class="offline"><ion-icon name="cloud-offline" />@if (messages().length) { {{ t('No signal · showing messages saved on this phone') }} }
+        @else { {{ t('No signal. Messages will show when you are back online.') }} }</div>
+    }
     <!-- Like a chat app: opens at the first unread message (or the latest), older ones load as you scroll up -->
     @if (hasMore()) {
       <div class="older">@if (loadingOlder()) { <span>{{ t('Loading…') }}</span> } @else { <button class="lnk" (click)="loadOlder()">{{ t('Earlier messages') }}</button> }</div>
@@ -146,7 +155,11 @@ const REQ: Record<string, string> = { waiting: 'waiting', calling: 'being called
       <button slot="fixed" class="tobottom" (click)="toBottom(true)" [attr.aria-label]="t('Latest messages')">
         @if (newBelow()) { <b>{{ newBelow() }}</b> }<ion-icon name="chevron-down" /></button>
     }
-    @if (big(); as url) { <button class="viewer" (click)="big.set(null)" [attr.aria-label]="t('Close')"><img [src]="url" alt="" /></button> }
+    @if (big(); as url) {
+      <button class="viewer" (click)="big.set(null)" [attr.aria-label]="t('Close')"><img [src]="url" alt="" /></button>
+      <!-- kept inside the app; this puts it in the phone's own photos on purpose -->
+      <button class="savepic" (click)="savePic(url)"><ion-icon name="download-outline" /> {{ t('Save to phone') }}</button>
+    }
   </ion-content>
   <ion-footer>
     @if (composing(); as c) {
@@ -218,6 +231,8 @@ const REQ: Record<string, string> = { waiting: 'waiting', calling: 'being called
     .vid { display: block; width: 240px; max-width: 100%; max-height: 300px; border-radius: 12px; background: #000; margin: 2px 0; }
     .viewer { position: fixed; inset: 0; z-index: 1000; background: rgba(0,0,0,.92); border: 0; padding: 0; display: grid; place-items: center; }
     .viewer img { max-width: 100%; max-height: 100%; }
+    .savepic { position: fixed; z-index: 1001; left: 50%; bottom: calc(24px + env(safe-area-inset-bottom)); transform: translateX(-50%); display: flex;
+      align-items: center; gap: 6px; border: 0; border-radius: 99px; padding: 11px 18px; background: rgba(255,255,255,.95); color: #14171f; font: inherit; font-weight: 700; }
     /* a voice note: like the Room's */
     .vnote { display: flex; align-items: center; gap: 8px; width: 220px; max-width: 100%; border: 0; background: none; padding: 2px 0; font: inherit; color: inherit; }
     .vnote ion-icon { font-size: 36px; color: var(--r-accent, #0f766e); flex: none; }
@@ -257,6 +272,8 @@ const REQ: Record<string, string> = { waiting: 'waiting', calling: 'being called
     .compose .chk { display: flex; align-items: center; gap: 8px; font-size: 14px; }
     .compose .go { border: 0; border-radius: 14px; padding: 12px; background: var(--r-accent); color: #fff; font: inherit; font-weight: 800; font-size: 15px; }
     .log.orange > ion-icon { color: var(--r-high); } .log.red b { color: #b42318; }
+    .offline { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; justify-content: center; gap: 6px; margin: -4px -4px 8px; padding: 6px 10px; border-radius: 10px;
+      background: #fff7e6; color: #8a5a00; font-size: 12.5px; font-weight: 600; } .offline ion-icon { font-size: 16px; flex: none; }
     .older { text-align: center; padding: 4px 0 8px; font-size: 13px; color: var(--r-muted); } .older .lnk { margin: 0; }
     .day { text-align: center; margin: 12px 0 6px; } .day span { display: inline-block; background: #eef1f4; color: var(--r-ink-2, #475569);
       font-size: 12px; font-weight: 700; padding: 3px 10px; border-radius: 8px; }
@@ -328,6 +345,12 @@ export default class ChatPage implements OnDestroy {
   atBottom = signal(true);
   newBelow = signal(0);
   private content = viewChild(IonContent);
+  private store = inject(ChatStore);
+  private album = inject(PhotoAlbum);
+  /** the server couldn't be reached: showing what's saved on the phone */
+  offline = signal(false);
+  /** the chat whose saved copy is on screen (before the server answers) */
+  private saved: string | null = null;
   /** this chat's first load (it decides where the chat opens) */
   private opened: string | null = null;
   private newerTimer: any;
@@ -353,6 +376,8 @@ export default class ChatPage implements OnDestroy {
   private unfollow: () => void = () => undefined;
 
   constructor() {
+    // signal back after the server couldn't be reached: catch up
+    effect(() => { if (this.outbox.online() && untracked(this.offline)) void this.load(untracked(this.id)); });
     // Sent from here but not on the list yet: reload once it has gone
     effect(() => {
       const missing = this.queued().some((i) => i.status === 'sent');
@@ -361,8 +386,8 @@ export default class ChatPage implements OnDestroy {
     effect(() => {
       const id = this.id();
       untracked(() => { this.messages.set([]); this.logs.set([]); this.hasMore.set(false); this.firstUnread.set(null); this.unreadCount.set(0);
-        this.newBelow.set(0); this.atBottom.set(true); this.opened = null; });
-      void this.load(id);
+        this.newBelow.set(0); this.atBottom.set(true); this.opened = null; this.saved = null; this.offline.set(false); });
+      void this.openChat(id);
       this.stopLive(); this.unfollow();
       this.unfollow = this.api.follow({ channel: id });
       this.stopLive = this.api.onChange((c) => {
@@ -426,6 +451,9 @@ export default class ChatPage implements OnDestroy {
     const want = list.filter((m) => m.media_path && (m.kind === 'photo' || m.kind === 'video') && !this.asked.has(m.id)).slice(-30).reverse();
     for (const m of want) {
       this.asked.add(m.id);
+      // a photo taken on this phone: shown from the phone's copy (no download, and it shows with no signal)
+      const kept = m.kind === 'photo' && m.client_id ? await this.album.get(m.client_id) : null;
+      if (kept) { const u = URL.createObjectURL(kept.blob); this.locals.set('k' + m.id, u); this.pics.update((p) => ({ ...p, [m.id]: u })); continue; }
       const url = await this.mediaUrl(m).catch(() => null);
       if (url) this.pics.update((p) => ({ ...p, [m.id]: url }));
       else this.asked.delete(m.id);
@@ -439,28 +467,67 @@ export default class ChatPage implements OnDestroy {
     if (!u) { u = URL.createObjectURL(q.photo); this.locals.set(q.id, u); }
     return u;
   }
+  /** The photo open full screen, into the phone's own photos (the share sheet, or a download) */
+  async savePic(url: string) {
+    try {
+      const blob = await (await fetch(url)).blob();
+      const r = await saveToPhone(blob, `rumfa-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.jpg`);
+      if (r === 'downloaded') await this.ui.toast(this.t('Saved to your downloads'), 'medium');
+    } catch { await this.ui.error(this.t('Could not save the photo. Try again with signal.')); }
+  }
   async view(m: { id: string }) {
     try { window.open(await this.mediaUrl(m), '_blank'); } catch (e) { await this.ui.error(e); }
   }
 
+  /** Opening a chat: what's saved on the phone at once, then the server's latest (which replaces it) */
+  private async openChat(id: string) {
+    const [h, kept] = await Promise.all([this.store.header(id), this.store.latest(id, PAGE)]);
+    if (this.id() === id && this.opened !== id && (h || kept.length)) {
+      this.saved = id;
+      if (h) this.showHeader(h);
+      this.messages.set(kept);
+      this.hasMore.set(kept.length >= PAGE || !!h?.has_more);
+      this.addNames(kept);
+      void this.loadPics(kept);
+      this.afterRender(() => void this.toBottom(false));
+    }
+    await this.load(id);
+  }
+
   /** The chat: its latest page (or from the first unread message), with the call log and cards. Older pages already shown stay. */
   async load(id: string) {
-    const d = await this.api.get<{ channel: any; messages: any[]; person: any; calls: any[]; requests: any[]; lead?: boolean;
-      polls?: Record<string, PollCard>; tasks?: Record<string, TaskCard>; receipts?: { delivered_at: string | null; read_at: string | null } | null;
-      has_more?: boolean; first_unread?: string | null; unread?: number }>(`/channels/${id}`).catch(() => null);
-    if (!d || this.id() !== id) return;
+    const d = await this.api.get<ChatHeader & { messages: any[]; first_unread?: string | null; unread?: number }>(`/channels/${id}`).catch(() => null);
+    if (this.id() !== id) return;
+    if (!d) { this.offline.set(true); return; }
+    this.offline.set(false);
     const first = this.opened !== id;
     this.opened = id;
+    const wasBottom = this.atBottom();
+    if (first) {
+      // what was shown from the phone joins up with the server's page, unless messages came in between (then the server's page alone)
+      const newest = this.saved === id ? this.messages().at(-1) : null;
+      if (newest && (!d.has_more || d.messages.some((m) => m.id === newest.id))) { this.merge(d.messages); this.hasMore.set(this.hasMore() || !!d.has_more); }
+      else { this.messages.set(d.messages); this.hasMore.set(!!d.has_more); }
+      this.firstUnread.set(d.first_unread ?? null); this.unreadCount.set(d.unread ?? 0);
+    } else this.merge(d.messages);
+    this.showHeader(d);
+    void this.loadPics(d.messages);
+    this.addNames(d.messages);
+    // saved for next time, and for no signal
+    void this.store.put(id, d.messages);
+    void this.store.saveHeader(id, { channel: d.channel, person: d.person, calls: d.calls, requests: d.requests, lead: d.lead, polls: d.polls,
+      tasks: d.tasks, receipts: d.receipts, has_more: d.has_more });
+    // opening: at the first unread message (a little of what came before above it), else at the latest; not if they've scrolled already
+    if (first && wasBottom) this.afterRender(() => d.first_unread ? this.toUnread() : this.toBottom(false));
+    else if (wasBottom) this.afterRender(() => this.toBottom(false));
+  }
+
+  /** The chat's title, cards, ticks and (a direct chat) the call log: from the server, or saved */
+  private showHeader(d: ChatHeader) {
     this.receipts.set(d.receipts ?? null);
     // Same naming as the conversation list: the place, problem or person first, code last
     this.name.set(channelTitle(d.channel, this.t));
     this.sub.set(channelSubtitle(d.channel, this.t));
-    const wasBottom = this.atBottom();
-    if (first) {
-      this.messages.set(d.messages); this.hasMore.set(!!d.has_more);
-      this.firstUnread.set(d.first_unread ?? null); this.unreadCount.set(d.unread ?? 0);
-    } else this.merge(d.messages);
-    void this.loadPics(d.messages);
     this.lead.set(!!d.lead);
     this.polls.update((p) => ({ ...p, ...(d.polls ?? {}) }));
     this.tasks.update((k) => ({ ...k, ...(d.tasks ?? {}) }));
@@ -470,10 +537,6 @@ export default class ChatPage implements OnDestroy {
       if (other && this.api.isCoordinator()) this.other.set(other);
       void this.loadLogs(other, d.calls ?? [], d.requests ?? []);
     }
-    this.addNames(d.messages);
-    // opening: at the first unread message (a little of what came before above it), else at the latest
-    if (first) this.afterRender(() => d.first_unread ? this.toUnread() : this.toBottom(false));
-    else if (wasBottom) this.afterRender(() => this.toBottom(false));
   }
 
   /** New messages while the chat is open: only those after the last one here (and they are read, as they are on screen) */
@@ -484,8 +547,9 @@ export default class ChatPage implements OnDestroy {
       `/channels/${id}/messages`, { after: last.id }).catch(() => null);
     if (!d || this.id() !== id) return;
     // a long gap (the phone slept): load the latest page fresh
-    if (d.has_more) { this.opened = null; await this.load(id); return; }
+    if (d.has_more) { this.opened = null; this.saved = null; await this.load(id); return; }
     if (!d.messages.length) return;
+    void this.store.put(id, d.messages);
     const wasBottom = this.atBottom();
     this.merge(d.messages);
     this.polls.update((p) => ({ ...p, ...(d.polls ?? {}) }));
@@ -497,27 +561,34 @@ export default class ChatPage implements OnDestroy {
     else this.newBelow.update((n) => n + d.messages.filter((m) => m.sender_id !== this.me).length);
   }
 
-  /** Scrolling up: the page before the first message shown, keeping the screen where it was */
+  /**
+   * Scrolling up: the page before the first message shown, keeping the screen where it was. From the server when there's
+   * signal (and saved), else from what's saved on the phone.
+   */
   async loadOlder() {
     const id = this.id(), first = this.messages()[0];
     if (!first || !this.hasMore() || this.loadingOlder()) return;
     this.loadingOlder.set(true);
     try {
-      const d = await this.api.get<{ messages: any[]; has_more: boolean; polls?: Record<string, PollCard>; tasks?: Record<string, TaskCard> }>(
-        `/channels/${id}/messages`, { before: first.id });
+      const d = this.outbox.online() ? await this.api.get<{ messages: any[]; has_more: boolean; polls?: Record<string, PollCard>; tasks?: Record<string, TaskCard> }>(
+        `/channels/${id}/messages`, { before: first.id }).catch(() => null) : null;
+      const page = d ? d.messages : await this.store.older(id, first, PAGE);
       if (this.id() !== id) return;
       const el = await this.content()?.getScrollElement();
       const fromEnd = el ? el.scrollHeight - el.scrollTop : 0;
-      this.merge(d.messages);
-      this.hasMore.set(d.has_more);
-      this.polls.update((p) => ({ ...p, ...(d.polls ?? {}) }));
-      this.tasks.update((k) => ({ ...k, ...(d.tasks ?? {}) }));
-      this.addNames(d.messages);
-      void this.loadPics(d.messages);
+      this.merge(page);
+      // with no signal, more only while the phone has older ones saved (scrolling up again online fetches the rest)
+      this.hasMore.set(d ? d.has_more : page.length >= PAGE);
+      if (d) {
+        void this.store.put(id, d.messages);
+        this.polls.update((p) => ({ ...p, ...(d.polls ?? {}) }));
+        this.tasks.update((k) => ({ ...k, ...(d.tasks ?? {}) }));
+      }
+      this.addNames(page);
+      void this.loadPics(page);
       // the same message stays under the finger: what was added above pushes the scroll down by its height
       this.afterRender(() => { if (el) el.scrollTop = el.scrollHeight - fromEnd; });
-    } catch (e) { await this.ui.error(e); }
-    finally { this.loadingOlder.set(false); }
+    } finally { this.loadingOlder.set(false); }
   }
 
   private merge(list: any[]) {
@@ -554,7 +625,7 @@ export default class ChatPage implements OnDestroy {
       if (bottom && this.newBelow()) this.newBelow.set(0);
     });
     // near the top: the page before (like a chat app, without a tap)
-    if (top < 300 && this.hasMore() && !this.loadingOlder() && this.opened === this.id()) void this.loadOlder();
+    if (top < 300 && this.hasMore() && !this.loadingOlder() && (this.opened === this.id() || this.saved === this.id())) void this.loadOlder();
   }
 
   /** The calls between us, their call requests, and (coordinators) what they reported today */

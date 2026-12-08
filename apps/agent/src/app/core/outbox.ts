@@ -4,6 +4,7 @@ import { encodeCallbackSms, encodeIncidentSms, encodeResultSms, type Severity } 
 import { Api, ApiError, spread } from './api';
 import { Ui } from './ui';
 import { Originals } from './originals';
+import { PhotoAlbum, type PhotoKind } from './photo-album';
 import { currentFix, type GeoFix } from './geo';
 import { photoMeta, type PhotoMeta } from './photo-meta';
 
@@ -65,6 +66,7 @@ export class Outbox {
   private api = inject(Api);
   private ui = inject(Ui);
   private originals = inject(Originals);
+  private album = inject(PhotoAlbum);
   /** Everything stored on this phone, for every person and organisation that has signed in here. */
   private readonly all = signal<OutItem[]>([]);
   /** Only the signed-in person's items, for the organisation they are signed in to now. Others stay stored until that person signs back in. */
@@ -111,6 +113,10 @@ export class Outbox {
     const item: OutItem = { id: crypto.randomUUID(), kind, payload, photo: list[0] ?? null, photos: list.slice(1), createdAt: Date.now(), status: 'waiting', label,
       tenantId: me?.tenant_id, memberId: me?.id, agentCode: me?.agent_code ?? null, photoMeta: list.length ? list.map((b) => photoMeta(b)) : undefined };
     await this.put(item);
+    // every photo taken in the app keeps a copy on the phone, also once sent (the first under the item's own id: a chat
+    // photo is then shown from the phone, not downloaded again)
+    const pk: PhotoKind = kind === 'message' ? 'chat' : kind === 'result' ? 'sheet' : kind === 'incident_details' || payload['sos'] ? 'sos' : kind === 'incident' ? 'report' : 'other';
+    list.forEach((b, n) => { if (!b.type.startsWith('audio/')) void this.album.keep(n ? `${item.id}-${n}` : item.id, pk, label, b); });
     // A chat message (text) goes at once, not behind a photo or report that is uploading; it stays in the queue,
     // so with no signal it goes later like the rest (sent twice is harmless: the server keeps one per id)
     if (kind === 'message' && !list.length) void this.sendNow(item); else void this.sync();

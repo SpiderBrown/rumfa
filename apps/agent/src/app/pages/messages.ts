@@ -1,4 +1,5 @@
-import { Component, OnDestroy, computed, inject, signal } from '@angular/core';
+import { Component, OnDestroy, computed, effect, inject, signal, untracked } from '@angular/core';
+import { Outbox } from '../core/outbox';
 import { NgTemplateOutlet } from '@angular/common';
 import { Router, RouterLink } from '@angular/router';
 import { IonBadge, IonContent, IonFab, IonIcon, IonItem, IonLabel, IonList, IonNote, IonRefresher,
@@ -17,6 +18,7 @@ import { CALLBACK_REASONS } from '@rumfa/shared';
 import { AgoPipe } from '../core/clock';
 import { type Channel, channelPreview, channelSubtitle, channelTime, channelTitle, lastCall } from '../core/channel-label';
 import { CallGlyph } from '../core/call-glyph';
+import { ChatStore } from '../core/chat-store';
 
 const LEVEL_ORDER: Record<string, number> = { ward: 0, lga: 1, state: 2 };
 /** The team I lead first, then the one I am in */
@@ -79,6 +81,7 @@ const teamOrder = (c: Channel) => (c.lead ? -1 : LEVEL_ORDER[c.kind] ?? 9);
         }
       </div>
     }
+    @if (offline()) { <div class="offline"><ion-icon name="cloud-offline" /> {{ t('No signal · showing chats saved on this phone') }}</div> }
     <!-- Two sections: groups and direct messages (my groups pinned on top), then cases -->
     @if (area().length || directs().length) {
       <p class="section-title">{{ t('Groups and direct messages') }}</p>
@@ -161,6 +164,8 @@ const teamOrder = (c: Channel) => (c.lead ? -1 : LEVEL_ORDER[c.kind] ?? 9);
     ion-item.conv + ion-item.conv { border-top: 1px solid var(--r-line); }
     ion-item.conv:active { --background: #f6f7f9; }
     .endspace { height: 90px; }
+    .offline { display: flex; align-items: center; justify-content: center; gap: 6px; margin: 8px 12px 0; padding: 6px 10px; border-radius: 10px;
+      background: #fff7e6; color: #8a5a00; font-size: 12.5px; font-weight: 600; } .offline ion-icon { font-size: 16px; }
     .callme { display: flex; align-items: center; gap: 12px; width: calc(100% - 24px); margin: 12px 12px 6px; padding: 14px; border: 1px solid #d5eadb;
       border-radius: 16px; background: #f1f8f3; color: var(--ion-text-color); font: inherit; text-align: left; }
     .callme span { flex: 1; display: flex; flex-direction: column; gap: 2px; font-size: 14px; }
@@ -201,6 +206,9 @@ export default class MessagesPage implements OnDestroy, ViewWillEnter {
   callback = signal<{ id: string; status: string } | null>(null);
   /** State coordinators have nobody above them to ask */
   canAskCall = () => !(this.api.isCoordinator() && this.api.me()?.level === 'state');
+  private store = inject(ChatStore);
+  /** the server couldn't be reached: the list saved on this phone */
+  offline = signal(false);
   area = signal<Channel[]>([]);
   private all = signal<Channel[]>([]);
   loaded = signal(false);
@@ -218,7 +226,12 @@ export default class MessagesPage implements OnDestroy, ViewWillEnter {
   requests = signal<any[]>([]);
   private stopReq = this.api.onChange(() => void this.loadRequests(), ['callback_requests']);
 
-  constructor() { void this.load(); void this.loadCoordinator(); void this.loadCallback(); void this.loadRequests(); }
+  private outbox = inject(Outbox);
+  constructor() {
+    void this.load(); void this.loadCoordinator(); void this.loadCallback(); void this.loadRequests();
+    // signal back after the server couldn't be reached: catch up
+    effect(() => { if (this.outbox.online() && untracked(this.offline)) void this.load(); });
+  }
 
   async loadRequests() {
     if (!this.api.isCoordinator()) return;
@@ -289,9 +302,16 @@ export default class MessagesPage implements OnDestroy, ViewWillEnter {
   initialsOf(name: string) { return name.replace(/[^\p{L}\s]/gu, '').split(' ').filter(Boolean).slice(0, 2).map((w) => w[0]).join('').toUpperCase(); }
 
   async load() {
+    // the list saved on this phone at once (no signal: it stays), then the server's
+    if (!this.loaded()) {
+      const kept = await this.store.list();
+      if (kept && !this.loaded()) { this.area.set(kept.area); this.all.set(kept.all); this.loaded.set(true); }
+    }
     const [a, all] = await Promise.all([this.api.get<Channel[]>('/channels/area').catch(() => null), this.api.get<Channel[]>('/channels').catch(() => null)]);
     if (a) this.area.set(a.sort((x, y) => teamOrder(x) - teamOrder(y)));
     if (all) this.all.set(all);
+    if (a || all) void this.store.saveList(a, all);
+    this.offline.set(!a && !all);
     this.loaded.set(true);
     // Hear about new messages in every conversation listed (the server only sends a chat's messages to its followers)
     this.unfollow.forEach((f) => f());

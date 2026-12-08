@@ -1,4 +1,4 @@
-const CACHE_NAME = 'rumfa-agent-shell-v5';
+const CACHE_NAME = 'rumfa-agent-shell-v6';
 // A local copy (ng serve, a dev build): file names don't change with the code, so nothing is cached there
 const LOCAL = ['localhost', '127.0.0.1', '[::1]'].includes(self.location.hostname);
 const APP_SHELL = [
@@ -86,6 +86,10 @@ self.addEventListener('push', (event) => {
   let m = {};
   try { m = event.data ? event.data.json() : {}; } catch { m = { title: 'Rumfa', body: event.data ? event.data.text() : '' }; }
   const data = m.data || {};
+  // an app call reached this phone: the caller's screen turns from "Calling…" to "Ringing…" (the address carries a key for this call)
+  if (data.template === 'app_call' && typeof data.rang_url === 'string' && data.rang_url.startsWith('http')) {
+    event.waitUntil(fetch(data.rang_url, { method: 'POST', mode: 'no-cors' }).catch(() => undefined));
+  }
   event.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((wins) => {
     // already reading that chat in a window in front: no notification (like a chat app)
     if (data.channel_id && wins.some((w) => w.focused && showsChat(w.url, data.channel_id))) return;

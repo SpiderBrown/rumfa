@@ -12,7 +12,7 @@ export interface Me {
   area_code: string; languages: string[]; brand: string;
 }
 export interface SummaryPush { summary: 'live-count' | 'results' | 'election-day'; area: string; election: string; group: string | null; data: any }
-export interface Change { t: string; op: string; id?: string; case_id?: string; channel_id?: string; status?: string; pu_code?: string }
+export interface Change { t: string; op: string; id?: string; rang?: boolean; case_id?: string; channel_id?: string; status?: string; pu_code?: string }
 interface Session { accessToken: string; refreshToken: string; expiresIn: number; membership: { mid: string; tid: string; brand: string; role: string } }
 
 export class ApiError extends Error {

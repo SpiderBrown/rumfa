@@ -1,7 +1,7 @@
-import { BadRequestException, Body, Controller, Get, HttpCode, NotFoundException, Param, ParseUUIDPipe, Post } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, HttpCode, NotFoundException, Param, ParseUUIDPipe, Post, Query } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiProperty, ApiPropertyOptional, ApiTags } from '@nestjs/swagger';
 import { ArrayMinSize, IsArray, IsIn, IsOptional, IsString, IsUUID, MaxLength } from 'class-validator';
-import { CurrentUser, Roles } from '../auth/decorators';
+import { CurrentUser, Public, Roles } from '../auth/decorators';
 import type { AuthUser } from '../auth/auth.types';
 import { Db } from '../database/db.service';
 import { ProvidersService } from '../common/providers.service';
@@ -139,6 +139,14 @@ export class CallsController {
 
   @Get('app/:id')
   getApp(@CurrentUser() u: AuthUser, @Param('id', ParseUUIDPipe) id: string) { return this.appCalls.get(u, id); }
+
+  /** My app is ringing for this call (the caller then sees "Ringing…") */
+  @Post('app/:id/ringing') @HttpCode(204)
+  async ringing(@CurrentUser() u: AuthUser, @Param('id', ParseUUIDPipe) id: string) { await this.appCalls.rang(id, { mid: u.mid }); }
+
+  /** The call's notification reached the callee's phone (sent by its service worker, which has no sign-in: the key is for this call) */
+  @Public() @Post('app/:id/rang') @HttpCode(204)
+  async rangByPush(@Param('id', ParseUUIDPipe) id: string, @Query('key') key: string) { await this.appCalls.rang(id, { key: key ?? '' }); }
 
   @Post('app/:id/answer') @HttpCode(200)
   answer(@CurrentUser() u: AuthUser, @Param('id', ParseUUIDPipe) id: string) { return this.appCalls.answer(u, id); }

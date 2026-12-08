@@ -13,7 +13,7 @@ export interface Me {
 /** Ways the organisation lets people call from the app (its admins switch these on or off). */
 export interface CallOptions { phone: boolean; bridged: boolean; webrtc: boolean; inapp: boolean }
 export interface Membership { mid: string; tid: string; brand: string; name: string; role: string; level: string; area: string }
-export interface Change { t: string; op: string; id?: string; case_id?: string; channel_id?: string; status?: string; volunteer_id?: string }
+export interface Change { t: string; op: string; id?: string; rang?: boolean; case_id?: string; channel_id?: string; status?: string; volunteer_id?: string }
 interface Session { accessToken: string; refreshToken: string; expiresIn: number; membership: Membership }
 interface Device { phone: string; deviceId: string; deviceSecret: string }
 export type SignIn = { done: true } | { done: false; selectToken: string; memberships: Membership[] };

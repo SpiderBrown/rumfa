@@ -569,6 +569,16 @@ describe('API endpoints and webhooks (e2e)', () => {
     await http.get(api(`/calls/app/${id}`)).set(as(AGENT4)).expect(404);
     const [push] = await ds.query(`select template, data from public.outbox where to_volunteer = $1 and template = 'app_call' order by id desc limit 1`, [AGENT3]);
     expect(push.data.call_id).toBe(id);
+    // "Calling…" until the agent's phone rings: their app says so, or the notification reaches it (its address has a key for this call)
+    expect((await http.get(api(`/calls/app/${id}`)).set(as(SUP)).expect(200)).body.rang).toBe(false);
+    const rangUrl = new URL(push.data.rang_url);
+    expect(rangUrl.pathname).toBe(`/api/v1/calls/app/${id}/rang`);
+    await http.post(api(`/calls/app/${id}/rang?key=wrong-key-wrong-key-xxxx`)).expect(403);
+    await http.post(api(`/calls/app/${id}/ringing`)).set(as(AGENT4)).expect(204);   // not theirs: nothing changes
+    expect((await http.get(api(`/calls/app/${id}`)).set(as(SUP)).expect(200)).body.rang).toBe(false);
+    await http.post(rangUrl.pathname + rangUrl.search).expect(204);
+    expect((await http.get(api(`/calls/app/${id}`)).set(as(SUP)).expect(200)).body).toMatchObject({ status: 'ringing', rang: true });   // "Ringing…"
+    await http.post(api(`/calls/app/${id}/ringing`)).set(as(AGENT3)).expect(204);   // the app too: still once
 
     // Busy while ringing; only the callee can answer, once
     await http.post(api('/calls/app')).set(as(ADMIN)).send({ volunteerId: AGENT3 }).expect(409);
@@ -965,6 +975,42 @@ describe('API endpoints and webhooks (e2e)', () => {
     expect(new Date(t.read_at) >= new Date(sent.created_at)).toBe(true);        // blue ✓✓
     // the chat's open screen also gets them with the messages; group chats have none (direct chats only)
     expect((await http.get(api(`/channels/${channelId}`)).set(as(ADMIN)).expect(200)).body.receipts.read_at).toBe(t.read_at);
+    await ds.query(`delete from public.outbox where template in ('new_message', 'new_message_sms')`);
+  });
+
+  it('chats open at the first unread message and load older ones a page at a time', async () => {
+    const { channelId } = (await http.post(api('/channels/direct')).set(as(ADMIN)).send({ otherId: AGENT4 }).expect(201)).body;
+    await http.get(api(`/channels/${channelId}`)).set(as(AGENT4)).expect(200);   // read up to now
+    // 60 old ones the agent has read, then 5 new
+    await ds.query(`insert into public.messages (channel_id, sender_id, kind, body, client_id, created_at, tenant_id)
+                    select $1, $2, 'text', 'old ' || g, gen_random_uuid(), now() - interval '2 hours' + g * interval '1 second', c.tenant_id
+                      from generate_series(1, 60) g, public.channels c where c.id = $1`, [channelId, ADMIN]);
+    await http.get(api(`/channels/${channelId}`)).set(as(AGENT4)).expect(200);
+    await new Promise((r) => setTimeout(r, 20));
+    const fresh: string[] = [];
+    for (let i = 1; i <= 5; i++) fresh.push((await http.post(api(`/channels/${channelId}/messages`)).set(as(ADMIN)).send({ body: `new ${i}`, clientId: uuid() }).expect(201)).body.id);
+    const open = (await http.get(api(`/channels/${channelId}`)).set(as(AGENT4)).expect(200)).body;
+    expect(open.messages.length).toBe(40);                   // one page, not the whole chat
+    expect(open.has_more).toBe(true);
+    expect(open.first_unread).toBe(fresh[0]);                // opens at "5 unread messages"
+    expect(open.unread).toBe(5);
+    expect(open.messages.at(-1).body).toBe('new 5');         // oldest first, latest last
+    // scrolling up: the page before, oldest first, until there's nothing more
+    const p1 = (await http.get(api(`/channels/${channelId}/messages`)).query({ before: open.messages[0].id }).set(as(AGENT4)).expect(200)).body;
+    expect(p1.has_more).toBe(false);                        // the rest of the chat (60 old ones and what was there before)
+    expect(p1.messages.length).toBeGreaterThanOrEqual(25);
+    expect(p1.messages.filter((m: any) => /^old /.test(m.body)).map((m: any) => m.body).slice(0, 2)).toEqual(['old 1', 'old 2']);
+    expect(p1.messages.at(-1).created_at <= open.messages[0].created_at).toBe(true);
+    // opened again: nothing unread now
+    expect((await http.get(api(`/channels/${channelId}`)).set(as(AGENT4)).expect(200)).body.first_unread).toBeNull();
+    // while open: only what came after the last one shown, and it's read at once
+    const more = (await http.post(api(`/channels/${channelId}/messages`)).set(as(ADMIN)).send({ body: 'one more', clientId: uuid() }).expect(201)).body;
+    const after = (await http.get(api(`/channels/${channelId}/messages`)).query({ after: fresh[4] }).set(as(AGENT4)).expect(200)).body;
+    expect(after.messages.map((m: any) => m.id)).toEqual([more.id]);
+    const t = (await http.get(api(`/channels/${channelId}/receipts`)).set(as(ADMIN)).expect(200)).body;
+    expect(new Date(t.read_at) >= new Date(more.created_at)).toBe(true);
+    // someone outside the chat gets nothing
+    await http.get(api(`/channels/${channelId}/messages`)).query({ before: fresh[0] }).set(as(AGENT3)).expect(404);
     await ds.query(`delete from public.outbox where template in ('new_message', 'new_message_sms')`);
   });
 

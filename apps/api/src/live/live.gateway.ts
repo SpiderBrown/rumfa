@@ -25,7 +25,7 @@ const SUMMARY_NAME = { live: 'live-count', results: 'results', day: 'election-da
 const DAY_TABLES = new Set(['cases', 'checkins', 'unit_figure_updates', 'verifications', 'live_counts']);
 
 /** What a change event may tell a client: ids and status only. */
-const PUBLIC_KEYS = ['t', 'op', 'id', 'case_id', 'channel_id', 'status', 'pu_code', 'election_id', 'volunteer_id'];
+const PUBLIC_KEYS = ['t', 'op', 'id', 'case_id', 'channel_id', 'status', 'pu_code', 'election_id', 'volunteer_id', 'rang'];
 const pick = (e: Record<string, any>) => Object.fromEntries(PUBLIC_KEYS.filter((k) => e[k] !== undefined && e[k] !== null).map((k) => [k, e[k]]));
 
 const rooms = {

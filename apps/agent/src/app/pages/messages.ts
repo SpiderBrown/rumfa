@@ -99,11 +99,12 @@ const teamOrder = (c: Channel) => (c.lead ? -1 : LEVEL_ORDER[c.kind] ?? 9);
 
     <ng-template #row let-c let-pinned="pinned">
       <ion-item [routerLink]="['/chat', c.id]" detail="false" [class.unread]="c.unread" [class.pinned]="pinned" class="conv">
+        <!-- the Room's icons: a person, or a group; a case by its kind -->
         <div slot="start" class="avatar" [class]="'avatar ' + c.kind + (c.kind === 'case' ? ' ' + caseTone(c) : '')">
           @switch (c.kind) {
             @case ('case') { <ion-icon [name]="icon(c)" /> }
-            @case ('direct') { <span>{{ initials(c) }}</span> }
-            @default { <ion-icon name="people" /> }
+            @case ('direct') { <ion-icon name="r-person" /> }
+            @default { <ion-icon name="r-groups" /> }
           }
         </div>
         <ion-label>
@@ -168,7 +169,7 @@ const teamOrder = (c: Channel) => (c.lead ? -1 : LEVEL_ORDER[c.kind] ?? 9);
     .avatar { width: 46px; height: 46px; border-radius: 14px; display: grid; place-items: center; flex: none; margin-right: 12px;
       background: #0f766e; color: #fff; font-weight: 800; }
     /* soft tints, like the Room's: people round and blue, groups teal, cases by how serious (closed: grey) */
-    .avatar ion-icon { font-size: 22px; } .avatar.direct { background: #e3ecf7; color: #1f4e8c; border-radius: 50%; }
+    .avatar ion-icon { font-size: 24px; } .avatar.direct { background: #e3ecf7; color: #1f4e8c; }
     .avatar.ward, .avatar.lga, .avatar.state { background: #e6f2ef; color: #0f766e; }
     .avatar.case { background: #fdf3d8; color: #8a5a00; } .avatar.case.sev-critical { background: #fdecea; color: #b42318; }
     .avatar.case.sev-high { background: #fdeee4; color: #b4541a; } .avatar.case.sev-low { background: #e3f1e6; color: #2f6b3a; }
@@ -306,5 +307,4 @@ export default class MessagesPage implements OnDestroy, ViewWillEnter {
   icon(c: Channel) { return categoryIcon(c.label?.categoryCode); }
   callOf(c: Channel) { return lastCall(c); }
   caseTone(c: Channel) { return c.label?.caseStatus === 'closed' ? 'closed' : `sev-${c.label?.severity ?? 'medium'}`; }
-  initials(c: Channel) { return (c.label?.person ?? '?').replace(/[^\p{L}\s]/gu, '').split(' ').filter(Boolean).slice(0, 2).map((w) => w[0]).join('').toUpperCase(); }
 }

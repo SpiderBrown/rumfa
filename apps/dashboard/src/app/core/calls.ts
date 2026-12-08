@@ -17,6 +17,8 @@ export interface ActiveCall {
   via: 'browser' | 'phone' | 'app';
   /** App calls: calling (ringing them), incoming (ringing me), connected */
   phase: 'calling' | 'incoming' | 'connected';
+  /** calling: their phone has started ringing (their app rang, or the call's notification reached it) */
+  rang?: boolean;
   muted?: boolean;
 }
 const ENDED: Record<string, string> = { completed: 'Call ended', no_answer: 'No answer', busy: 'They could not take the call', failed: 'Call failed' };
@@ -145,6 +147,8 @@ export class Calls {
       this.active.set({ callId, label: c.caller.full_name, via: 'app', phase: 'incoming' });
       this.stopRinging();
       this.ringer = ring();
+      // the caller's screen turns from "Calling…" to "Ringing…"
+      void this.api.post(`/calls/app/${callId}/ringing`).catch(() => undefined);
     } finally { this.looking.delete(callId); }
   }
 
@@ -179,17 +183,18 @@ export class Calls {
     const isApp = a.via === 'app' || a.kind === 'app';
     // While it rings here too: if the "ended" update is missed, this is what stops the ringing.
     if (!isApp || !a.callId || (a.phase === 'incoming' && this.answering === a.callId) || (a.phase === 'connected' && this.ticks % 3)) return;
-    const c = await this.api.get<{ status: string }>(`/calls/app/${a.callId}`).catch(() => null);
-    if (c) this.onCallChange({ id: a.callId, op: 'update', status: c.status });
+    const c = await this.api.get<{ status: string; rang?: boolean }>(`/calls/app/${a.callId}`).catch(() => null);
+    if (c) this.onCallChange({ id: a.callId, op: 'update', status: c.status, rang: c.rang });
   }
 
   /** Live updates about app calls I am in. */
-  onCallChange(c: { id?: string; op: string; status?: string }) {
+  onCallChange(c: { id?: string; op: string; status?: string; rang?: boolean }) {
     if (!c.id) return;
     const a = this.active();
     if (c.status === 'ringing' && c.op === 'insert') { void this.incoming(c.id); return; }
     if (a?.callId !== c.id) return;
     if (c.status === 'answered' && a.phase === 'incoming' && this.answering !== c.id) { this.reset(); this.ui.toast('Answered on another screen'); return; }
+    if (c.status === 'ringing' && c.rang && a.phase === 'calling' && !a.rang) { this.active.set({ ...a, rang: true }); return; }
     if (c.status === 'answered' && a.phase === 'calling') { clearTimeout(this.ringTimer); this.active.set({ ...a, phase: 'connected' }); }
     else if (c.status && ENDED[c.status]) { this.reset(); this.ui.toast(ENDED[c.status]); }
   }

@@ -1,4 +1,4 @@
-import { Component, OnDestroy, computed, effect, inject, input, signal } from '@angular/core';
+import { Component, OnDestroy, computed, effect, inject, input, signal, untracked, viewChild } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { Router } from '@angular/router';
 import { WavRecorder } from '../core/wav-recorder';
@@ -37,9 +37,17 @@ const REQ: Record<string, string> = { waiting: 'waiting', calling: 'being called
     </ion-buttons>
   </ion-toolbar>
   </ion-header>
-  <ion-content class="ion-padding">
+  <ion-content class="ion-padding" [scrollEvents]="true" (ionScroll)="onScroll($event)">
+    <!-- Like a chat app: opens at the first unread message (or the latest), older ones load as you scroll up -->
+    @if (hasMore()) {
+      <div class="older">@if (loadingOlder()) { <span>{{ t('Loading…') }}</span> } @else { <button class="lnk" (click)="loadOlder()">{{ t('Earlier messages') }}</button> }</div>
+    }
     <!-- Messages, and in a direct chat the calls, call requests and reports (coordinators) in the same timeline -->
-    @for (r of rows(); track r.key) {
+    @for (r of rows(); track r.key; let i = $index) {
+      @if (dayBreak(i)) { <div class="day"><span>{{ day(r.at) }}</span></div> }
+      @if (r.m && r.m.id === firstUnread()) {
+        <div class="unread-line" id="first-unread"><span>{{ unreadCount() }} {{ t(unreadCount() === 1 ? 'unread message' : 'unread messages') }}</span></div>
+      }
       @if (r.m; as m) {
         <div class="msg" [class.mine]="m.sender_id === me" [class.card]="(m.kind === 'poll' && polls()[m.id]) || (m.kind === 'task' && tasks()[m.id])">
           <!-- who wrote it: in groups and case chats (a direct chat is one person: no name, like the Room) -->
@@ -132,6 +140,11 @@ const REQ: Record<string, string> = { waiting: 'waiting', calling: 'being called
           @else if (q.status === 'sent') { <ion-icon class="tk" name="checkmark" [attr.aria-label]="t('Sent')" /> }
           @else { <ion-icon class="tk" name="time-outline" [attr.aria-label]="t('Sending')" /> }
         </div></div>
+    }
+    @if (!atBottom()) {
+      <!-- back to the latest (with how many came in while reading higher up) -->
+      <button slot="fixed" class="tobottom" (click)="toBottom(true)" [attr.aria-label]="t('Latest messages')">
+        @if (newBelow()) { <b>{{ newBelow() }}</b> }<ion-icon name="chevron-down" /></button>
     }
     @if (big(); as url) { <button class="viewer" (click)="big.set(null)" [attr.aria-label]="t('Close')"><img [src]="url" alt="" /></button> }
   </ion-content>
@@ -243,7 +256,17 @@ const REQ: Record<string, string> = { waiting: 'waiting', calling: 'being called
     .compose .x { border: 0; background: none; font-size: 20px; color: var(--r-muted); display: grid; place-items: center; padding: 4px; }
     .compose .chk { display: flex; align-items: center; gap: 8px; font-size: 14px; }
     .compose .go { border: 0; border-radius: 14px; padding: 12px; background: var(--r-accent); color: #fff; font: inherit; font-weight: 800; font-size: 15px; }
-    .log.orange > ion-icon { color: var(--r-high); } .log.red b { color: #b42318; }`,
+    .log.orange > ion-icon { color: var(--r-high); } .log.red b { color: #b42318; }
+    .older { text-align: center; padding: 4px 0 8px; font-size: 13px; color: var(--r-muted); } .older .lnk { margin: 0; }
+    .day { text-align: center; margin: 12px 0 6px; } .day span { display: inline-block; background: #eef1f4; color: var(--r-ink-2, #475569);
+      font-size: 12px; font-weight: 700; padding: 3px 10px; border-radius: 8px; }
+    .unread-line { text-align: center; margin: 10px -16px; padding: 4px 0; background: rgba(15, 118, 110, .08); }
+    .unread-line span { font-size: 12.5px; font-weight: 700; color: var(--r-accent, #0f766e); }
+    .tobottom { position: absolute; right: 14px; bottom: 14px; width: 42px; height: 42px; border-radius: 50%; border: 1px solid var(--r-line);
+      background: #fff; box-shadow: 0 2px 8px rgba(15, 23, 42, .18); display: grid; place-items: center; color: var(--r-ink-2, #475569); padding: 0; }
+    .tobottom ion-icon { font-size: 22px; }
+    .tobottom b { position: absolute; top: -6px; right: -4px; min-width: 20px; height: 20px; border-radius: 10px; background: var(--r-accent, #0f766e);
+      color: #fff; font-size: 11px; display: grid; place-items: center; padding: 0 5px; }`,
 })
 export default class ChatPage implements OnDestroy {
   id = input.required<string>();
@@ -286,10 +309,35 @@ export default class ChatPage implements OnDestroy {
     return this.outbox.items().filter((i) => i.kind === 'message' && i.payload['channel'] === this.id() && !have.has(i.id)
       && (i.status !== 'sent' || Date.now() - i.createdAt < 10 * 60_000));
   });
-  rows = computed(() => [
-    ...this.messages().map((m) => ({ key: 'm' + m.id, at: m.created_at as string, m, e: null as LogEntry | null })),
-    ...this.logs().map((l, i) => ({ key: 'l' + i, at: l.at, m: null, e: l.e })),
-  ].sort((a, b) => a.at.localeCompare(b.at)));
+  rows = computed(() => {
+    const msgs = this.messages();
+    // with older messages still to load, calls and requests before the first one shown wait for them (the timeline stays in order)
+    const from = this.hasMore() && msgs.length ? msgs[0].created_at as string : '';
+    return [
+      ...msgs.map((m) => ({ key: 'm' + m.id, at: m.created_at as string, m, e: null as LogEntry | null })),
+      ...this.logs().filter((l) => l.at >= from).map((l, i) => ({ key: 'l' + l.at + i, at: l.at, m: null, e: l.e })),
+    ].sort((a, b) => a.at.localeCompare(b.at));
+  });
+  /** More messages before the first one shown (they load a page at a time as you scroll up) */
+  hasMore = signal(false);
+  loadingOlder = signal(false);
+  /** The first message that was new when the chat opened, and how many were (the "N unread messages" line) */
+  firstUnread = signal<string | null>(null);
+  unreadCount = signal(0);
+  /** Scrolled to the end; otherwise new messages are counted on the ↓ button instead of moving the screen */
+  atBottom = signal(true);
+  newBelow = signal(0);
+  private content = viewChild(IonContent);
+  /** this chat's first load (it decides where the chat opens) */
+  private opened: string | null = null;
+  private newerTimer: any;
+  dayBreak(i: number) { const r = this.rows(); return i === 0 || new Date(r[i].at).toDateString() !== new Date(r[i - 1].at).toDateString(); }
+  day(at: string) {
+    const d = new Date(at), today = new Date(), y = new Date(Date.now() - 86_400_000);
+    if (d.toDateString() === today.toDateString()) return this.t('Today');
+    if (d.toDateString() === y.toDateString()) return this.t('Yesterday');
+    return d.toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' });
+  }
   draft = '';
   /** Team chats: whether I lead it, and the poll and team task cards */
   lead = signal(false);
@@ -308,21 +356,25 @@ export default class ChatPage implements OnDestroy {
     // Sent from here but not on the list yet: reload once it has gone
     effect(() => {
       const missing = this.queued().some((i) => i.status === 'sent');
-      if (missing) { clearTimeout(this.sentTimer); this.sentTimer = setTimeout(() => void this.load(this.id()), 400); }
+      if (missing) { clearTimeout(this.sentTimer); this.sentTimer = setTimeout(() => void this.newer(this.id()), 400); }
     });
     effect(() => {
       const id = this.id();
+      untracked(() => { this.messages.set([]); this.logs.set([]); this.hasMore.set(false); this.firstUnread.set(null); this.unreadCount.set(0);
+        this.newBelow.set(0); this.atBottom.set(true); this.opened = null; });
       void this.load(id);
       this.stopLive(); this.unfollow();
       this.unfollow = this.api.follow({ channel: id });
       this.stopLive = this.api.onChange((c) => {
         // the other person's app got, or read, this chat: my ticks turn (no reload)
         if (c.t === 'receipts') { if (c.channel_id === id && c.volunteer_id !== this.me) void this.loadReceipts(id); return; }
-        if (c.channel_id === id || c.t === 'calls' || c.t === 'callback_requests') void this.load(id);
+        // a new message: only what came after the last one here (a burst in a busy group is fetched once)
+        if (c.t === 'messages' && c.channel_id === id) { clearTimeout(this.newerTimer); this.newerTimer = setTimeout(() => void this.newer(id), 250); return; }
+        if ((c.t === 'calls' || c.t === 'callback_requests') && this.direct()) void this.load(id);
       }, ['messages', 'receipts', 'calls', 'callback_requests']);
     });
   }
-  ngOnDestroy() { this.stopLive(); this.unfollow(); clearTimeout(this.sentTimer); this.audio?.pause(); this.cancelNote(); this.urls.forEach((u) => URL.revokeObjectURL(u)); this.locals.forEach((u) => URL.revokeObjectURL(u)); }
+  ngOnDestroy() { this.stopLive(); this.unfollow(); clearTimeout(this.sentTimer); clearTimeout(this.newerTimer); this.audio?.pause(); this.cancelNote(); this.urls.forEach((u) => URL.revokeObjectURL(u)); this.locals.forEach((u) => URL.revokeObjectURL(u)); }
 
   /** The voice note playing now (one at a time) */
   playing = signal<string | null>(null);
@@ -391,26 +443,118 @@ export default class ChatPage implements OnDestroy {
     try { window.open(await this.mediaUrl(m), '_blank'); } catch (e) { await this.ui.error(e); }
   }
 
+  /** The chat: its latest page (or from the first unread message), with the call log and cards. Older pages already shown stay. */
   async load(id: string) {
     const d = await this.api.get<{ channel: any; messages: any[]; person: any; calls: any[]; requests: any[]; lead?: boolean;
-      polls?: Record<string, PollCard>; tasks?: Record<string, TaskCard>; receipts?: { delivered_at: string | null; read_at: string | null } | null }>(`/channels/${id}`).catch(() => null);
-    if (!d) return;
+      polls?: Record<string, PollCard>; tasks?: Record<string, TaskCard>; receipts?: { delivered_at: string | null; read_at: string | null } | null;
+      has_more?: boolean; first_unread?: string | null; unread?: number }>(`/channels/${id}`).catch(() => null);
+    if (!d || this.id() !== id) return;
+    const first = this.opened !== id;
+    this.opened = id;
     this.receipts.set(d.receipts ?? null);
     // Same naming as the conversation list: the place, problem or person first, code last
     this.name.set(channelTitle(d.channel, this.t));
     this.sub.set(channelSubtitle(d.channel, this.t));
-    this.messages.set(d.messages);
+    const wasBottom = this.atBottom();
+    if (first) {
+      this.messages.set(d.messages); this.hasMore.set(!!d.has_more);
+      this.firstUnread.set(d.first_unread ?? null); this.unreadCount.set(d.unread ?? 0);
+    } else this.merge(d.messages);
     void this.loadPics(d.messages);
     this.lead.set(!!d.lead);
-    this.polls.set(d.polls ?? {});
-    this.tasks.set(d.tasks ?? {});
+    this.polls.update((p) => ({ ...p, ...(d.polls ?? {}) }));
+    this.tasks.update((k) => ({ ...k, ...(d.tasks ?? {}) }));
     this.direct.set(d.channel.kind === 'direct');
     if (d.channel.kind === 'direct') {
       const other: string | null = d.person?.id ?? null;
       if (other && this.api.isCoordinator()) this.other.set(other);
       void this.loadLogs(other, d.calls ?? [], d.requests ?? []);
     }
-    this.names.set(Object.fromEntries(d.messages.filter((m) => m.sender_id).map((m) => [m.sender_id, m.sender_name ?? ''])));
+    this.addNames(d.messages);
+    // opening: at the first unread message (a little of what came before above it), else at the latest
+    if (first) this.afterRender(() => d.first_unread ? this.toUnread() : this.toBottom(false));
+    else if (wasBottom) this.afterRender(() => this.toBottom(false));
+  }
+
+  /** New messages while the chat is open: only those after the last one here (and they are read, as they are on screen) */
+  async newer(id: string) {
+    const last = this.messages().at(-1);
+    if (!last) { await this.load(id); return; }
+    const d = await this.api.get<{ messages: any[]; has_more: boolean; polls?: Record<string, PollCard>; tasks?: Record<string, TaskCard> }>(
+      `/channels/${id}/messages`, { after: last.id }).catch(() => null);
+    if (!d || this.id() !== id) return;
+    // a long gap (the phone slept): load the latest page fresh
+    if (d.has_more) { this.opened = null; await this.load(id); return; }
+    if (!d.messages.length) return;
+    const wasBottom = this.atBottom();
+    this.merge(d.messages);
+    this.polls.update((p) => ({ ...p, ...(d.polls ?? {}) }));
+    this.tasks.update((k) => ({ ...k, ...(d.tasks ?? {}) }));
+    this.addNames(d.messages);
+    void this.loadPics(d.messages);
+    const mineOnly = d.messages.every((m) => m.sender_id === this.me);
+    if (wasBottom || mineOnly) this.afterRender(() => this.toBottom(true));
+    else this.newBelow.update((n) => n + d.messages.filter((m) => m.sender_id !== this.me).length);
+  }
+
+  /** Scrolling up: the page before the first message shown, keeping the screen where it was */
+  async loadOlder() {
+    const id = this.id(), first = this.messages()[0];
+    if (!first || !this.hasMore() || this.loadingOlder()) return;
+    this.loadingOlder.set(true);
+    try {
+      const d = await this.api.get<{ messages: any[]; has_more: boolean; polls?: Record<string, PollCard>; tasks?: Record<string, TaskCard> }>(
+        `/channels/${id}/messages`, { before: first.id });
+      if (this.id() !== id) return;
+      const el = await this.content()?.getScrollElement();
+      const fromEnd = el ? el.scrollHeight - el.scrollTop : 0;
+      this.merge(d.messages);
+      this.hasMore.set(d.has_more);
+      this.polls.update((p) => ({ ...p, ...(d.polls ?? {}) }));
+      this.tasks.update((k) => ({ ...k, ...(d.tasks ?? {}) }));
+      this.addNames(d.messages);
+      void this.loadPics(d.messages);
+      // the same message stays under the finger: what was added above pushes the scroll down by its height
+      this.afterRender(() => { if (el) el.scrollTop = el.scrollHeight - fromEnd; });
+    } catch (e) { await this.ui.error(e); }
+    finally { this.loadingOlder.set(false); }
+  }
+
+  private merge(list: any[]) {
+    if (!list.length) return;
+    const byId = new Map(this.messages().map((m) => [m.id, m]));
+    for (const m of list) byId.set(m.id, m);
+    this.messages.set([...byId.values()].sort((a, b) => a.created_at === b.created_at ? (a.id < b.id ? -1 : 1) : a.created_at.localeCompare(b.created_at)));
+  }
+  private addNames(list: any[]) {
+    const add = list.filter((m) => m.sender_id && !this.names()[m.sender_id]);
+    if (add.length) this.names.update((n) => ({ ...n, ...Object.fromEntries(add.map((m) => [m.sender_id, m.sender_name ?? ''])) }));
+  }
+
+  // ---- where the chat is scrolled -------------------------------------------------------------------
+  /** once the new rows are drawn */
+  private afterRender(fn: () => void) { setTimeout(() => requestAnimationFrame(fn), 0); }
+  async toBottom(smooth: boolean) {
+    this.newBelow.set(0); this.atBottom.set(true);
+    await this.content()?.scrollToBottom(smooth ? 250 : 0);
+  }
+  private async toUnread() {
+    const el = await this.content()?.getScrollElement();
+    const line = el?.querySelector('#first-unread') as HTMLElement | null;
+    if (!el || !line) { await this.toBottom(false); return; }
+    // the line near the top, with a little of what came before it showing above
+    el.scrollTop = Math.max(0, line.offsetTop - 80);
+    this.atBottom.set(el.scrollHeight - el.scrollTop - el.clientHeight < 120);
+  }
+  onScroll(ev: CustomEvent) {
+    const top = (ev.detail as { scrollTop: number }).scrollTop;
+    void this.content()?.getScrollElement().then((el) => {
+      const bottom = el.scrollHeight - top - el.clientHeight < 120;
+      if (bottom !== this.atBottom()) this.atBottom.set(bottom);
+      if (bottom && this.newBelow()) this.newBelow.set(0);
+    });
+    // near the top: the page before (like a chat app, without a tap)
+    if (top < 300 && this.hasMore() && !this.loadingOlder() && this.opened === this.id()) void this.loadOlder();
   }
 
   /** The calls between us, their call requests, and (coordinators) what they reported today */
@@ -500,6 +644,7 @@ export default class ChatPage implements OnDestroy {
     const body = this.draft.trim();
     if (!body) return;
     this.draft = '';
+    this.afterRender(() => void this.toBottom(true));
     await this.outbox.add('message', { channel: this.id(), body }, 'Message');
   }
 

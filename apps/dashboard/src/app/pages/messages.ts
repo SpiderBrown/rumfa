@@ -290,9 +290,16 @@ const ROLE: Record<string, string> = { agent: 'Agent', volunteer: 'Volunteer', c
           </div>
         }
 
-        <div class="msgs" #scroller>
+        <div class="msgs" #scroller (scroll)="onScroll()">
+          <!-- Like a chat app: opens at the first unread message (or the latest); older ones load as you scroll up -->
+          @if (hasMore()) {
+            <div class="older">@if (loadingOlder()) { <span>Loading…</span> } @else { <button mat-button type="button" (click)="loadOlder()">Earlier messages</button> }</div>
+          }
           @for (l of lines(); track l.key; let i = $index) {
             @if (dayBreak(i)) { <div class="day"><span>{{ day(l.at) }}</span></div> }
+            @if (l.t === 'msg' && l.m.id === firstUnread()) {
+              <div class="unread-line" id="first-unread"><span>{{ unreadCount() }} unread {{ unreadCount() === 1 ? 'message' : 'messages' }}</span></div>
+            }
             @switch (l.t) {
               @case ('msg') {
                 <div class="msg" [class.mine]="l.m.sender_id === api.me()?.id" [class.sys]="l.m.kind === 'system'">
@@ -347,6 +354,11 @@ const ROLE: Record<string, string> = { agent: 'Agent', volunteer: 'Volunteer', c
               }
             }
           } @empty { <p class="empty center">No messages or calls yet. Say hello.</p> }
+          @if (!atBottom()) {
+            <!-- back to the latest, with how many came in while reading higher up -->
+            <button type="button" class="tobottom r-focus" (click)="toBottom(true)" aria-label="Latest messages" matTooltip="Latest messages">
+              @if (newBelow()) { <b>{{ newBelow() }}</b> }<mat-icon>keyboard_arrow_down</mat-icon></button>
+          }
         </div>
         @if (recording()) {
           <!-- Recording a voice note: stop sends it, the bin throws it away -->
@@ -371,7 +383,7 @@ const ROLE: Record<string, string> = { agent: 'Agent', volunteer: 'Volunteer', c
             <input #file type="file" accept="image/*" hidden (change)="attach($event)" />
             <button mat-icon-button type="button" (click)="file.click()" matTooltip="Send a photo" aria-label="Send a photo" [disabled]="sending()"><mat-icon>add_photo_alternate</mat-icon></button>
           }
-          <textarea [ngModel]="draft()" (ngModelChange)="draft.set($event)" name="draft" rows="1" [placeholder]="noteMode() ? 'A note only the room sees (the field never does)' : 'Write a message'"
+          <textarea #box [ngModel]="draft()" (ngModelChange)="draft.set($event)" name="draft" rows="1" [placeholder]="noteMode() ? 'A note only the room sees (the field never does)' : 'Write a message'"
             [attr.aria-label]="noteMode() ? 'Room note' : 'Message'" (keydown.enter)="enter($any($event))"></textarea>
           @if (noteMode()) { <button mat-flat-button type="submit" [disabled]="sending() || !draft().trim()">Add note</button> }
           @else if (draft().trim()) { <button mat-flat-button type="submit" [disabled]="sending()">Send</button> }
@@ -489,6 +501,13 @@ const ROLE: Record<string, string> = { agent: 'Agent', volunteer: 'Volunteer', c
     .banner.late { background: #fdecea; border-color: #f5c2bd; color: #7a1d14; }
     .banner .grow { display: flex; flex-direction: column; } .banner .grow span { font-size: 12.5px; }
     .msgs { flex: 1; overflow-y: auto; padding: 16px 18px; display: flex; flex-direction: column; gap: 8px; background: #fafbfc; }
+    .older { text-align: center; font-size: 12.5px; color: var(--r-muted); }
+    .unread-line { text-align: center; margin: 6px -18px; padding: 4px 0; background: rgba(15, 118, 110, .08); flex: none; }
+    .unread-line span { font-size: 12.5px; font-weight: 700; color: var(--r-accent); }
+    .tobottom { position: sticky; bottom: 4px; align-self: flex-end; flex: none; width: 40px; height: 40px; border-radius: 50%; border: 1px solid var(--r-line);
+      background: #fff; box-shadow: 0 2px 8px rgba(15, 23, 42, .18); display: grid; place-items: center; color: var(--r-ink-2); cursor: pointer; padding: 0; margin-top: -40px; }
+    .tobottom b { position: absolute; top: -6px; right: -4px; min-width: 20px; height: 20px; border-radius: 10px; background: var(--r-accent); color: #fff;
+      font-size: 11px; display: grid; place-items: center; padding: 0 5px; }
     .day { text-align: center; margin: 8px 0; } .day span { font-size: 11.5px; font-weight: 600; color: var(--r-muted); background: #eef1f4; border-radius: 10px; padding: 2px 10px; }
     .msg { align-self: flex-start; max-width: 68%; background: #fff; border: 1px solid var(--r-line); border-radius: 12px 12px 12px 4px; padding: 7px 10px; display: flex; flex-direction: column; gap: 4px; }
     .msg.mine { align-self: flex-end; background: #dff3ef; border-color: #c4e6df; border-radius: 12px 12px 4px 12px; }
@@ -671,7 +690,10 @@ export class MessagesPage implements OnDestroy {
     caption: `${m.sender_id === this.api.me()?.id ? 'You' : m.sender_name ?? 'Someone'}${m.body ? ' · ' + m.body : ''}`,
   })));
   /** Messages, calls and requests in one timeline, oldest first */
-  lines = computed<Line[]>(() => [
+  lines = computed<Line[]>(() => this.timeline().filter((l) => l.t === 'msg' || l.at >= this.from()));
+  /** with older messages still to load, calls and activity before the first one shown wait for them (the timeline stays in order) */
+  private from = computed(() => (this.hasMore() && this.msgs().length ? this.msgs()[0].created_at : ''));
+  private timeline = computed<Line[]>(() => [
     ...this.msgs().map((m) => ({ t: 'msg' as const, m, at: m.created_at, key: 'm' + (m.client_id ?? m.id) })),
     // mine still on the way (until the server's copy is in the list)
     ...this.outgoing().filter((o) => !this.msgs().some((m) => m.client_id === o.client_id)).map((m) => ({ t: 'msg' as const, m, at: m.created_at, key: 'm' + m.client_id })),
@@ -682,8 +704,20 @@ export class MessagesPage implements OnDestroy {
   /** A case chat: the case (summary, actions) and its activity, shown between the messages unless switched off */
   private caseStrip = viewChild(CaseStrip);
   private caseActivity = computed(() => { const k = this.caseStrip(); return k && k.showActivity() ? k.activity() : []; });
-  /** New lines (a message, or a case's activity arriving after the messages) bring the thread to its end */
-  private toEnd = effect(() => { this.lines().length; setTimeout(() => { const el = this.scroller()?.nativeElement; if (el) el.scrollTop = el.scrollHeight; }); });
+  /** A case's activity arriving after the messages: keeps the end in view if that's where you are */
+  private toEnd = effect(() => { this.caseActivity().length; if (untracked(this.atBottom)) this.afterRender(() => this.toBottom(false)); });
+  /** More messages before the first one shown (they load a page at a time as you scroll up) */
+  hasMore = signal(false);
+  loadingOlder = signal(false);
+  /** The first message that was new when the chat opened, and how many were (the "N unread messages" line) */
+  firstUnread = signal<string | null>(null);
+  unreadCount = signal(0);
+  /** Scrolled to the end; otherwise new messages are counted on the ↓ button instead of moving the thread */
+  atBottom = signal(true);
+  newBelow = signal(0);
+  /** the chat whose first page is shown (its first load decides where it opens) */
+  private shown: string | null = null;
+  private newerTimer: ReturnType<typeof setTimeout> | null = null;
   /** In a case chat: write a room note instead of a message */
   noteMode = signal(false);
 
@@ -712,7 +746,11 @@ export class MessagesPage implements OnDestroy {
     let typing: ReturnType<typeof setTimeout> | null = null;
     effect(() => { this.q(); if (this.filter() !== 'groups') return; if (typing) clearTimeout(typing); typing = setTimeout(() => void this.loadGroups(), 300); });
     this.stopLive = this.api.onChange((ch: any) => {
-      if (ch.t === 'messages' && ch.channel_id && ch.channel_id === this.openId()) void this.loadMsgs();
+      // a new message: only what came after the last one shown (a burst in a busy group is fetched once)
+      if (ch.t === 'messages' && ch.channel_id && ch.channel_id === this.openId()) {
+        if (this.newerTimer) clearTimeout(this.newerTimer);
+        this.newerTimer = setTimeout(() => { this.newerTimer = null; void this.newer(); }, 250);
+      }
       // the other person's app got, or read, this chat: my ticks turn
       if (ch.t === 'receipts' && ch.channel_id === this.openId() && ch.volunteer_id !== this.api.me()?.id) void this.loadReceipts();
       if ((ch.t === 'calls' || ch.t === 'callback_requests') && this.personId()) this.soonReload();
@@ -722,6 +760,7 @@ export class MessagesPage implements OnDestroy {
   }
   private groupsSoon: ReturnType<typeof setTimeout> | null = null;
   ngOnDestroy() {
+    if (this.newerTimer) clearTimeout(this.newerTimer);
     this.stopFollow?.(); this.stopLive(); this.stopMq(); clearInterval(this.clock); if (this.groupsSoon) clearTimeout(this.groupsSoon);
     this.cancelNote(); this.noteAudio?.pause(); this.noteUrls.forEach((u) => URL.revokeObjectURL(u));
   }
@@ -887,7 +926,8 @@ export class MessagesPage implements OnDestroy {
   }
   async open(id: string) {
     this.picking.set(false);
-    if (this.openId() !== id) { this.msgs.set([]); this.pcalls.set([]); this.preqs.set([]); this.person.set(null); this.draft.set(''); this.noteMode.set(false); this.receipts.set(null); }
+    if (this.openId() !== id) { this.msgs.set([]); this.pcalls.set([]); this.preqs.set([]); this.person.set(null); this.draft.set(''); this.noteMode.set(false); this.receipts.set(null);
+      this.resetPaging(); }
     this.openId.set(id);
     this.stopFollow?.(); this.stopFollow = this.api.follow({ channel: id });
     // On a phone, opening a chat from the list is a step the Back button can undo; switching chats is not
@@ -915,19 +955,99 @@ export class MessagesPage implements OnDestroy {
     const r = await this.api.get<Receipts | null>(`/channels/${id}/receipts`).catch(() => undefined);
     if (r !== undefined && this.openId() === id) this.receipts.set(r);
   }
+  /** The chat: its latest page (or from the first unread message), with the person, calls and requests. Older pages already shown stay. */
   async loadMsgs() {
     const id = this.openId(); if (!id) return;
     try {
-      const r = await this.api.get<{ messages: Msg[]; person: Person | null; calls: PCall[]; requests: PRequest[]; receipts: Receipts | null }>(`/channels/${id}`);
+      const r = await this.api.get<{ messages: Msg[]; person: Person | null; calls: PCall[]; requests: PRequest[]; receipts: Receipts | null;
+        has_more?: boolean; first_unread?: string | null; unread?: number }>(`/channels/${id}`);
       if (this.openId() !== id) return;
-      this.msgs.set(r.messages); this.person.set(r.person ?? null); this.pcalls.set(r.calls ?? []); this.preqs.set(r.requests ?? []);
+      const first = this.shown !== id;
+      this.shown = id;
+      const wasBottom = this.atBottom();
+      if (first) {
+        this.msgs.set(r.messages); this.hasMore.set(!!r.has_more);
+        this.firstUnread.set(r.first_unread ?? null); this.unreadCount.set(r.unread ?? 0);
+      } else this.merge(r.messages);
+      this.person.set(r.person ?? null); this.pcalls.set(r.calls ?? []); this.preqs.set(r.requests ?? []);
       this.receipts.set(r.receipts ?? null);
-      // sent ones the server now shows: no longer "on the way"
-      const have = new Set(r.messages.map((m) => m.client_id));
-      this.outgoing.update((o) => o.filter((x) => !have.has(x.client_id)));
+      this.settle(r.messages);
       this.inbox.read(id);
-      setTimeout(() => { const el = this.scroller()?.nativeElement; if (el) el.scrollTop = el.scrollHeight; });
+      // opening: at the first unread message (with a little of what came before), else at the latest
+      if (first) this.afterRender(() => r.first_unread ? this.toUnread() : this.toBottom(false));
+      else if (wasBottom) this.afterRender(() => this.toBottom(false));
     } catch (e) { this.ui.error(e); }
+  }
+  /** New messages while the chat is open: only those after the last one shown (read at once, as they are on screen) */
+  async newer() {
+    const id = this.openId(); if (!id) return;
+    const last = this.msgs().at(-1);
+    if (!last || this.shown !== id) { await this.loadMsgs(); return; }
+    try {
+      const r = await this.api.get<{ messages: Msg[]; has_more: boolean }>(`/channels/${id}/messages`, { after: last.id });
+      if (this.openId() !== id) return;
+      // a long gap (the computer slept): the latest page fresh
+      if (r.has_more) { this.resetPaging(); this.msgs.set([]); await this.loadMsgs(); return; }
+      if (!r.messages.length) return;
+      const wasBottom = this.atBottom();
+      this.merge(r.messages);
+      this.settle(r.messages);
+      this.inbox.read(id);
+      const me = this.api.me()?.id;
+      if (wasBottom || r.messages.every((m) => m.sender_id === me)) this.afterRender(() => this.toBottom(true));
+      else this.newBelow.update((n) => n + r.messages.filter((m) => m.sender_id !== me).length);
+    } catch { /* the next change, or opening the chat again, catches up */ }
+  }
+  /** Scrolling up: the page before the first message shown, keeping the thread where it was */
+  async loadOlder() {
+    const id = this.openId(), first = this.msgs()[0];
+    if (!id || !first || !this.hasMore() || this.loadingOlder()) return;
+    this.loadingOlder.set(true);
+    try {
+      const r = await this.api.get<{ messages: Msg[]; has_more: boolean }>(`/channels/${id}/messages`, { before: first.id });
+      if (this.openId() !== id) return;
+      const el = this.scroller()?.nativeElement;
+      const fromEnd = el ? el.scrollHeight - el.scrollTop : 0;
+      this.merge(r.messages);
+      this.hasMore.set(r.has_more);
+      // the same message stays in front of you: what was added above pushes the scroll down by its height
+      this.afterRender(() => { if (el) el.scrollTop = el.scrollHeight - fromEnd; });
+    } catch (e) { this.ui.error(e); }
+    finally { this.loadingOlder.set(false); }
+  }
+  private merge(list: Msg[]) {
+    if (!list.length) return;
+    const byId = new Map(this.msgs().map((m) => [m.id, m]));
+    for (const m of list) byId.set(m.id, m);
+    this.msgs.set([...byId.values()].sort((a, b) => a.created_at === b.created_at ? (a.id < b.id ? -1 : 1) : a.created_at.localeCompare(b.created_at)));
+  }
+  /** sent ones the server now shows: no longer "on the way" */
+  private settle(list: Msg[]) {
+    const have = new Set(list.map((m) => m.client_id));
+    this.outgoing.update((o) => o.filter((x) => !have.has(x.client_id)));
+  }
+
+  // ---- where the thread is scrolled ----------------------------------------------------------------------
+  /** once the new lines are drawn */
+  private afterRender(fn: () => void) { setTimeout(() => requestAnimationFrame(fn), 0); }
+  toBottom(smooth: boolean) {
+    this.newBelow.set(0); this.atBottom.set(true);
+    const el = this.scroller()?.nativeElement;
+    el?.scrollTo({ top: el.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
+  }
+  private toUnread() {
+    const el = this.scroller()?.nativeElement, line = el?.querySelector('#first-unread') as HTMLElement | null;
+    if (!el || !line) { this.toBottom(false); return; }
+    el.scrollTop = Math.max(0, line.offsetTop - el.offsetTop - 60);
+    this.atBottom.set(el.scrollHeight - el.scrollTop - el.clientHeight < 80);
+  }
+  onScroll() {
+    const el = this.scroller()?.nativeElement; if (!el) return;
+    const bottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    if (bottom !== this.atBottom()) this.atBottom.set(bottom);
+    if (bottom && this.newBelow()) this.newBelow.set(0);
+    // near the top: the page before (like a chat app, without a click)
+    if (el.scrollTop < 250 && this.hasMore() && !this.loadingOlder() && this.shown === this.openId()) void this.loadOlder();
   }
 
   // ---- calls and requests -------------------------------------------------------------------------------
@@ -965,6 +1085,9 @@ export class MessagesPage implements OnDestroy {
   playVoice(id: string) { this.viewer.open([{ ref: { kind: 'callback', id }, type: 'audio', caption: 'Voice note with the call request' }]); }
 
   // ---- sending -----------------------------------------------------------------------------------------
+  /** Empty the box. Also on the element itself: typing then Enter within one frame leaves the box's binding unchanged ('' → ''), so it wouldn't redraw */
+  private box = viewChild<ElementRef<HTMLTextAreaElement>>('box');
+  private clearBox() { this.draft.set(''); const el = this.box()?.nativeElement; if (el) el.value = ''; }
   enter(e: KeyboardEvent) { if (e.shiftKey) return; e.preventDefault(); void this.send(); }
   async send(mediaPath?: string, kind: 'photo' | 'voice' = 'photo') {
     const id = this.openId(), body = this.draft().trim();
@@ -973,11 +1096,11 @@ export class MessagesPage implements OnDestroy {
       const k = this.caseStrip();
       if (!k) return;
       this.sending.set(true);
-      if (await k.addNote(body)) this.draft.set('');
+      if (await k.addNote(body)) this.clearBox();
       this.sending.set(false);
       return;
     }
-    if (!mediaPath) this.draft.set('');
+    if (!mediaPath) this.clearBox();
     await this.deliver(id, { body: mediaPath ? null : body, mediaPath: mediaPath ?? null, kind: mediaPath ? kind : 'text' });
   }
   /**
@@ -990,6 +1113,7 @@ export class MessagesPage implements OnDestroy {
       media_path: null, created_at: new Date().toISOString(), pending: 'sending' };
     const set = (patch: Partial<Msg>) => this.outgoing.update((o) => o.map((x) => (x.client_id === clientId ? { ...x, ...patch } : x)));
     this.outgoing.update((o) => [...o, local]);
+    this.afterRender(() => this.toBottom(true));
     let mediaPath = m.mediaPath;
     const go = async () => {
       set({ pending: 'sending', retry: undefined });
@@ -998,6 +1122,7 @@ export class MessagesPage implements OnDestroy {
         const saved = await this.api.post<Msg>(`/channels/${channel}/messages`, { body: m.body ?? undefined, mediaPath: mediaPath ?? undefined, kind: m.kind, clientId });
         // ✓ now: the server's copy takes its place
         if (this.openId() === channel) this.msgs.update((xs) => (xs.some((x) => x.client_id === clientId) ? xs : [...xs, saved]));
+        if (this.openId() === channel && this.atBottom()) this.afterRender(() => this.toBottom(true));
         this.outgoing.update((o) => o.filter((x) => x.client_id !== clientId));
         this.inbox.soon();
       } catch (e) {
@@ -1089,7 +1214,9 @@ export class MessagesPage implements OnDestroy {
     this.stopFollow?.(); this.stopFollow = null;
     this.openId.set(null); this.picking.set(false); this.pushed = false;
     this.msgs.set([]); this.pcalls.set([]); this.preqs.set([]); this.person.set(null); this.draft.set(''); this.noteMode.set(false);
+    this.resetPaging();
   }
+  private resetPaging() { this.shown = null; this.hasMore.set(false); this.firstUnread.set(null); this.unreadCount.set(0); this.newBelow.set(0); this.atBottom.set(true); }
   private stopMq: () => void = () => undefined;
   findPeople() {
     if (this.searchTimer) clearTimeout(this.searchTimer);

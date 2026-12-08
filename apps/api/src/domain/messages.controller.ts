@@ -20,6 +20,13 @@ class MessageDto {
   @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(300) mediaPath?: string;
   @ApiProperty() @IsUUID() clientId: string;
 }
+class PageDto {
+  @ApiPropertyOptional() @IsOptional() @IsUUID() before?: string;
+  @ApiPropertyOptional() @IsOptional() @IsUUID() after?: string;
+}
+/** A chat's page of messages; a chat opens with at least this many, or every unread one (up to UNREAD_MAX) and a few before */
+const PAGE = 40;
+const UNREAD_MAX = 300;
 class DirectDto { @ApiProperty() @IsUUID() otherId: string; }
 class ChannelCallDto {
   @ApiProperty() @IsUUID() personId: string;
@@ -199,12 +206,23 @@ export class MessagesController {
     const out = await this.db.asUser(u, async (q) => {
       const [channel] = await q(`select * from public.channels where id = $1 and tenant_id = $2`, [id, u.tid]);
       if (!channel) throw new NotFoundException('Conversation not found');
-      const messages = await selectFn(q, 'channel_messages', { p_channel: id, p_limit: 200 });
+      // Opens like a chat app: at the first message I haven't read, with a few before it, and only the latest page;
+      // older ones come a page at a time (GET :id/messages?before=). A busy group is never loaded whole.
+      const [seen] = await q(`select last_read_at from public.channel_reads where channel_id = $1 and volunteer_id = $2`, [id, u.mid]);
+      const since: string | null = seen?.last_read_at ?? null;
+      const [n] = await q(
+        `select count(*)::int as n from (select 1 from public.messages where channel_id = $1 and sender_id is distinct from $2
+            and created_at > coalesce($3::timestamptz, '-infinity') limit ${UNREAD_MAX}) x`, [id, u.mid, since]);
+      const limit = Math.min(Math.max(PAGE, n.n + 10), UNREAD_MAX + 10);
+      const rows = await selectFn(q, 'channel_messages', { p_channel: id, p_limit: limit + 1 });
+      const messages = rows.slice(0, limit);
+      const isNew = (m: any) => m.sender_id !== u.mid && (!since || new Date(m.created_at) > new Date(since));
+      // newest first here: the last new one in this order is the first I haven't read
+      const firstUnread = messages.filter(isNew).at(-1)?.id ?? null;
       // opened: everything here is read (and so delivered); the senders' ticks turn blue when there was something new
-      const [before] = await q(`select last_read_at from public.channel_reads where channel_id = $1 and volunteer_id = $2`, [id, u.mid]);
       await q(`insert into public.channel_reads (channel_id, volunteer_id, last_read_at, last_delivered_at) values ($1, $2, now(), now())
                on conflict (channel_id, volunteer_id) do update set last_read_at = now(), last_delivered_at = now()`, [id, u.mid]);
-      readNew = messages.some((m: any) => m.sender_id !== u.mid && (!before?.last_read_at || new Date(m.created_at) > new Date(before.last_read_at)));
+      readNew = !!firstUnread;
       // A direct chat is the whole story with that person: their call requests and every call with them
       // (by anyone the caller may see: Room staff see all of the client's calls)
       let person = null, calls: any[] = [], requests: any[] = [];
@@ -230,9 +248,37 @@ export class MessagesController {
       const lead = ['state', 'lga', 'ward'].includes(channel.kind) && await leadsChannel(this.db, id, u.mid);
       const cards = await chatCards(this.db, u.mid, lead, messages.filter((m: any) => m.kind === 'poll' || m.kind === 'task').map((m: any) => m.id));
       return { channel: { ...channel, ...(await describeChannels(this.db, u.mid, [id])).get(id) }, messages: messages.reverse(), person, calls, requests,
-        lead, polls: cards.polls, tasks: cards.tasks, receipts: await this.receipts(channel, u.mid) };
+        lead, polls: cards.polls, tasks: cards.tasks, receipts: await this.receipts(channel, u.mid),
+        has_more: rows.length > limit, first_unread: firstUnread, unread: n.n };
     });
     // only once it's saved: the sender's screen asks for the ticks at once, and must see this read
+    if (readNew) publishChange({ t: 'receipts', tenant_id: u.tid, channel_id: id, volunteer_id: u.mid });
+    return out;
+  }
+
+  /**
+   * A page of the chat, oldest first: `before` a message (scrolling up), or what came `after` one (new messages while
+   * the chat is open: these are read at once, as the chat is on screen). has_more: there are more beyond this page.
+   */
+  @Get(':id/messages')
+  async page(@CurrentUser() u: AuthUser, @Param('id', ParseUUIDPipe) id: string, @Query() p: PageDto) {
+    if (p.before && p.after) throw new BadRequestException('Either before or after');
+    let readNew = false;
+    const out = await this.db.asUser(u, async (q) => {
+      const [channel] = await q(`select id, kind from public.channels where id = $1 and tenant_id = $2`, [id, u.tid]);
+      if (!channel) throw new NotFoundException('Conversation not found');
+      const rows = await selectFn(q, 'channel_messages', { p_channel: id, p_limit: PAGE + 1, p_before: p.before ?? null, p_after: p.after ?? null });
+      const page = rows.slice(0, PAGE);
+      const messages = p.after ? page : page.reverse();
+      if (p.after) {
+        await q(`insert into public.channel_reads (channel_id, volunteer_id, last_read_at, last_delivered_at) values ($1, $2, now(), now())
+                 on conflict (channel_id, volunteer_id) do update set last_read_at = now(), last_delivered_at = now()`, [id, u.mid]);
+        readNew = messages.some((m: any) => m.sender_id !== u.mid);
+      }
+      const lead = ['state', 'lga', 'ward'].includes(channel.kind) && await leadsChannel(this.db, id, u.mid);
+      const cards = await chatCards(this.db, u.mid, lead, messages.filter((m: any) => m.kind === 'poll' || m.kind === 'task').map((m: any) => m.id));
+      return { messages, has_more: rows.length > PAGE, polls: cards.polls, tasks: cards.tasks };
+    });
     if (readNew) publishChange({ t: 'receipts', tenant_id: u.tid, channel_id: id, volunteer_id: u.mid });
     return out;
   }

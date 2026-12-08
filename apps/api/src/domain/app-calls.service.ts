@@ -5,13 +5,21 @@ import { runtime } from '../common/runtime';
 import { ProvidersService } from '../common/providers.service';
 import { requireCallMode } from '../common/tenant-settings';
 import { publishChange } from '../live/live-bus';
+import { createHmac, timingSafeEqual } from 'node:crypto';
 
 /** How long a call rings before it counts as not answered. */
 export const RING_SECONDS = 45;
 const room = (callId: string) => `call-${callId}`;
 /** Tells the two people on a call straight away (sockets), as the database's change feed would */
-const announce = (op: 'insert' | 'update', c: { id: string; tenant_id: string; caller_id: string | null; callee_id: string | null; status: string }) =>
-  publishChange({ t: 'calls', op, id: c.id, tenant_id: c.tenant_id, caller_id: c.caller_id, callee_id: c.callee_id, status: c.status });
+const announce = (op: 'insert' | 'update', c: { id: string; tenant_id: string; caller_id: string | null; callee_id: string | null; status: string; rang?: boolean }) =>
+  publishChange({ t: 'calls', op, id: c.id, tenant_id: c.tenant_id, caller_id: c.caller_id, callee_id: c.callee_id, status: c.status, rang: c.rang });
+/**
+ * The call's notification reaching the callee's phone also counts as ringing. The phone's service worker has no sign-in,
+ * so the notification carries an address with a key made for that one call.
+ */
+const ringKey = (id: string) => createHmac('sha256', process.env.JWT_SECRET ?? 'dev-only-secret-change-me').update(`ring:${id}`).digest('base64url').slice(0, 24);
+const ringUrl = (id: string) =>
+  `${(process.env.API_PUBLIC_URL ?? `http://localhost:${process.env.PORT ?? 3000}`).replace(/\/+$/, '')}/api/v1/calls/app/${id}/rang?key=${ringKey(id)}`;
 export const groupRoom = (groupId: string) => `group-${groupId}`;
 /** Who may start a group call, and how many people one can ring */
 export const GROUP_CALLERS = ['coordinator', 'supervisor', 'admin'];
@@ -46,7 +54,7 @@ export class AppCallsService {
     announce('insert', { id: call.id, tenant_id: u.tid, caller_id: u.mid, callee_id: callee.id, status: 'ringing' });
     await this.db.system(
       `insert into public.outbox (tenant_id, channel, to_volunteer, template, data) values ($1, 'push', $2, 'app_call', $3)`,
-      [u.tid, callee.id, JSON.stringify({ call_id: call.id, name: me?.full_name ?? '' })]);
+      [u.tid, callee.id, JSON.stringify({ call_id: call.id, name: me?.full_name ?? '', rang_url: ringUrl(call.id) })]);
     if (opts.caseId) {
       await this.db.system(`select public.svc_case_event($1, 'call', $2, $3, $4)`,
         [opts.caseId, opts.reason ?? null, JSON.stringify({ call_id: call.id, to: callee.id, route: 'inapp' }), u.mid]);
@@ -58,12 +66,12 @@ export class AppCallsService {
   /** The call as one of its two people sees it. */
   async get(u: AuthUser, id: string) {
     const [c] = await this.db.system(
-      `select c.id, c.status, c.started_at, c.ended_at, c.caller_id, a.full_name as caller_name, c.callee_id, b.full_name as callee_name
+      `select c.id, c.status, c.started_at, c.ended_at, c.rang_at, c.caller_id, a.full_name as caller_name, c.callee_id, b.full_name as callee_name
          from public.calls c join public.volunteers a on a.id = c.caller_id join public.volunteers b on b.id = c.callee_id
         where c.id = $1 and c.tenant_id = $2 and c.route = 'inapp' and $3 in (c.caller_id, c.callee_id)`, [id, u.tid, u.mid]);
     if (!c) throw new NotFoundException('Call not found');
     const ringing = c.status === 'ringing' && Date.now() - new Date(c.started_at).getTime() < RING_SECONDS * 1000;
-    return { id: c.id, status: c.status === 'ringing' && !ringing ? 'no_answer' : c.status, me: c.caller_id === u.mid ? 'caller' : 'callee',
+    return { id: c.id, status: c.status === 'ringing' && !ringing ? 'no_answer' : c.status, rang: !!c.rang_at, me: c.caller_id === u.mid ? 'caller' : 'callee',
       caller: { id: c.caller_id, full_name: c.caller_name }, callee: { id: c.callee_id, full_name: c.callee_name } };
   }
 
@@ -73,6 +81,22 @@ export class AppCallsService {
       `select c.id, v.full_name as caller_name from public.calls c join public.volunteers v on v.id = c.caller_id
         where c.callee_id = $1 and c.tenant_id = $2 and c.route = 'inapp' and c.status = 'ringing'
           and c.started_at > now() - make_interval(secs => $3) order by c.started_at desc`, [u.mid, u.tid, RING_SECONDS]);
+  }
+
+  /**
+   * The callee's phone is ringing: their app rang (signed in), or the call's notification reached it (the key from
+   * the notification). The caller's screen turns from "Calling…" to "Ringing…". Only the first time counts.
+   */
+  async rang(id: string, by: { mid: string } | { key: string }) {
+    if ('key' in by) {
+      const want = Buffer.from(ringKey(id)), got = Buffer.from(by.key ?? '');
+      if (got.length !== want.length || !timingSafeEqual(got, want)) throw new ForbiddenException('Not this call');
+    }
+    const [c] = await this.db.system(
+      `update public.calls set rang_at = now()
+        where id = $1 and route = 'inapp' and status = 'ringing' and rang_at is null and ($2::uuid is null or callee_id = $2)
+        returning id, tenant_id, caller_id, callee_id, status`, [id, 'mid' in by ? by.mid : null]);
+    if (c) announce('update', { ...c, rang: true });
   }
 
   async answer(u: AuthUser, id: string) {

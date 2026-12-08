@@ -136,7 +136,7 @@ function readFold() { try { return localStorage.getItem('rumfa.nav.slim') === '1
               }
               @case ('calling') {
                 <span class="cico"><mat-icon>call</mat-icon></span>
-                <span class="ctext"><b>{{ c.label }}</b><small>Calling in the app…</small></span>
+                <span class="ctext"><b>{{ c.label }}</b><small>{{ c.rang ? 'Ringing…' : 'Calling…' }}</small></span>
                 <button mat-flat-button class="no" (click)="calls.hangup()"><mat-icon>call_end</mat-icon> Cancel</button>
               }
               @default {

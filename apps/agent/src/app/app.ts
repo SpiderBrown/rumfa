@@ -18,9 +18,10 @@ import { Ui } from './core/ui';
     <div class="callbar" [class.ring]="a.phase === 'incoming'" role="status">
       <ion-icon name="call" />
       <span class="who">
+        <!-- Calling… until their phone rings, then Ringing… (like a phone) -->
         @switch (a.phase) {
           @case ('incoming') { {{ t('Incoming call') }}: <b>{{ a.label }}</b> }
-          @case ('calling') { {{ t('Calling') }} <b>{{ a.label }}</b>… }
+          @case ('calling') { @if (a.rang) { {{ t('Ringing') }}: <b>{{ a.label }}</b>… } @else { {{ t('Calling') }} <b>{{ a.label }}</b>… } }
           @default { {{ t('On a call with') }} <b>{{ a.label }}</b> }
         }
       </span>

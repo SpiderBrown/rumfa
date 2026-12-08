@@ -7,6 +7,8 @@ export interface MyResult {
   id: string; version: number; source: string; total_valid: number; submitted_at: string;
   registered: number; accredited: number; rejected: number; votes: Record<string, number>;
   processed_at: string | null; review_needed: boolean | null; outcome: string | null; has_photo: boolean;
+  /** The reading of my sheet photo, seconds after it is saved (null: no photo, or sheet reading is off) */
+  sheet_status: 'reading' | 'matches' | 'differs' | 'unreadable' | 'wrong_unit' | 'not_read' | null; sheet_note: string | null;
   /** The reading of my EC8A photo differs from what I typed: needed until someone (me or the room) says which is right */
   review: { review: 'needed' | 'resolved'; diff: string[]; sheet: Figs | null; final_source: string | null; final_choice: 'agent' | 'sheet' | 'custom' | null;
             decided_at: string | null; decided_by: 'you' | 'agent' | 'room' | null; note: string | null } | null;
@@ -40,7 +42,8 @@ export class ResultStatus {
     this.started = true;
     void this.load();
     this.api.onChange(() => void this.load(), ['result_processed']);
-    this.timer = setInterval(() => { const r = this.latest(); if (r && !r.processed_at) void this.load(); }, 20_000);
+    // A live update says when it's done; this is the fallback while something is still being checked or read
+    this.timer = setInterval(() => { const r = this.latest(); if (r && (!r.processed_at || r.sheet_status === 'reading')) void this.load(); }, 20_000);
   }
   private outbox = inject(Outbox);
   /** A result just went: show "checking", then what the check found */

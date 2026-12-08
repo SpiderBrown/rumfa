@@ -93,7 +93,7 @@ export class App {
       else if (d.template === 'announcement') void this.router.navigateByUrl('/announcements');
       else if (d.template === 'field_task' && d.task_id) void this.router.navigate(['/task', d.task_id]);
       else if (d.template === 'irev_check') void this.router.navigateByUrl('/irev-check');
-      else if (d.template === 'result_processed' || d.template === 'result_review') void this.router.navigateByUrl('/tabs/today');
+      else if (d.template === 'result_processed' || d.template === 'result_review' || d.template === 'sheet_read') void this.router.navigateByUrl('/tabs/today');
       else if (d.template === 'full_photo_request') void this.originals.sendRequested().then((n) => { if (n) void this.ui.toast('Full photo of your sheet sent'); });
       else if (d.template === 'new_message' && d.channel_id) void this.router.navigate(['/chat', d.channel_id]);
       else if (d.case_id) void this.router.navigateByUrl('/messages');

@@ -4,7 +4,7 @@ import { workerConfig } from './config';
 import { log, q } from './context';
 import { claimJob, failJob, runJob } from './irev/jobs';
 import { drainOutbox } from './notify/outbox';
-import { ocrPendingAgentPhotos } from './ocr/pipeline';
+import { processSheetReads } from './ocr/pipeline';
 import { runTrendCheck } from './rules/trend';
 import { processTopups } from './topups/send';
 import { dialCampaigns } from './voice/dialer';
@@ -79,7 +79,6 @@ export function startWorker(ds: DataSource): { stop: () => Promise<void> } {
     every('results', 2, () => q(`select public.svc_process_result_jobs(100)`)),
     every('outbox', 5, () => drainOutbox()),
     every('topups', 15, () => processTopups()),
-    every('ocr-agent', 30, () => ocrPendingAgentPhotos()),
     every('voice', 60, () => dialCampaigns()),
     every('voice messages', 30, () => dialAnnouncements()),
     every('trend', 600, () => runTrendCheck()),
@@ -112,10 +111,25 @@ export function startWorker(ds: DataSource): { stop: () => Promise<void> } {
     }
   })();
 
+  // Sheets to read (agents' photos the moment they are saved, IReV sheets as they appear): its own loop, so a read
+  // that takes 20 s never holds up messages or results; a few are read at once.
+  const sheets = (async () => {
+    while (!stopping) {
+      if (Date.now() < downUntil) { await new Promise((r) => setTimeout(r, downUntil - Date.now())); continue; }
+      const n = await processSheetReads(workerConfig.ocr.parallel).catch((e) => {
+        if (!noteOutage(e)) { log('ocr', (e as Error).message); void beat('sheets', 2, (e as Error).message.slice(0, 500)); }
+        return 0;
+      });
+      await beat('sheets', 2);
+      if (!n) await new Promise((r) => setTimeout(r, 2000));
+    }
+  })();
+
   return {
     stop: async () => {
       stopping = true;
       timers.forEach(clearInterval);
+      await sheets;
       await irev;
     },
   };

@@ -1,7 +1,7 @@
 import { Component, ElementRef, OnDestroy, OnInit, inject, input, output, signal, viewChild } from '@angular/core';
 import { IonIcon } from '@ionic/angular';
 import { I18n } from './i18n';
-import { shrink, takeSheetPhoto } from './photo';
+import { SHEET_MAX_PX, SHEET_QUALITY, shrink, takeSheetPhoto } from './photo';
 import { notePhoto } from './photo-meta';
 
 export interface SheetShot { original: Blob; small: Blob; url: string }
@@ -137,7 +137,7 @@ export class SheetCamera implements OnInit, OnDestroy {
     if (!original) return;
     navigator.vibrate?.(20);
     this.stop();
-    const small = await shrink(original, 1280, 0.6);
+    const small = await shrink(original, SHEET_MAX_PX, SHEET_QUALITY);
     // A frame from the live camera has no EXIF: record the time, the place (printed on it too) and the frame size
     const k = this.coords;
     const meta = { source: 'live-camera' as const, takenAt: new Date().toISOString(), width: c.width, height: c.height,

@@ -8,6 +8,8 @@ import { NetworkError, deadLinks, describeFetchError, documentUrls, download, pu
 import { DUPLICATE_MAX_DISTANCE, hamming, prepareSheet } from './irev/image';
 import { render } from './notify/outbox';
 import { parseEc8a, wordsToNumber } from './ocr/ec8a-parser';
+import { type ClaudeSheet, sheetSchema, toParsedSheet } from './ocr/claude-reader';
+import { readSheet, sheetIsClean } from './ocr/pipeline';
 import { outliers } from './rules/trend';
 import { vtRequestId } from './topups/send';
 import { lagosMinutes } from './voice/dialer';
@@ -60,6 +62,81 @@ test('EC8A parser lowers confidence when figures and words disagree', () => {
   assert.ok(p.confidence['votes.APC'] <= 0.4);
   assert.ok(p.missing.includes('registered'));
   assert.equal(p.minConfidence, 0);
+});
+
+// What Claude returns for samples/ec8a_32-06-01-001 (Rivers, Asari-Toru, Suku George Compound, 2023 presidential)
+const P2023 = ['A', 'AA', 'AAC', 'ADC', 'ADP', 'APC', 'APGA', 'APM', 'APP', 'BP', 'LP', 'NNPP', 'NRM', 'PDP', 'PRP', 'SDP', 'YPP', 'ZLP'];
+const suku = (): ClaudeSheet => ({
+  pu_code: '32-06-01-001', serial_no: 'PE/0001071',
+  summary: { registered: 378, accredited: 58, ballots_received: 378, unused: 320, spoiled: 0, rejected: 6, total_valid: 52, used: 58 },
+  total_valid_words: 'Fifty Two',
+  parties: P2023.map((party) => {
+    const v: Record<string, [number, string]> = { A: [1, 'One'], APC: [22, 'Twenty-Two'], LP: [11, 'Eleven'], PDP: [18, 'Eighteen'] };
+    return v[party] ? { party, figure: v[party][0], words: v[party][1], blank: false } : { party, figure: null, words: null, blank: true };
+  }),
+  doubtful: [],
+});
+
+test('Claude read of a sheet becomes figures, ballot papers and confidence', () => {
+  const p = toParsedSheet(suku(), P2023);
+  assert.equal(p.sheetPuCode, '32-06-01-001');
+  assert.equal(p.serialNo, 'PE/0001071');
+  assert.deepEqual({ ...p.figures, votes: undefined }, { registered: 378, accredited: 58, rejected: 6, totalValid: 52, votes: undefined });
+  assert.deepEqual(p.figures.votes, { ...Object.fromEntries(P2023.map((x) => [x, 0])), A: 1, APC: 22, LP: 11, PDP: 18 });
+  assert.deepEqual(p.ballots, { ballots_received: 378, unused: 320, spoiled: 0, used: 58 });
+  assert.deepEqual(p.missing, []);
+  assert.equal(p.confidence['votes.APC'], 0.97, 'figures and words agree');
+  assert.equal(p.confidence.totalValid, 0.95);
+  assert.ok(sheetIsClean(p, '32-06-01-001'), 'every check passes');
+  assert.ok(!sheetIsClean(p, '32-06-01-002'), 'a sheet from another unit is never accepted');
+});
+
+test('Claude read: doubtful, disagreeing or unread figures go to review', () => {
+  const doubtful = suku();
+  doubtful.doubtful = [{ field: 'votes.LP', reason: 'written between the LP and NNPP rows' }];
+  const d = toParsedSheet(doubtful, P2023);
+  assert.equal(d.confidence['votes.LP'], 0.5);
+  assert.ok(!sheetIsClean(d, '32-06-01-001'));
+
+  const words = suku();
+  words.parties.find((x) => x.party === 'PDP')!.words = 'Eighty';
+  assert.equal(toParsedSheet(words, P2023).confidence['votes.PDP'], 0.4);
+
+  const unread = suku();
+  unread.summary.accredited = null;
+  unread.parties = unread.parties.filter((x) => x.party !== 'ZLP');
+  const u = toParsedSheet(unread, P2023);
+  assert.deepEqual(u.missing, ['accredited', 'votes.ZLP']);
+  assert.equal(u.minConfidence, 0);
+
+  const notSheet = suku();
+  notSheet.doubtful = [{ field: 'sheet', reason: 'not an EC8A' }];
+  assert.equal(toParsedSheet(notSheet, P2023).minConfidence, 0);
+});
+
+test('Claude schema allows only the ballot\'s parties and no extra fields', () => {
+  const s = sheetSchema(['APC', 'PDP']) as any;
+  assert.equal(s.additionalProperties, false);
+  assert.deepEqual(s.properties.parties.items.properties.party.enum, ['APC', 'PDP']);
+  assert.equal(s.properties.summary.required.length, 8);
+});
+
+test('A sheet that fails the checks gets the second, stronger read; a clean one does not', async () => {
+  const calls: string[] = [];
+  const reader = (name: string, sheet: ClaudeSheet) => ({
+    name, extract: async (_b: Buffer, _c: string, parties: string[]) => { calls.push(name); return toParsedSheet(sheet, parties); },
+  });
+  const wrong = suku();
+  wrong.parties.find((x) => x.party === 'APC')!.figure = 27;   // sums no longer match
+  const r = await readSheet(Buffer.from(''), 'image/jpeg', P2023, '32-06-01-001', { ...reader('sonnet', wrong), reread: reader('opus', suku()) });
+  assert.deepEqual(calls, ['sonnet', 'opus']);
+  assert.equal(r.provider, 'opus');
+  assert.equal(r.parsed.figures.votes.APC, 22);
+
+  calls.length = 0;
+  const c = await readSheet(Buffer.from(''), 'image/jpeg', P2023, '32-06-01-001', { ...reader('sonnet', suku()), reread: reader('opus', suku()) });
+  assert.deepEqual(calls, ['sonnet']);
+  assert.equal(c.provider, 'sonnet');
 });
 
 test('CSV parser handles quotes and headers', () => {

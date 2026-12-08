@@ -48,6 +48,8 @@ export type SmsKind = (typeof SMS_KINDS)[number];
 export const SMS_KIND_OF: Record<string, SmsKind> = {
   case_task_sms: 'tasks',
   callback_request: 'requests', case_task: 'requests', live_view_request: 'requests', case_assigned: 'requests',
+  // checks the agent must do on their result (sheet photo or IReV differs, retake the photo)
+  sheet_read: 'requests', result_review: 'requests', irev_check: 'requests',
   callback_missed: 'callbacks', callback_missed_retry: 'callbacks',
   new_message_sms: 'messages',
   announcement_sms: 'announcements',

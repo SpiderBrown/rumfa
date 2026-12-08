@@ -94,11 +94,20 @@ export class ResultsReviewPage implements OnDestroy {
   editing = signal<string | null>(null);
   notes: Record<string, string> = {};
   draft: Figs = { registered: null, accredited: null, rejected: null, totalValid: null, votes: {} };
-  /** New flags come in as sheets are read: check again now and then */
+  /** New flags come in as sheets are read: live (a unit's check changed), and every 30 s in case a live update was missed */
   private timer = setInterval(() => void this.load(), 30_000);
+  private stopLive: () => void;
 
-  constructor() { void this.load(); }
-  ngOnDestroy() { clearInterval(this.timer); }
+  constructor() {
+    void this.load();
+    let pending: ReturnType<typeof setTimeout> | null = null;
+    // (not while someone is typing figures for a unit: the list would move under them)
+    this.stopLive = this.api.onChange(() => {
+      if (this.editing()) return;
+      pending ??= setTimeout(() => { pending = null; void this.load(); }, 1500);
+    }, ['verifications']);
+  }
+  ngOnDestroy() { clearInterval(this.timer); this.stopLive(); }
 
   async load() {
     const e = this.api.liveElectionId();

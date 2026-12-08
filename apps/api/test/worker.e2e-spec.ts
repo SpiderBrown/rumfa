@@ -7,6 +7,7 @@ import { StorageService } from '../src/common/storage.service';
 import { Db } from '../src/database/db.service';
 import { setWorkerContext } from '../src/worker/context';
 import { processUnit, type Job } from '../src/worker/irev/jobs';
+import { processSheetReads } from '../src/worker/ocr/pipeline';
 import { drainOutbox, forgetSmsRules } from '../src/worker/notify/outbox';
 import { processTopups } from '../src/worker/topups/send';
 import { forgetProviderOrder, isNight, smsRoute, DEFAULT_NIGHT } from '../src/common/vendors';
@@ -161,6 +162,33 @@ describe('Worker jobs on the database (e2e, providers faked)', () => {
 
     for (const t of ['irev_sheet_results', 'ocr_extractions', 'irev_check_log', 'irev_availability']) {
       await ds.query(`delete from public.${t} where election_id = $1 and pu_code = '19-28-02-004'`, [LIVE]);
+    }
+  });
+
+  it('sheet reading queue: with no reader set up, photos go quietly to the room and IReV agents are asked at once', async () => {
+    const PU = '19-28-02-003', AGENT3 = 'b0000000-0000-4000-8000-000000000020';
+    const [sub] = await ds.query(
+      `insert into public.result_submissions (tenant_id, election_id, volunteer_id, pu_code, version, source, registered, accredited, rejected, total_valid, votes, sheet_photo_path)
+       values ($1, $2, $3, $4, 99, 'app', 500, 300, 5, 295, '{"APC":150,"PDP":145}', $5) returning id, sheet_status`, [T_A, LIVE, AGENT3, PU, `${T_A}/ec8a/q.jpg`]);
+    try {
+      expect(sub.sheet_status).toBe('reading');
+      await ds.query(`insert into public.sheet_reads (kind, election_id, pu_code) values ('irev', $1, $2) on conflict do nothing`, [LIVE, PU]);
+      await ds.query(`insert into public.irev_availability (election_id, pu_code, status, first_seen_at) values ($1, $2, 'on_irev', now())
+                      on conflict (election_id, pu_code) do nothing`, [LIVE, PU]);
+      await ds.query(`delete from public.outbox where template = 'irev_check'`);
+      // OCR_PROVIDER is manual in tests: nothing is read
+      expect(await processSheetReads(10)).toBeGreaterThanOrEqual(2);
+      expect((await ds.query(`select sheet_status from public.result_submissions where id = $1`, [sub.id]))[0].sheet_status).toBeNull();
+      expect(await ds.query(`select id from public.sheet_reads where election_id = $1 and pu_code = $2`, [LIVE, PU])).toEqual([]);
+      const [push] = await ds.query(`select data from public.outbox where template = 'irev_check' and to_volunteer = $1`, [AGENT3]);
+      expect(push.data).toMatchObject({ pu: PU });
+      expect(push.data.outcome ?? null).toBeNull();
+    } finally {
+      await ds.query(`delete from public.outbox where template = 'irev_check'`);
+      await ds.query(`delete from public.irev_unit_checks where pu_code = $1`, [PU]);
+      await ds.query(`delete from public.irev_availability where election_id = $1 and pu_code = $2`, [LIVE, PU]);
+      await ds.query(`delete from public.sheet_reads where election_id = $1 and pu_code = $2`, [LIVE, PU]);
+      await ds.query(`delete from public.result_submissions where id = $1`, [sub.id]);
     }
   });
 

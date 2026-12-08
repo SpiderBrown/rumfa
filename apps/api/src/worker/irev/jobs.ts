@@ -216,10 +216,7 @@ export async function processUnit(job: Job, u: IrevUnit): Promise<string> {
       attempts: (cur?.attempts ?? 0) + 1, last_error: null,
     }, { url, replaced });
     await checkDuplicate(job, pu, sheet.sha256, sheet.phash);
-    if (job.job_type === 'live') {
-      // Live: read figures straight away so the IReV tally and matching stay current
-      try { await ocrIrevSheet(job.election_id, pu); } catch (e) { log('ocr', `${pu}: ${(e as Error).message}`); }
-    }
+    // Live: its figures are read straight away from the queue (sheet_reads), then the unit's agents are told
     if (replaced) await q(`select public.svc_verify_unit($1, $2)`, [job.election_id, pu]);
     return replaced ? 'replaced' : 'downloaded';
   }
@@ -243,9 +240,6 @@ async function keepLink(job: Job, pu: string, base: Record<string, unknown>, url
   // A new version of the sheet makes any old copy and its figures stale
   const fresh = replaced ? { storage_path: null, checksum: null, phash: null, size_bytes: null, ocr_status: 'not_read' } : {};
   await record({ ...base, ...fresh, status: replaced ? 'replaced' : 'on_irev', sheet_url: urls[0], last_error: null }, { url: urls[0], replaced, keep: 'link' });
-  if (job.job_type === 'live') {
-    try { await ocrIrevSheet(job.election_id, pu); } catch (e) { log('ocr', `${pu}: ${(e as Error).message}`); }
-  }
   if (replaced) await q(`select public.svc_verify_unit($1, $2)`, [job.election_id, pu]);
   return replaced ? 'replaced' : 'linked';
 }

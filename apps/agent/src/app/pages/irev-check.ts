@@ -71,7 +71,7 @@ const ITEMS: { key: keyof Omit<Figures, 'votes' | 'status'>; label: string }[] =
           </div>
         }
       } @else {
-        <p class="done" [class.bad]="c.status === 'differs'">{{ c.status === 'matches' ? t('You said it matches. Thank you.') : t('You said it is different. The legal desk has it.') }}
+        <p class="done" [class.bad]="c.status === 'differs'">{{ c.status === 'matches' ? (c.auto ? t('Rumfa read the IReV sheet: it matches your result. Nothing to do.') : t('You said it matches. Thank you.')) : t('You said it is different. The legal desk has it.') }}
           @if (c.note) { <br><i>{{ c.note }}</i> }</p>
       }
       @if (others().length) { <p class="hint">{{ others().length }} {{ t('more to check') }}: <a (click)="idx.set(idx() + 1)">{{ t('next') }}</a></p> }

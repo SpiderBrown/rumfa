@@ -2,11 +2,27 @@
 // sheets; 'manual' sends every sheet to the review queue (no OCR cost).
 
 import { workerConfig as config } from '../config';
-import type { OcrLine } from './ec8a-parser';
+import type { OcrLine, ParsedSheet } from './ec8a-parser';
+import { readWithClaude } from './claude-reader';
 
-export interface OcrProvider { name: string; read(bytes: Buffer, contentType: string): Promise<OcrLine[]> }
+/**
+ * A provider either returns text lines (read), which ec8a-parser turns into figures, or reads the sheet straight
+ * into figures (extract). `reread` is a second, stronger read for sheets whose first read fails the checks.
+ */
+export interface OcrProvider {
+  name: string;
+  read?(bytes: Buffer, contentType: string): Promise<OcrLine[]>;
+  extract?(bytes: Buffer, contentType: string, parties: string[]): Promise<ParsedSheet>;
+  reread?: OcrProvider;
+}
 
 const manual: OcrProvider = { name: 'manual', async read() { return []; } };
+
+// Claude (vision): reads the whole table at once, figures and words, and returns them as JSON
+const claudeReader = (model: string, effort: 'low' | 'medium' | 'high'): OcrProvider => ({
+  name: `claude:${model}`,
+  extract: (bytes, contentType, parties) => readWithClaude(bytes, contentType, parties, model, effort),
+});
 
 // Google Cloud Vision: DOCUMENT_TEXT_DETECTION (images). PDFs need the async
 // files API; store PDFs as images first or use Azure.
@@ -69,6 +85,11 @@ export function ocrProvider(): OcrProvider {
   switch (config.ocr.provider) {
     case 'google': return google;
     case 'azure': return azure;
+    case 'claude': {
+      const first = claudeReader(config.ocr.claudeModel, config.ocr.claudeEffort);
+      const again = config.ocr.claudeRereadModel;
+      return again && again !== config.ocr.claudeModel ? { ...first, reread: claudeReader(again, config.ocr.claudeRereadEffort) } : first;
+    }
     default: return manual;
   }
 }

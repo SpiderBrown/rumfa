@@ -93,7 +93,7 @@ function readDraft(pu: string): ResultDraft {
           <button class="snap" (click)="camera.set(true)"><span class="ico teal"><ion-icon name="camera" /></span>
             <b>{{ t('Take photo of signed sheet') }}</b><small>{{ t('Time and place are printed on the photo') }}</small></button>
         }
-        <p class="hint">{{ t('A light copy is sent now; the full-size photo stays on your phone in case the room needs it.') }}</p>
+        <p class="hint">{{ t('A clear copy is sent now; the full-size photo stays on your phone in case the room needs it.') }}</p>
       }
       @case (3) {
         <p class="lede">{{ t('Read everything back against the sheet before you send.') }}</p>
@@ -186,7 +186,12 @@ function readDraft(pu: string): ResultDraft {
 export default class ResultPage {
   constructor() {
     if (this.draft.sent && !this.draft.photoSent) this.step.set(2);
-    void this.fromServer();
+    // "Take the photo again" (the reading couldn't read it, or it was another unit's sheet): straight to the photo, once
+    // the figures are here (this phone's draft, or the result already on the server). The same figures aren't a new version.
+    const retake = !!this.route.snapshot.queryParamMap.get('photo');
+    void this.fromServer().then(() => {
+      if (retake && (this.draft.sent || this.figs['registered'] != null)) { this.step.set(2); this.camera.set(true); }
+    });
   }
   private api = inject(Api);
   outbox = inject(Outbox);
@@ -195,7 +200,8 @@ export default class ResultPage {
   private ui = inject(Ui);
   t = inject(I18n).t;
   /** A coordinator entering the result of a unit in their area (no agent there, or the agent can't send): ?pu=CODE */
-  readonly forUnit = this.api.isCoordinator() ? inject(ActivatedRoute).snapshot.queryParamMap.get('pu') : null;
+  private route = inject(ActivatedRoute);
+  readonly forUnit = this.api.isCoordinator() ? this.route.snapshot.queryParamMap.get('pu') : null;
   pu = this.forUnit ?? this.api.me()!.area_code;
   parties = this.api.parties;
   private unitFigs = inject(UnitFiguresService);
@@ -270,7 +276,7 @@ export default class ResultPage {
 
   private original: Blob | null = null;
   private originals = inject(Originals);
-  /** Full resolution kept on the phone; the light copy goes with the result */
+  /** Full resolution kept on the phone; the clear copy (2000 px) goes with the result */
   photoTaken(p: SheetShot) { this.blob = p.small; this.original = p.original; this.photoUrl.set(p.url); this.camera.set(false); }
 
   async checkIrev() {

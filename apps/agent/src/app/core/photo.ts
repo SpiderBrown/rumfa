@@ -17,16 +17,24 @@ export async function takePhoto(from: 'camera' | 'gallery' = 'camera'): Promise<
 }
 
 /**
- * A result sheet photo: the full-resolution original (kept on the phone in case the room needs it) and a light copy
- * (~200 KB, 1280 px) that is sent straight away.
+ * The copy of a result sheet that is sent: big and sharp enough for the AI that reads the handwritten figures
+ * (small digits stay many pixels high, pen strokes aren't blurred by compression), about 400–700 KB. Still one photo
+ * per unit, so it costs the agent little data. Other photos (chat, reports) stay light.
+ */
+export const SHEET_MAX_PX = 2000;
+export const SHEET_QUALITY = 0.8;
+
+/**
+ * A result sheet photo: the full-resolution original (kept on the phone in case the room needs it) and a good copy
+ * (SHEET_MAX_PX, SHEET_QUALITY) that is sent straight away.
  */
 export async function takeSheetPhoto(): Promise<{ original: Blob; small: Blob; url: string } | null> {
   try {
     const p = await Camera.getPhoto({ quality: 92, resultType: CameraResultType.Uri, source: CameraSource.Camera, correctOrientation: true });
     if (!p.webPath) return null;
     const original = await (await fetch(p.webPath)).blob();
-    const small = await shrink(original, 1280, 0.6);
-    // The light copy loses the EXIF when resized: read it from the original, for both
+    const small = await shrink(original, SHEET_MAX_PX, SHEET_QUALITY);
+    // The sent copy loses the EXIF when resized: read it from the original, for both
     const meta = await metaFor(original, 'camera', (p as { exif?: Record<string, unknown> }).exif);
     notePhoto(original, meta); notePhoto(small, meta);
     return { original, small, url: p.webPath };

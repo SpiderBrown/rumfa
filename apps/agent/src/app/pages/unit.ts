@@ -169,6 +169,38 @@ const ITEM = Object.fromEntries(UNIT_FIGURE_ITEMS.map((i) => [i.key, i]));
                           <ion-icon [name]="!r.processed_at ? 'time-outline' : r.review_needed ? 'alert-circle' : 'checkmark-circle'" />
                           <span>{{ r.processed_at ? r.outcome : t('Saved. Checking it now…') }}</span>
                         </div>
+                        <!-- The reading of the sheet photo, seconds after it is saved: tell the agent while they still hold the sheet -->
+                        @switch (r.sheet_status) {
+                          @case ('reading') { <div class="outcome wait"><ion-icon name="time-outline" /><span>{{ t('Reading your sheet photo…') }}</span></div> }
+                          @case ('matches') { <div class="outcome"><ion-icon name="checkmark-circle" /><span>{{ t('Sheet read: it matches the figures you sent.') }}</span></div> }
+                          @case ('differs') {
+                            @if (!r.review) {
+                              <div class="check">
+                                <b><ion-icon name="alert-circle" /> {{ t('The sheet photo seems to show different figures') }}</b>
+                                <span class="hint">{{ t('Look at the signed sheet. If you typed a figure wrong, correct it. If the photo is unclear, take it again.') }}</span>
+                                <div class="two">
+                                  <ion-button size="small" routerLink="/result">{{ t('Correct my figures') }}</ion-button>
+                                  <ion-button size="small" fill="outline" routerLink="/result" [queryParams]="{ photo: 1 }">{{ t('Take the photo again') }}</ion-button>
+                                </div>
+                              </div>
+                            }
+                          }
+                          @case ('unreadable') {
+                            <div class="check">
+                              <b><ion-icon name="camera" /> {{ t('Your sheet photo could not be read clearly') }}</b>
+                              <span class="hint">{{ t('Take it again: the whole sheet, flat, in good light, not blurred.') }}</span>
+                              <ion-button size="small" routerLink="/result" [queryParams]="{ photo: 1 }">{{ t('Take the photo again') }}</ion-button>
+                            </div>
+                          }
+                          @case ('wrong_unit') {
+                            <div class="check">
+                              <b><ion-icon name="alert-circle" /> {{ t('This photo shows another unit\'s sheet') }}</b>
+                              <span class="hint">{{ t('Take a photo of your own unit\'s signed sheet.') }}</span>
+                              <ion-button size="small" routerLink="/result" [queryParams]="{ photo: 1 }">{{ t('Take the photo again') }}</ion-button>
+                            </div>
+                          }
+                          @case ('not_read') { <div class="outcome wait"><ion-icon name="time-outline" /><span>{{ t('Your sheet photo is saved. The situation room will look at it.') }}</span></div> }
+                        }
                         @if (r.review?.review === 'needed') {
                           <!-- The reading of the EC8A photo differs from what was typed: the agent can settle it here -->
                           <div class="check">
@@ -182,7 +214,10 @@ const ITEM = Object.fromEntries(UNIT_FIGURE_ITEMS.map((i) => [i.key, i]));
                               <ion-button size="small" (click)="settle('agent')">{{ t('Mine are right') }}</ion-button>
                               <ion-button size="small" fill="outline" (click)="settle('sheet')">{{ t('The sheet is right') }}</ion-button>
                             </div>
-                            <ion-button size="small" fill="clear" routerLink="/result">{{ t('Neither: correct my figures') }}</ion-button>
+                            <div class="two">
+                              <ion-button size="small" fill="clear" routerLink="/result">{{ t('Neither: correct my figures') }}</ion-button>
+                              <ion-button size="small" fill="clear" routerLink="/result" [queryParams]="{ photo: 1 }">{{ t('Take the photo again') }}</ion-button>
+                            </div>
                           </div>
                         } @else if (r.review?.review === 'resolved') {
                           <div class="outcome"><ion-icon name="checkmark-circle" /><span>{{ settledText(r) }}</span></div>

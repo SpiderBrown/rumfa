@@ -1394,6 +1394,126 @@ describe('API endpoints and webhooks (e2e)', () => {
     await ds.query(`update public.cases set status = 'closed', closed_at = now() where id = $1`, [caseId]);
     await ds.query(`delete from public.irev_availability where election_id = $1 and pu_code = $2`, [LIVE, PU]);
   });
+  it('sheet photo: read the moment it arrives; the agent hears matches, differs, unreadable or another unit; a retake replaces it', async () => {
+    const pu = '19-28-02-004';
+    const figs = { pu, registered: 400, accredited: 230, rejected: 3, totalValid: 220, votes: { APC: 120, PDP: 100 } };
+    const sub = (await http.post(api('/results')).set(as(AGENT4)).send({ ...figs, clientId: uuid() }).expect(200)).body.submission_id;
+    const sheet = (votes: Record<string, number>) => JSON.stringify({ registered: 400, accredited: 230, rejected: 3, totalValid: 220, votes });
+    // what the worker does after reading: the reading goes in, then svc_sheet_read_done says what it found
+    const read = async (figures: string, sheetPu: string, complete: boolean) => {
+      const [x] = await ds.query(
+        `insert into public.ocr_extractions (tenant_id, election_id, pu_code, source, submission_id, sheet_pu_code, figures, min_confidence, provider)
+         values ($1, $2, $3, 'agent_photo', $4, $5, $6, 0.96, 'test') returning id`, [T_A, LIVE, pu, sub, sheetPu, figures]);
+      return (await ds.query(`select public.svc_sheet_read_done($1, $2, $3) as s`, [sub, x.id, complete]))[0].s;
+    };
+    const row = async () => (await ds.query(`select sheet_photo_path, sheet_status, sheet_note from public.result_submissions where id = $1`, [sub]))[0];
+    const lastPush = async () => (await ds.query(`select data from public.outbox where to_volunteer = $1 and template = 'sheet_read' order by id desc limit 1`, [AGENT4]))[0]?.data;
+    const [{ start }] = await ds.query(`select coalesce(max(id), 0) as start from public.outbox`);
+    try {
+      // The photo follows the figures: "reading" at once, and queued for the reader
+      await http.post(api('/results')).set(as(AGENT4)).send({ ...figs, photoPath: `${T_A}/ec8a/one.jpg`, clientId: uuid() }).expect(200);
+      expect(await row()).toMatchObject({ sheet_photo_path: `${T_A}/ec8a/one.jpg`, sheet_status: 'reading' });
+      expect(await ds.query(`select kind from public.sheet_reads where submission_id = $1`, [sub])).toEqual([{ kind: 'agent_photo' }]);
+      expect((await http.get(api('/results/mine')).set(as(AGENT4)).expect(200)).body.sheet_status).toBe('reading');
+
+      // Read: it matches what was typed
+      expect(await read(sheet({ APC: 120, PDP: 100 }), pu, true)).toBe('matches');
+      expect((await http.get(api('/results/mine')).set(as(AGENT4)).expect(200)).body).toMatchObject({
+        sheet_status: 'matches', sheet_note: 'Sheet read: it matches the figures you sent.' });
+      expect(await lastPush()).toMatchObject({ pu, status: 'matches' });
+
+      // A retake replaces the first photo and is read again
+      await ds.query(`delete from public.sheet_reads where submission_id = $1`, [sub]);
+      await http.post(api('/results')).set(as(AGENT4)).send({ ...figs, photoPath: `${T_A}/ec8a/two.jpg`, clientId: uuid() }).expect(200);
+      expect(await row()).toMatchObject({ sheet_photo_path: `${T_A}/ec8a/two.jpg`, sheet_status: 'reading' });
+      expect((await ds.query(`select count(*)::int as n from public.sheet_reads where submission_id = $1`, [sub]))[0].n).toBe(1);
+
+      // It differs: the agent is told which figures (one message: the general "check your result" is replaced)
+      expect(await read(sheet({ APC: 102, PDP: 100 }), pu, true)).toBe('differs');
+      expect((await row()).sheet_note).toContain('APC 120 → 102');
+      expect(await lastPush()).toMatchObject({ status: 'differs', diff: ['votes.APC'] });
+      expect((await ds.query(`select count(*)::int as n from public.outbox where to_volunteer = $1 and template = 'result_review' and id > $2`, [AGENT4, start]))[0].n).toBe(0);
+      expect((await http.get(api('/results/mine')).set(as(AGENT4)).expect(200)).body.review).toMatchObject({ review: 'needed', diff: ['votes.APC'] });
+
+      // Blurred or cut off: take it again
+      expect(await read(sheet({ APC: 120 }), pu, false)).toBe('unreadable');
+      expect((await row()).sheet_note).toContain('take it again');
+      // Another unit's sheet: the agent is told, and the legal desk gets a case of its own kind
+      expect(await read(sheet({ APC: 120, PDP: 100 }), '19-28-02-099', true)).toBe('wrong_unit');
+      expect((await row()).sheet_note).toContain('19-28-02-099');
+      const [c] = await ds.query(`select c.category, q.kind from public.cases c join public.queues q on q.id = c.queue_id
+                                   where c.pu_code = $1 and c.category = 'wrong_unit_agent_sheet' and c.status <> 'closed'`, [pu]);
+      expect(c).toEqual({ category: 'wrong_unit_agent_sheet', kind: 'legal' });
+
+      // The reader gave up (service down): the photo is with the room
+      await http.post(api('/results')).set(as(AGENT4)).send({ ...figs, photoPath: `${T_A}/ec8a/three.jpg`, clientId: uuid() }).expect(200);
+      await ds.query(`select public.svc_sheet_read_gave_up($1)`, [sub]);
+      expect((await row()).sheet_status).toBe('not_read');
+      // SMS by default doesn't go for these; push failures fall back to SMS only for things the agent must act on
+      const { smsWhenNoPush } = await import('../src/worker/notify/outbox');
+      expect([smsWhenNoPush('sheet_read', { status: 'differs' }), smsWhenNoPush('sheet_read', { status: 'matches' }),
+              smsWhenNoPush('irev_check', { outcome: 'matches' }), smsWhenNoPush('irev_check', {})]).toEqual([true, false, false, true]);
+    } finally {
+      await ds.query(`update public.cases set status = 'closed', closed_at = now() where pu_code = $1 and category = 'wrong_unit_agent_sheet'`, [pu]);
+      await ds.query(`delete from public.sheet_reads where election_id = $1 and pu_code = $2`, [LIVE, pu]);
+      await ds.query(`delete from public.outbox where to_volunteer = $1 and template in ('sheet_read', 'result_review', 'result_processed')`, [AGENT4]);
+      await ds.query(`delete from public.ocr_extractions where election_id = $1 and pu_code = $2 and provider = 'test'`, [LIVE, pu]);
+      await ds.query(`delete from public.final_result_history where election_id = $1 and pu_code = $2`, [LIVE, pu]);
+      await ds.query(`delete from public.final_results where election_id = $1 and pu_code = $2`, [LIVE, pu]);
+      await ds.query(`delete from public.verifications where election_id = $1 and pu_code = $2`, [LIVE, pu]);
+      await ds.query(`delete from public.result_jobs where submission_id in (select id from public.result_submissions where election_id = $1 and pu_code = $2)`, [LIVE, pu]);
+      await ds.query(`delete from public.result_submissions where election_id = $1 and pu_code = $2`, [LIVE, pu]);
+    }
+  });
+  it('IReV on election day: the sheet is read first, then the agent hears "matches" (nothing to do) or what differs', async () => {
+    const PU = '19-28-02-003';
+    const [{ status: was }] = await ds.query(`select status from public.elections where id = $1`, [LIVE]);
+    const irev = async (version: number, apc: number) => {
+      await ds.query(`insert into public.irev_sheet_results (election_id, pu_code, sheet_version, registered, accredited, rejected, total_valid, votes, min_confidence, ocr_status)
+                      values ($1, $2, $3, 500, 300, 5, 295, $4, 0.97, 'read')`, [LIVE, PU, version, JSON.stringify({ APC: apc, PDP: 295 - apc })]);
+      await ds.query(`update public.irev_availability set ocr_status = 'read' where election_id = $1 and pu_code = $2`, [LIVE, PU]);
+      await ds.query(`select public.svc_verify_unit($1, $2)`, [LIVE, PU]);
+      await ds.query(`select public.svc_irev_read_done($1, $2)`, [LIVE, PU]);
+    };
+    const pushes = async () => (await ds.query(`select data from public.outbox where template = 'irev_check' and to_volunteer = $1 order by id`, [AGENT3])).map((r: any) => r.data);
+    try {
+      await ds.query(`update public.elections set status = 'live' where id = $1`, [LIVE]);
+      await ds.query(`delete from public.irev_unit_checks where pu_code = $1`, [PU]);
+      await ds.query(`delete from public.outbox where template = 'irev_check'`);
+      await ds.query(`delete from public.irev_sheet_results where election_id = $1 and pu_code = $2`, [LIVE, PU]);
+      await http.post(api('/results')).set(as(AGENT3)).send({ pu: PU, registered: 500, accredited: 300, rejected: 5, totalValid: 295,
+        votes: { APC: 150, PDP: 145 }, clientId: uuid() }).expect(200);
+      // INEC publishes the sheet: queued for reading, nobody asked yet
+      await ds.query(`insert into public.irev_availability (election_id, pu_code, status, first_seen_at, irev_updated_at, sheet_url)
+                      values ($1, $2, 'on_irev', now(), now(), 'https://example.org/s.pdf')
+                      on conflict (election_id, pu_code) do update set status = 'on_irev', irev_updated_at = now(), sheet_url = excluded.sheet_url, ocr_status = 'not_read'`, [LIVE, PU]);
+      expect(await ds.query(`select kind from public.sheet_reads where election_id = $1 and pu_code = $2 and kind = 'irev'`, [LIVE, PU])).toEqual([{ kind: 'irev' }]);
+      expect(await pushes()).toEqual([]);
+
+      // Read: it matches, so the agent is told and has nothing to answer
+      await irev(1, 150);
+      let mine = (await http.get(api('/irev-checks/mine')).set(as(AGENT3)).expect(200)).body;
+      expect(mine[0]).toMatchObject({ pu_code: PU, status: 'matches', auto: true, irev: { total_valid: 295, votes: { APC: 150 } } });
+      expect(await pushes()).toEqual([expect.objectContaining({ pu: PU, outcome: 'matches' })]);
+
+      // INEC replaces it with different figures: read again, and the agent is asked with what differs
+      await ds.query(`delete from public.sheet_reads where election_id = $1 and pu_code = $2 and kind = 'irev'`, [LIVE, PU]);
+      await ds.query(`update public.irev_availability set status = 'replaced', replaced_count = replaced_count + 1, irev_updated_at = now() + interval '2 minutes',
+                      ocr_status = 'not_read' where election_id = $1 and pu_code = $2`, [LIVE, PU]);
+      expect((await ds.query(`select count(*)::int as n from public.sheet_reads where election_id = $1 and pu_code = $2 and kind = 'irev'`, [LIVE, PU]))[0].n).toBe(1);
+      await irev(2, 250);
+      mine = (await http.get(api('/irev-checks/mine')).set(as(AGENT3)).expect(200)).body;
+      expect(mine[0]).toMatchObject({ status: 'asked', auto: false, diff: expect.arrayContaining(['votes.APC']) });
+      expect((await pushes()).at(-1)).toMatchObject({ outcome: 'differs', replaced: true, changes: expect.stringContaining('APC 150 → 250') });
+    } finally {
+      await ds.query(`update public.elections set status = $2 where id = $1`, [LIVE, was]);
+      await ds.query(`update public.cases set status = 'closed', closed_at = now() where pu_code = $1 and status <> 'closed'`, [PU]);
+      await ds.query(`delete from public.sheet_reads where election_id = $1 and pu_code = $2`, [LIVE, PU]);
+      await ds.query(`delete from public.irev_sheet_results where election_id = $1 and pu_code = $2`, [LIVE, PU]);
+      await ds.query(`delete from public.irev_availability where election_id = $1 and pu_code = $2`, [LIVE, PU]);
+      await ds.query(`delete from public.irev_unit_checks where pu_code = $1`, [PU]);
+    }
+  });
   it('announcements inbox: a state-wide announcement reaches every agent at their unit, with who sent it; seen by; no one else sees it', async () => {
     // A supervisor of Kano (19) to everyone in the state: an agent at a polling unit gets it (not only the state chat's members)
     const sent = (await http.post(api('/team/announce')).set(as(SUP)).send({ area: '19', audience: 'all', text: 'Polls close at 2:30 pm. Stay at your unit.' }).expect(200)).body;

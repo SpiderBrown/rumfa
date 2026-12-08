@@ -1,5 +1,5 @@
 import { DatePipe } from '@angular/common';
-import { Component, ElementRef, HostListener, computed, inject, signal } from '@angular/core';
+import { Component, ElementRef, HostListener, OnDestroy, computed, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { MatButtonModule } from '@angular/material/button';
 import { MatIconModule } from '@angular/material/icon';
@@ -270,7 +270,7 @@ export function inWords(n: number | null | undefined): string {
     @media (max-width: 1100px) { .grid { grid-template-columns: 1fr; } .sheet { position: static; } }
   `,
 })
-export class IrevReviewPage {
+export class IrevReviewPage implements OnDestroy {
   private api = inject(Api);
   private ui = inject(Ui);
   private host = inject(ElementRef<HTMLElement>);
@@ -346,7 +346,18 @@ export class IrevReviewPage {
   issues = computed(() => [...(this.complete() ? checkResult(this.figures()) : []), ...this.ballotIssues()]);
   hasUnsure = computed(() => { const s = this.cur(); return !!s && [...ITEMS.map((i) => i.key), ...this.parties().map((p) => 'votes.' + p)].some((k) => this.unsure(k)); });
 
-  constructor() { void this.load(); }
+  /** Sheets the reader wasn't sure of arrive as IReV sheets are read (live) */
+  private stopLive: () => void;
+  constructor() {
+    void this.load();
+    let pending: ReturnType<typeof setTimeout> | null = null;
+    this.stopLive = this.api.onChange((c) => {
+      // Only when the reviewer has nothing open: a reload would take away the sheet they are typing
+      if ((c as { status?: string }).status !== 'needs_review' || this.queue().length) return;
+      pending ??= setTimeout(() => { pending = null; void this.load(); }, 1500);
+    }, ['irev_read']);
+  }
+  ngOnDestroy() { this.stopLive(); }
 
   @HostListener('keydown', ['$event'])
   key(e: KeyboardEvent) {

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'rumfa-agent-shell-v6';
+const CACHE_NAME = 'rumfa-agent-shell-v7';
 // A local copy (ng serve, a dev build): file names don't change with the code, so nothing is cached there
 const LOCAL = ['localhost', '127.0.0.1', '[::1]'].includes(self.location.hostname);
 const APP_SHELL = [
@@ -73,7 +73,7 @@ function openPath(d) {
     case 'live_view_request': return d.request_id ? `/live/${d.request_id}` : '/';
     case 'callback_request': return '/tabs/requests';
     case 'irev_check': return '/irev-check';
-    case 'result_processed': case 'result_review': return '/tabs/today';
+    case 'result_processed': case 'result_review': case 'sheet_read': return '/tabs/today';
     default: return d.case_id ? '/messages' : '/';
   }
 }

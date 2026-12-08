@@ -5,6 +5,8 @@ export interface Figures { registered: number | null; accredited: number | null;
 export interface IrevCheck {
   id: string; election_id: string; pu_code: string; status: 'asked' | 'matches' | 'differs'; note: string | null; case_id: string | null;
   asked_at: string; answered_at: string | null; election_name: string; pu_name: string; mine: Figures | null; irev: Figures | null;
+  /** Rumfa read the IReV sheet and it matched: settled without an answer. diff: what the reading found different. */
+  auto?: boolean; diff?: string[] | null;
 }
 
 /**

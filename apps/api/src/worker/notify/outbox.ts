@@ -54,7 +54,17 @@ export function render(t: string, d: Record<string, any>, brand = DEFAULT_BRAND)
     case 'activation_code': return { title: b, body: d.text ?? '' };
     case 'result_processed': return { title: d.review ? 'Your result needs a check' : 'Your result is in', body: d.outcome ?? '' };
     case 'result_review': return { title: 'Check your result', body: `The photo of your EC8A sheet shows different figures (${fieldNames(d.diff)}). Open the app and say which is right.` };
-    case 'irev_check': return { title: d.replaced ? 'IReV sheet replaced' : 'Your result is on IReV', body: `${d.replaced ? 'INEC changed the sheet for' : 'INEC uploaded the sheet for'} your polling unit. Check it against the sheet you signed.` };
+    // IReV read first: "matches" needs nothing from the agent; "differs" says what (your figure → IReV's)
+    case 'irev_check':
+      if (d.outcome === 'matches') return { title: d.replaced ? 'IReV sheet replaced: still matches' : 'IReV matches your result',
+        body: `${d.replaced ? 'INEC changed the sheet for' : 'INEC uploaded the sheet for'} your polling unit. Rumfa read it: it matches your result. Nothing to do.` };
+      if (d.outcome === 'differs') return { title: d.replaced ? 'IReV sheet replaced: it differs' : 'IReV differs from your result',
+        body: `The IReV sheet for your unit shows different figures (yours → IReV): ${d.changes ?? fieldNames(d.diff)}. Open the app and compare it with the sheet you signed.` };
+      return { title: d.replaced ? 'IReV sheet replaced' : 'Your result is on IReV', body: `${d.replaced ? 'INEC changed the sheet for' : 'INEC uploaded the sheet for'} your polling unit. Check it against the sheet you signed.` };
+    // What the reading of the agent's own sheet photo found (sent seconds after the photo)
+    case 'sheet_read': return {
+      title: ({ matches: 'Sheet read: matches', differs: 'Check your result', unreadable: 'Take the sheet photo again', wrong_unit: 'Wrong sheet photo' } as Record<string, string>)[d.status] ?? 'Your sheet photo',
+      body: d.note ?? '' };
     case 'app_call': return { title: 'Incoming call', body: `${d.name || 'Someone'} is calling you in the app. Open it to answer.` };
     case 'live_view_request': return { title: 'Live view request', body: 'The situation room asks to see your unit. Open the app to accept.' };
     case 'contact_call_failed': return { title: 'Contact unreachable', body: 'A verified contact did not answer a test call.' };
@@ -144,6 +154,15 @@ async function smsAllowed(tenantId: string | null, template: string): Promise<bo
   return sms[kind];
 }
 class SmsOff extends Error {}
+
+/** Important enough to go by SMS when the push can't be delivered (no app token, or push failed) */
+export function smsWhenNoPush(template: string, d: Record<string, any>): boolean {
+  if (['callback_request', 'case_task', 'live_view_request', 'case_assigned', 'result_review'].includes(template)) return true;
+  // The agent has something to do: their sheet photo or IReV differs, or the photo must be taken again
+  if (template === 'sheet_read') return d.status !== 'matches';
+  if (template === 'irev_check') return d.outcome !== 'matches';
+  return false;
+}
 /** Read the switches again on the next message (tests, and right after a change) */
 export function forgetSmsRules() { smsRules.clear(); }
 
@@ -197,7 +216,7 @@ export async function drainOutbox(batch = 50, send: Senders = realSenders): Prom
         try { await send.push(r.to_volunteer!, msg, { template: r.template, ...r.data }); }
         catch (e) {
           // No app token or push failed: SMS for anything important, if the client allows it (Settings → Automatic SMS)
-          if (phone && ['callback_request', 'case_task', 'live_view_request', 'case_assigned'].includes(r.template) && await smsAllowed(r.tenant_id, r.template)) {
+          if (phone && smsWhenNoPush(r.template, r.data) && await smsAllowed(r.tenant_id, r.template)) {
             via = await send.sms(phone, `${brand}: ${msg.title}. ${msg.body}`, `ob-${r.id}`);
           } else throw e;
         }

@@ -187,8 +187,14 @@ export class FieldController {
   async myResult(@CurrentUser() user: AuthUser) {
     const [r] = await this.db.system(
       `select id, election_id, version, source, registered, accredited, rejected, total_valid, votes, submitted_at, processed_at, review_needed, outcome,
-              sheet_photo_path is not null as has_photo
-         from public.result_submissions where tenant_id = $1 and volunteer_id = $2 and pu_code = $3 order by version desc limit 1`,
+              sheet_photo_path is not null as has_photo,
+              -- the reading of my sheet photo: reading, matches, differs, unreadable, wrong_unit, not_read (from the
+              -- version the photo came with, when a corrected version has none of its own)
+              coalesce(sheet_status, (select p.sheet_status from public.result_submissions p where p.tenant_id = r.tenant_id
+                 and p.election_id = r.election_id and p.pu_code = r.pu_code and p.sheet_status is not null order by p.version desc limit 1)) as sheet_status,
+              coalesce(sheet_note, (select p.sheet_note from public.result_submissions p where p.tenant_id = r.tenant_id
+                 and p.election_id = r.election_id and p.pu_code = r.pu_code and p.sheet_status is not null order by p.version desc limit 1)) as sheet_note
+         from public.result_submissions r where tenant_id = $1 and volunteer_id = $2 and pu_code = $3 order by version desc limit 1`,
       [user.tid, user.mid, user.area]);
     if (!r) return null;
     // The sheet reading of my EC8A photo, when it differs from what I typed, and what was decided (by me or the room)
@@ -236,7 +242,7 @@ export class FieldController {
   @Get('irev-checks/mine') @Roles('agent', 'coordinator')
   irevChecks(@CurrentUser() user: AuthUser) {
     return this.db.asUser(user, (q) => q(
-      `select k.id, k.election_id, k.pu_code, k.status, k.note, k.case_id, k.asked_at, k.answered_at, e.name as election_name, pu.name as pu_name,
+      `select k.id, k.election_id, k.pu_code, k.status, k.note, k.case_id, k.asked_at, k.answered_at, k.auto, k.diff, e.name as election_name, pu.name as pu_name,
               (select json_build_object('registered', r.registered, 'accredited', r.accredited, 'rejected', r.rejected, 'total_valid', r.total_valid, 'votes', r.votes)
                  from public.result_submissions r where r.tenant_id = k.tenant_id and r.election_id = k.election_id and r.pu_code = k.pu_code
                  order by r.version desc limit 1) as mine,

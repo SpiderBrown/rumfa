@@ -196,7 +196,7 @@ export class IrevPage implements OnDestroy {
   constructor() {
     void this.load();
     let pending: ReturnType<typeof setTimeout> | null = null;
-    this.stopLive = this.api.onChange(() => { pending ??= setTimeout(() => { pending = null; void this.load(); }, 3000); }, ['irev_fetch_jobs']);
+    this.stopLive = this.api.onChange(() => { pending ??= setTimeout(() => { pending = null; void this.load(); }, 3000); }, ['irev_fetch_jobs', 'irev_read']);
   }
   ngOnDestroy() { this.stopLive(); clearInterval(this.timer); }
 

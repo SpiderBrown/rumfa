@@ -22,7 +22,7 @@ type Watch = { kind: 'live' | 'results' | 'day'; tid: string; election: string; 
   scope?: string; asked?: string | null };
 const SUMMARY_NAME = { live: 'live-count', results: 'results', day: 'election-day' } as const;
 /** Changes Election day shows that the summary checks don't see in the database themselves */
-const DAY_TABLES = new Set(['cases', 'checkins', 'unit_figure_updates', 'verifications', 'live_counts']);
+const DAY_TABLES = new Set(['cases', 'checkins', 'unit_figure_updates', 'verifications', 'live_counts', 'irev_read']);
 
 /** What a change event may tell a client: ids and status only. */
 const PUBLIC_KEYS = ['t', 'op', 'id', 'case_id', 'channel_id', 'status', 'pu_code', 'election_id', 'volunteer_id', 'rang'];
@@ -193,7 +193,7 @@ export class LiveGateway implements OnGatewayConnection, OnApplicationBootstrap,
       case 'result_processed':
         if (e.volunteer_id) to.add(rooms.member(e.volunteer_id));
         break;
-      case 'irev_fetch_jobs': case 'verifications': case 'staff_status':
+      case 'irev_fetch_jobs': case 'verifications': case 'staff_status': case 'irev_read':
         to.add(rooms.staff(tid));
         break;
       default: return;

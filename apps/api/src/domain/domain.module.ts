@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { MessageAlerts } from './message-alerts';
 import { SearchController } from './search.controller';
 import { GeotagsController } from './geotags.controller';
+import { UnitLocationsController } from './unit-locations.controller';
 import { AnnouncementsController } from './announcements.controller';
 import { AnnouncementsInbox, AnnouncementsInboxController } from './announcements-inbox';
 import { AppCallsService } from './app-calls.service';
@@ -29,7 +30,7 @@ import { SettingsController } from './settings.controller';
 import { WebhooksController } from '../webhooks/webhooks.controller';
 
 @Module({
-  controllers: [AnnouncementsInboxController, AnnouncementsController, SearchController, GeotagsController, 
+  controllers: [AnnouncementsInboxController, AnnouncementsController, SearchController, GeotagsController, UnitLocationsController, 
     ContextController, PeopleController, CasesController, FieldController, ResultsController, CallbacksController,
     ContactsController, MessagesController, ChatToolsController, RuntimeController, ShiftsController, TopupsController, VoiceController, MediaController,
     LiveViewController, CallsController, SettingsController, MapController, TeamController, TasksController, LiveCountsController, CheckinsController, UnitFiguresController, WebhooksController,

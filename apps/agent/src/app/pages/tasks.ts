@@ -8,6 +8,7 @@ import { I18n } from '../core/i18n';
 import { AgoPipe } from '../core/clock';
 import { TASK_TYPES, Tasks, taskStatus, type FieldTask } from '../core/tasks';
 import { NeedsCall } from '../core/needs-call';
+import { Ticks } from '../core/ticks';
 
 export const TASK_KIND: Record<string, { label: string; icon: string; tone: string }> = {
   room: { label: 'From the room', icon: 'headset', tone: 'blue' },
@@ -23,7 +24,7 @@ export const TASK_KIND: Record<string, { label: string; icon: string; tone: stri
  */
 @Component({
   selector: 'page-tasks',
-  imports: [AppBar, AgoPipe, IonContent, IonIcon, IonRefresher, IonRefresherContent, NeedsCall, NgTemplateOutlet],
+  imports: [AppBar, AgoPipe, Ticks, IonContent, IonIcon, IonRefresher, IonRefresherContent, NeedsCall, NgTemplateOutlet],
   template: `
   <app-bar [title]="t('Tasks')" [sos]="false" />
   <ion-content class="ion-padding">
@@ -65,11 +66,12 @@ export const TASK_KIND: Record<string, { label: string; icon: string; tone: stri
         <button class="card task" (click)="open(k)">
           <span class="ico blue"><ion-icon [name]="type(k).icon" /></span>
           <span class="body">
-            <span class="top"><small>{{ t('To') }} <b class="to">{{ k.assignee?.full_name }}</b> · {{ k.created_at | ago }}</small></span>
+            <span class="top"><small>{{ t('To') }} <b class="to">{{ k.assignee?.full_name }}</b> · {{ k.created_at | ago }}</small>
+              <app-ticks class="tk" [state]="k.seen_at ? 'read' : 'sent'" [seen]="true" /></span>
             <b>{{ k.title }}</b>
             @if (k.status === 'cleared') { <small class="ok">{{ k.cleared_reason }}</small> } @else if (k.last_note) { <small>{{ k.last_note }}</small> }
           </span>
-          <span class="st" [class]="k.status">{{ t(status(k)) }}</span>
+          <span class="st" [class]="k.status">{{ t(k.status === 'open' ? 'Not started' : status(k)) }}</span>
         </button>
       } @empty {
         <div class="empty"><ion-icon name="paper-plane" /><b>{{ t('No tasks sent yet') }}</b>
@@ -94,7 +96,7 @@ export const TASK_KIND: Record<string, { label: string; icon: string; tone: stri
     .body { flex: 1; min-width: 0; } .body b { display: block; margin: 3px 0 2px; font-size: 16px; }
     .body small { display: block; color: var(--r-muted); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .body small.ok { color: #16a34a; white-space: normal; display: flex; gap: 4px; align-items: center; }
-    .top { display: flex; align-items: center; gap: 6px; } .top small { display: inline; }
+    .top { display: flex; align-items: center; gap: 6px; } .top small { display: inline; } .top .tk { margin-left: auto; --tick-size: 17px; }
     .pri { font-size: 11px; font-weight: 800; padding: 1px 7px; border-radius: 999px; background: #eef1f4; color: var(--r-ink-2); }
     .pri.urgent { background: #fdecea; color: var(--r-urgent); } .pri.high { background: #fde7d6; color: var(--r-high); }
     .body small.iss { color: var(--r-high); font-weight: 700; display: flex; gap: 4px; align-items: center; white-space: normal; }

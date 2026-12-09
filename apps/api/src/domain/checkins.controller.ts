@@ -15,7 +15,7 @@ const agg = (): Agg => ({ agents: 0, checkedIn: 0, onTime: 0, late: 0, notYet: 0
 
 /**
  * Situation room: which polling-unit agents have checked in, for any area and its sub-areas, and who has not.
- * Arrival is the first check-in within the agent's own area (ward, else unit, LGA or state, whichever we have an outline
+ * Arrival is the first check-in within the agent's own area (when every one so far was outside, the latest is shown) (ward, else unit, LGA or state, whichever we have an outline
  * or position for); on time means by 7:30 am (Lagos). Check-ins outside their area are listed with the agent's note.
  */
 @ApiTags('Field reports')
@@ -43,7 +43,7 @@ export class CheckinsController {
          from public.volunteers v
          join public.polling_units p on p.code = v.area_code
          left join lateral (
-           select min(k.at) as first, min(k.at) filter (where k.inside is not false) as arrival, count(*)::int as count,
+           select min(k.at) as first, max(k.at) as last, min(k.at) filter (where k.inside is not false) as arrival, count(*)::int as count,
                   (array_agg(k.inside order by k.at desc))[1] as last_inside, (array_agg(k.distance_m order by k.at desc))[1] as last_distance,
                   (array_agg(k.checked_against order by k.at desc))[1] as against,
                   (array_agg(k.note order by k.at desc) filter (where k.note is not null))[1] as note,
@@ -54,7 +54,7 @@ export class CheckinsController {
 
     const people = rows.map((r) => ({
       id: r.id, name: r.full_name, phone: r.phone, pu: r.pu, unit: r.unit, invited: r.status === 'invited',
-      first: r.first ?? null, arrival: r.arrival ?? null, count: r.count ?? 0, onTime: !!r.on_time,
+      first: r.first ?? null, last: r.last ?? null, arrival: r.arrival ?? null, count: r.count ?? 0, onTime: !!r.on_time,
       // Outside: every check-in so far was outside their area (a later one from the right place clears it)
       outside: !!r.first && !r.arrival, lastOutside: r.last_inside === false, distance: r.last_inside === false ? r.last_distance : null,
       against: r.against ?? null, note: r.note ?? null,

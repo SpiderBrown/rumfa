@@ -11,7 +11,7 @@ import { Ui, AgoPipe } from '../core/ui';
 interface Agg { agents: number; checkedIn: number; onTime: number; late: number; notYet: number; outside: number; units: number; unitsCovered: number }
 interface Child extends Agg { code: string; name: string }
 interface Person { id: string; name: string; phone: string; pu: string; unit: string; invited: boolean; first: string | null; arrival: string | null;
-  count: number; onTime: boolean; outside: boolean; lastOutside: boolean; distance: number | null; against: string | null; note: string | null; unverified: boolean }
+  last: string | null; count: number; onTime: boolean; outside: boolean; lastOutside: boolean; distance: number | null; against: string | null; note: string | null; unverified: boolean }
 interface Summary extends Agg {
   area: string; onTimeBy: string; window: { opensAt: string; closesAt: string; anyDay: boolean; open: boolean };
   childLevel: 'state' | 'lga' | 'ward' | 'pu' | null; children: Child[]; people: Person[]; peopleTruncated: boolean; breadcrumb: { code: string; name: string }[];
@@ -88,8 +88,8 @@ const LEVEL_NAME: Record<string, string> = { state: 'State', lga: 'LGA', ward: '
             </div>
             <div class="when">
               @if (p.first) {
-                {{ clock(p.arrival ?? p.first) }} <span class="sub">({{ (p.arrival ?? p.first) | ago }})</span>
-                @if (p.outside) { <div class="sub warn">outside their {{ placeName(p.against) }}@if (p.distance != null) { , {{ km(p.distance) }} away }</div> }
+                {{ clock(seenAt(p)) }} <span class="sub">({{ seenAt(p) | ago }})</span>
+                @if (p.outside) { <div class="sub warn">@if (p.count > 1) { latest } outside their {{ placeName(p.against) }}@if (p.distance != null) { , {{ km(p.distance) }} away }</div> }
                 @else if (p.unverified) { <div class="sub" matTooltip="No location from the phone, or no outline for this area">location not checked</div> }
                 @if (p.count > 1) { <div class="sub">checked in {{ p.count }} times</div> }
               } @else { <span class="sub bad">not yet</span> }
@@ -203,6 +203,8 @@ export class CheckinsPage implements OnDestroy {
   share(n: number, of: number) { return of ? n / of : 0; }
   call(p: Person) { void this.calls.call('volunteer', p.id, p.name); }
 
+  /** Arrival time; when every check-in was outside their area, the latest one (where they are now) */
+  seenAt(p: Person) { return p.arrival ?? p.last ?? p.first!; }
   status(p: Person) { return !p.first ? 'notyet' : p.outside ? 'far' : !p.onTime ? 'late' : 'ok'; }
   icon(p: Person) { return ({ notyet: 'person_off', far: 'wrong_location', late: 'schedule', ok: 'check_circle' } as const)[this.status(p)]; }
   emptyText() {

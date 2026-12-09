@@ -10,6 +10,10 @@ export interface FieldTask {
   id: string; kind: 'room' | 'not_checked_in' | 'team_report' | 'direct' | 'group'; task_type: TaskType; title: string; body: string | null;
   priority: 'urgent' | 'high' | 'normal';
   status: TaskStatus; pu_code: string | null; pu_name: string | null; pu_lat: number | null; pu_lng: number | null;
+  /** How sure the unit's location is: confirmed by a coordinator, pinned by its agent, INEC's, or not known */
+  pu_loc?: 'confirmed' | 'agent' | 'official' | 'none'; pu_landmark?: string | null;
+  /** The unit's agent: who to call for directions */
+  pu_agent?: Person | null;
   case_id: string | null; case_status: string | null; created_at: string; seen_at: string | null; started_at: string | null;
   on_way_at: string | null; arrived_at: string | null;
   done_at: string | null; cleared_at: string | null; cleared_reason: string | null; created_by_name: string | null; last_note: string | null;
@@ -35,10 +39,10 @@ export const OUTCOMES: Record<Outcome, string> = { sorted: 'Sorted', not_sorted:
 /** After this many calls not answered, suggest going there */
 export const SUGGEST_VISIT_AFTER = 3;
 
-/** The steps of a task, by its type (what the room and whoever gave it see) */
+/** The steps of a task, by its type: the work itself (sent and seen show as ticks by when it was sent) */
 export function taskSteps(k: FieldTask): { label: string; at: string | null }[] {
   const end = { label: k.status === 'cleared' ? 'Cleared' : k.task_type === 'simple' ? 'Done' : 'Reported back', at: k.done_at ?? k.cleared_at };
-  const start = [{ label: 'Sent', at: k.created_at }, { label: 'Seen', at: k.seen_at }];
+  const start: { label: string; at: string | null }[] = [];
   switch (k.task_type) {
     case 'phone_call': return [...start, { label: k.tries ? `Calling (${k.tries} ${k.tries === 1 ? 'try' : 'tries'})` : 'Calling', at: k.started_at }, end];
     case 'check_report': return [...start, { label: 'Checking', at: k.started_at }, end];

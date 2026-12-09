@@ -59,7 +59,10 @@ export class ContextController {
     return this.db.asUser(user, async (q) => {
       const [me] = await q(
         `select v.id, v.tenant_id, v.full_name, v.phone, v.email, v.role, v.level, v.area_code, v.agent_code, v.languages,
-                v.network, v.onboarded_at, v.deputy_of, coalesce(t.settings->>'brand', t.name) as brand
+                v.network, v.onboarded_at, v.deputy_of, coalesce(t.settings->>'brand', t.name) as brand,
+                -- the name of their polling unit (or ward, LGA, state), so the app can ask "is this your unit?"
+                coalesce((select name from public.polling_units where code = v.area_code), (select name from public.wards where code = v.area_code),
+                         (select name from public.lgas where code = v.area_code), (select name from public.states where code = v.area_code)) as area_name
            from public.volunteers v join public.tenants t on t.id = v.tenant_id where v.id = $1`, [user.mid]);
       const el = await elections(q, user.tid);
       const parties = el.live ? (await q(`select party from public.election_parties where election_id = $1 order by ballot_order`, [el.live])).map((p) => p.party) : [];

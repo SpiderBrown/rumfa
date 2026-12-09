@@ -7,7 +7,7 @@ declare global {
 }
 
 export interface Me {
-  id: string; tenant_id: string; full_name: string; phone: string; email?: string | null; role: string; level: string; area_code: string;
+  id: string; tenant_id: string; full_name: string; phone: string; email?: string | null; role: string; level: string; area_code: string; area_name?: string | null;
   agent_code: string | null; languages: string[]; network: string | null; onboarded_at: string | null; deputy_of: string | null; brand: string;
 }
 /** Ways the organisation lets people call from the app (its admins switch these on or off). */

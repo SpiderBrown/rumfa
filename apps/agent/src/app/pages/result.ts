@@ -11,6 +11,8 @@ import { SheetCamera, type SheetShot } from '../core/sheet-camera';
 import { IrevChecks } from '../core/irev-checks';
 import { Originals } from '../core/originals';
 import { UnitFiguresService } from '../core/unit-figures';
+import { ResultCheck } from '../core/result-check';
+import { ResultStatus } from '../core/result-status';
 
 /**
  * EC8A result in the order the information arrives at the unit:
@@ -37,7 +39,7 @@ function readDraft(pu: string): ResultDraft {
 
 @Component({
   selector: 'page-result',
-  imports: [FormsModule, RouterLink, IonBackButton, IonButtons, IonContent, IonFooter, IonHeader, IonIcon, IonSpinner, IonTitle, IonToolbar, SheetCamera],
+  imports: [FormsModule, RouterLink, IonBackButton, IonButtons, IonContent, IonFooter, IonHeader, IonIcon, IonSpinner, IonTitle, IonToolbar, SheetCamera, ResultCheck],
   template: `
   <ion-header><ion-toolbar>
     <ion-buttons slot="start"><ion-back-button defaultHref="/" /></ion-buttons>
@@ -113,7 +115,9 @@ function readDraft(pu: string): ResultDraft {
       @case (4) {
         <div class="sent"><ion-icon name="checkmark-circle" /><b>{{ t('Result saved') }}</b>
           <span>{{ outbox.online() ? t('It is on its way to the situation room.') : t('No internet: it will send by itself, or send it by SMS from the waiting list.') }}</span></div>
-        <p class="section-title">{{ t('Last step: check IReV') }}</p>
+        <!-- The reading of the sheet photo, seconds after it arrives: the agent still has the sheet in hand -->
+        <result-check class="check" [expectVersion]="draft.sent?.version ?? null" [expectPhoto]="!!draft.photoSent" />
+        <p class="section-title">{{ t('Later: check IReV') }}</p>
         <div class="card irev">
           @if (irev.pending().length) {
             <span class="ico orange"><ion-icon name="document-text" /></span>
@@ -143,6 +147,7 @@ function readDraft(pu: string): ResultDraft {
   </div></ion-footer>
   @if (camera()) { <sheet-camera [label]="'PU ' + pu" (taken)="photoTaken($event)" (closed)="camera.set(false)" /> }`,
   styles: `
+    result-check.check { display: block; margin: 14px 0 4px; }
     .steps { display: flex; gap: 4px; padding: 6px 10px 10px; background: var(--ion-toolbar-background, #f3f4f6); overflow-x: auto; }
     .st { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 3px; border: 0; background: none; font: inherit; color: var(--r-muted); padding: 0; min-width: 52px; }
     .st .n { width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; background: #e5e7eb; font-size: 13px; font-weight: 800; }
@@ -209,6 +214,7 @@ export default class ResultPage {
   header = UNIT_FIGURE_ITEMS.filter((i) => i.item <= 7).map((i) => ({ ...i, key: i.key === 'total_valid' ? 'totalValid' : i.key }));
   readonly stepNames = this.forUnit ? ['Figures', 'Votes', 'Photo', 'Check'] : ['Figures', 'Votes', 'Photo', 'Check', 'IReV'];
   step = signal(0);
+  private resultStatus = inject(ResultStatus);
   camera = signal(false);
   looking = signal(false);
   figs: Record<string, number | null> = this.draftOr('figs', () => this.prefill());
@@ -331,7 +337,9 @@ export default class ResultPage {
       await this.router.navigate(['/unit-view', this.pu], { replaceUrl: true });
       return;
     }
-    // Last step: IReV, which waits for INEC; the app keeps looking every 5 minutes
+    // Next: the sheet reading (seconds), then IReV, which waits for INEC; the app keeps looking every 5 minutes
+    this.resultStatus.start();
+    void this.resultStatus.load();
     this.step.set(4);
     this.irev.watch(() => true);
     void this.irev.load();

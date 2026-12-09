@@ -8,6 +8,7 @@ import { I18n } from '../core/i18n';
 import { Ui } from '../core/ui';
 import { OUTCOMES, SUGGEST_VISIT_AFTER, TASK_TYPES, TYPE_ORDER, Tasks, taskSteps, type FieldTask, type Outcome, type TaskType } from '../core/tasks';
 import { currentFix } from '../core/geo';
+import { Ticks } from '../core/ticks';
 import { TASK_KIND } from './tasks';
 import { CASE_STATUS, SEVERITY, type CaseDetail } from './issue';
 
@@ -28,7 +29,7 @@ const TRIES = [{ r: 'answered', label: 'Answered', icon: 'checkmark-circle' }, {
  */
 @Component({
   selector: 'page-task',
-  imports: [FormsModule, IonBackButton, IonButtons, IonContent, IonFooter, IonHeader, IonIcon, IonTitle, IonToolbar],
+  imports: [FormsModule, Ticks, IonBackButton, IonButtons, IonContent, IonFooter, IonHeader, IonIcon, IonTitle, IonToolbar],
   template: `
   <ion-header><ion-toolbar><ion-buttons slot="start"><ion-back-button defaultHref="/tabs/tasks" /></ion-buttons>
     <ion-title>{{ k() ? t(!mine(k()!) && isGiver(k()!) ? 'Task you gave' : kind(k()!).label) : t('Task') }}</ion-title></ion-toolbar></ion-header>
@@ -36,7 +37,10 @@ const TRIES = [{ r: 'answered', label: 'Answered', icon: 'checkmark-circle' }, {
     @if (k(); as k) {
       <div class="card head">
         <div class="top"><span class="pri" [class]="k.priority">{{ t(k.priority === 'urgent' ? 'Urgent' : k.priority === 'high' ? 'High' : 'Normal') }}</span>
-          <small>{{ t('Sent') }} {{ time(k.created_at) }}@if (k.created_by_name) { {{ t('by') }} {{ k.created_by_name }} } @else { · {{ t('by Rumfa') }} }</small></div>
+          <small>{{ t('Sent') }} {{ time(k.created_at) }}@if (k.created_by_name) { {{ t('by') }} {{ k.created_by_name }} } @else { · {{ t('by Rumfa') }} }</small>
+          <!-- whoever gave it: ✓ sent, blue ✓✓ once they have opened it (tap for when) -->
+          @if (!mine(k)) { <button class="seen" (click)="seenTime.set(!seenTime())"><app-ticks [state]="k.seen_at ? 'read' : 'sent'" [seen]="true" />
+            @if (seenTime()) { <small>{{ k.seen_at ? t('Seen') + ' ' + time(k.seen_at) : t('Not seen yet') }}</small> }</button> }</div>
         <h2>{{ k.title }}</h2>
         @if (k.body) { <p>{{ k.body }}</p> }
         <div class="type"><span class="tchip"><ion-icon [name]="type(k).icon" />{{ t(type(k).label) }}</span>
@@ -68,14 +72,28 @@ const TRIES = [{ r: 'answered', label: 'Answered', icon: 'checkmark-circle' }, {
         </button>
       }
 
-      @if (k.pu_code || k.geo) {
-        <!-- Directions to where the issue was reported from (the reporter's phone location), else to the unit -->
+      @if (target(k)) {
+        <!-- Directions only to a place we know: where the issue was reported from, else the unit's pinned location -->
         <a class="card place" [href]="mapLink(k)" target="_blank">
           <span class="ico teal"><ion-icon name="walk" /></span>
           <span class="grow"><b>@if (k.pu_code) { PU {{ k.pu_code.slice(-3) }} {{ k.pu_name ?? '' }} } @else { {{ t('Where it was reported') }} }</b>
-            <small>{{ distance(k) }}@if (k.geo) { · {{ t('pinned where it was reported') }} }</small></span>
+            <small>{{ distance(k) }} · {{ t(sure(k)) }}</small>
+            @if (k.pu_landmark) { <small class="lm"><ion-icon name="flag" /> {{ k.pu_landmark }}</small> }</span>
           <ion-icon name="navigate" class="go" />
         </a>
+      } @else if (k.pu_code) {
+        <!-- Nobody has pinned the unit: no directions that could send them to the wrong school -->
+        <div class="card place unknown">
+          <span class="ico orange"><ion-icon name="help-circle" /></span>
+          <span class="grow"><b>PU {{ k.pu_code.slice(-3) }} {{ k.pu_name ?? '' }}</b>
+            @if (k.pu_landmark) { <small class="lm"><ion-icon name="flag" /> {{ k.pu_landmark }}</small> }
+            @else { <small>{{ t('Exact location not known yet') }}</small> }
+            <span class="ways">
+              @if (k.pu_agent; as pa) { @if (pa.id !== api.me()?.id) {
+                <button class="callfor" (click)="call(pa)"><ion-icon name="call" />{{ t('Call') }} {{ pa.full_name.split(' ')[0] }} {{ t('for directions') }}</button> } }
+              <a class="search" [href]="mapLink(k)" target="_blank">{{ t('Search on the map (may be wrong)') }}</a>
+            </span></span>
+        </div>
       }
       @if (k.about; as a) {
         <div class="card who">
@@ -156,10 +174,16 @@ const TRIES = [{ r: 'answered', label: 'Answered', icon: 'checkmark-circle' }, {
   styles: `
     .head h2 { margin: 6px 0 4px; font-size: 21px; } .head p { margin: 4px 0 0; color: var(--r-ink-2); }
     .top { display: flex; align-items: center; gap: 8px; } .top small { color: var(--r-muted); }
+    .seen { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; border: 0; background: none; padding: 2px 0; font: inherit; }
+    .top { flex-wrap: wrap; } .seen small { white-space: nowrap; }
     .pri { font-size: 11px; font-weight: 800; padding: 2px 8px; border-radius: 999px; background: #eef1f4; color: var(--r-ink-2); }
     .pri.urgent { background: #fdecea; color: var(--r-urgent); } .pri.high { background: #fde7d6; color: var(--r-high); }
     .cleared { display: flex; gap: 6px; align-items: center; color: #16a34a !important; font-weight: 700; }
     .place, .who { display: flex; align-items: center; gap: 12px; text-decoration: none; color: var(--r-ink); }
+    .place.unknown { align-items: flex-start; } .lm { color: var(--r-ink-2) !important; } .lm ion-icon { vertical-align: -2px; color: var(--r-accent); }
+    .ways { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-top: 10px; }
+    .callfor { display: inline-flex; align-items: center; gap: 6px; border: 0; border-radius: 12px; padding: 9px 12px; background: #16a34a; color: #fff; font: inherit; font-weight: 700; font-size: 14px; }
+    .search { font-size: 13px; color: var(--r-muted); text-decoration: underline; }
     .grow { flex: 1; min-width: 0; } .grow b { display: block; } .grow small { display: block; color: var(--r-muted); font-size: 13px; }
     .go { font-size: 22px; color: var(--r-accent); }
     .round { width: 40px; height: 40px; border-radius: 50%; border: 0; background: var(--r-accent-soft); color: var(--r-accent); display: grid; place-items: center; font-size: 20px; }
@@ -216,7 +240,7 @@ const TRIES = [{ r: 'answered', label: 'Answered', icon: 'checkmark-circle' }, {
 })
 export default class TaskPage {
   id = input.required<string>();
-  private api = inject(Api);
+  api = inject(Api);
   private tasks = inject(Tasks);
   private calls = inject(Calls);
   private router = inject(Router);
@@ -265,6 +289,8 @@ export default class TaskPage {
   readonly outcomeList = Object.entries(OUTCOMES) as [Outcome, string][];
   readonly triesList = TRIES;
   changing = signal(false);
+  /** the ticks tapped: when they saw it */
+  seenTime = signal(false);
   finishing = signal(false);
   outcome = signal<Outcome | null>(null);
   report = '';
@@ -272,7 +298,8 @@ export default class TaskPage {
   mine(k: FieldTask) { return k.assignee_id === this.api.me()?.id; }
   isGiver(k: FieldTask) { return !!k.created_by && k.created_by === this.api.me()?.id; }
   open(k: FieldTask) { return k.status !== 'done' && k.status !== 'cleared'; }
-  canChange(k: FieldTask) { return this.open(k) && (this.mine(k) || this.isGiver(k)); }
+  /** Only whoever gave the task changes what it is; the person doing it updates its progress */
+  canChange(k: FieldTask) { return this.open(k) && this.isGiver(k); }
   /** Calls not answered several times, none answered: going there may be better (a suggestion only) */
   suggestVisit(k: FieldTask) { return k.task_type === 'phone_call' && k.missed >= SUGGEST_VISIT_AFTER && k.tries === k.missed; }
   steps(k: FieldTask) { return taskSteps(k); }
@@ -346,7 +373,12 @@ export default class TaskPage {
   /** Where to go: the exact place the issue was reported from, else the unit's known location */
   target(k: FieldTask): { lat: number; lng: number } | null {
     if (k.geo) return { lat: k.geo.lat, lng: k.geo.lng };
-    return k.pu_lat != null && k.pu_lng != null ? { lat: k.pu_lat, lng: k.pu_lng } : null;
+    return k.pu_lat != null && k.pu_lng != null && k.pu_loc !== 'none' ? { lat: k.pu_lat, lng: k.pu_lng } : null;
+  }
+  /** How far to trust the directions */
+  sure(k: FieldTask) {
+    if (k.geo) return 'pinned where it was reported';
+    return ({ confirmed: 'confirmed location', agent: "pinned by the unit's agent", official: "INEC's location, may not be exact" } as Record<string, string>)[k.pu_loc ?? 'official'] ?? '';
   }
   distance(k: FieldTask) {
     const h = this.here(), p = this.target(k);

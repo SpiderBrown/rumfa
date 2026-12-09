@@ -19,7 +19,9 @@ export interface ChannelLabel {
 }
 export interface ChannelSummary {
   label: ChannelLabel;
-  last: { body: string | null; kind: string; sender: string | null; mine: boolean; at: string; call?: { dir: 'out' | 'in'; missed: boolean } } | null;
+  last: { body: string | null; kind: string; sender: string | null; mine: boolean; at: string; call?: { dir: 'out' | 'in'; missed: boolean };
+    /** my own last message: ✓ sent, ✓✓ reached their app, blue ✓✓ read (a direct chat; a group stays at sent) */
+    tick?: 'sent' | 'delivered' | 'read' } | null;
   unread: number;
 }
 
@@ -36,6 +38,7 @@ export async function describeChannels(db: Db, me: string, ids: string[]): Promi
             other.full_name as person, other.role as person_role,
             ic.label as category, k.category as case_category, k.status as case_status, k.severity as case_severity, ic.queue_kind as case_desk, k.pu_code as case_pu, pu.name as unit,
             lm.body, lm.kind as last_kind, lm.sender_id, sv.full_name as sender, lm.created_at as last_at,
+            greatest(orr.last_delivered_at, orr.last_read_at) as other_delivered, orr.last_read_at as other_read,
             lc.started_at as call_at, lc.status as call_status, lc.duration_s as call_s, lc.caller_id as call_by,
             (select count(*)::int from (select 1 from public.messages m
                where m.channel_id = c.id and m.created_at > coalesce(r.last_read_at, '-infinity') and m.sender_id is distinct from $2
@@ -51,6 +54,7 @@ export async function describeChannels(db: Db, me: string, ids: string[]): Promi
        left join public.incident_categories ic on ic.code = k.category
        left join public.polling_units pu on pu.code = k.pu_code
        left join public.channel_reads r on r.channel_id = c.id and r.volunteer_id = $2
+       left join public.channel_reads orr on c.kind = 'direct' and orr.channel_id = c.id and orr.volunteer_id = other.id
        left join lateral (select m.body, m.kind, m.sender_id, m.created_at from public.messages m
                            where m.channel_id = c.id order by m.created_at desc limit 1) lm on true
        left join public.volunteers sv on sv.id = lm.sender_id
@@ -80,11 +84,20 @@ export async function describeChannels(db: Db, me: string, ids: string[]): Promi
         ? { body: callLine(r.call_by === me, r.call_status, r.call_s), kind: 'call', sender: null, mine: false, at: r.call_at,
             // which way and whether anyone answered (the room draws it as an icon; the app keeps the 📞 text)
             call: { dir: r.call_by === me ? 'out' : 'in', missed: !['completed', 'answered', 'initiated', 'ringing'].includes(r.call_status) } }
-        : r.last_at ? { body: r.body, kind: r.last_kind, sender: r.sender ?? null, mine: r.sender_id === me, at: r.last_at } : null,
+        : r.last_at ? { body: r.body, kind: r.last_kind, sender: r.sender ?? null, mine: r.sender_id === me, at: r.last_at,
+            ...(r.sender_id === me ? { tick: tickFor(r.last_at, r.other_read, r.other_delivered) } : {}) } : null,
       unread: r.unread,
     });
   }
   return out;
+}
+
+/** The same ticks the chat shows on my message: read, else reached their app, else sent */
+function tickFor(at: Date | string, read: Date | string | null, delivered: Date | string | null): 'sent' | 'delivered' | 'read' {
+  const t = new Date(at).getTime();
+  if (read && new Date(read).getTime() >= t) return 'read';
+  if (delivered && new Date(delivered).getTime() >= t) return 'delivered';
+  return 'sent';
 }
 
 /** A call as the last line of a chat: "📞 You called · 2 min", "📞 Missed call" */

@@ -15,7 +15,9 @@ export interface Channel {
   lead?: boolean;
   label?: ChannelLabel; last?: { body: string | null; kind: string; sender: string | null; mine: boolean; at: string;
     /** a direct chat's last line is a call: which way, and whether it was answered */
-    call?: { dir: 'out' | 'in'; missed: boolean } } | null; unread?: number;
+    call?: { dir: 'out' | 'in'; missed: boolean };
+    /** my own last message: ✓ sent, ✓✓ reached their app, blue ✓✓ read */
+    tick?: 'sent' | 'delivered' | 'read' } | null; unread?: number;
 }
 type T = (s: string) => string;
 
@@ -50,7 +52,8 @@ export function channelSubtitle(c: Channel, t: T): string {
 export function channelPreview(c: Channel, t: T): string {
   const m = c.last;
   if (!m) return t('No messages yet');
-  const who = m.mine ? t('You') : (m.sender ?? '').split(' ')[0];
+  // my last line in a direct chat: its ticks say it is mine, so no "You:"
+  const who = m.mine ? (c.kind === 'direct' && m.tick ? '' : t('You')) : (m.sender ?? '').split(' ')[0];
   // a call: its icon shows which way and whether answered; the words without the 📞
   if (m.kind === 'call') return (m.body ?? t('Call')).replace(/^📞\s*/u, '');
   const what = m.kind === 'photo' ? `📷 ${t('Photo')}` : m.kind === 'voice' ? `🎤 ${t('Voice note')}` : m.kind === 'video' ? `🎥 ${t('Video')}` : (m.body ?? '');

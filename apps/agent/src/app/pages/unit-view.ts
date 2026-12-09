@@ -1,6 +1,7 @@
 import { Component, effect, inject, input, signal } from '@angular/core';
 import { PercentPipe } from '@angular/common';
-import { Router } from '@angular/router';
+import { Router, RouterLink } from '@angular/router';
+import type { UnitLocation } from '../core/unit-location';
 import { IonBackButton, IonButtons, IonContent, IonHeader, IonIcon, IonRefresher, IonRefresherContent, IonTitle, IonToolbar } from '@ionic/angular';
 import { partyColour } from '@rumfa/shared';
 import { Api } from '../core/api';
@@ -12,6 +13,7 @@ import { SEVERITY } from './issue';
 interface UnitView {
   unit: { code: string; name: string; registered_voters: number | null; ward_name: string; lga_name: string };
   people: { id: string; full_name: string; phone: string; role: string; status: string; activated: boolean; checked_in_at: string | null }[];
+  location?: UnitLocation;
   election: string | null;
   liveCount: { counts: Record<string, number>; invalid: number; total: number; status: string; updated_at: string } | null;
   result: null | {
@@ -33,7 +35,7 @@ const COMPARE: Record<string, { text: string; tone: string }> = {
  */
 @Component({
   selector: 'page-unit-view',
-  imports: [PercentPipe, IonBackButton, IonButtons, IonContent, IonHeader, IonIcon, IonRefresher, IonRefresherContent, IonTitle, IonToolbar],
+  imports: [PercentPipe, RouterLink, IonBackButton, IonButtons, IonContent, IonHeader, IonIcon, IonRefresher, IonRefresherContent, IonTitle, IonToolbar],
   template: `
   <ion-header><ion-toolbar><ion-buttons slot="start"><ion-back-button defaultHref="/tabs/area" /></ion-buttons>
     <ion-title>{{ v()?.unit?.name ?? t('Polling unit') }}</ion-title></ion-toolbar></ion-header>
@@ -60,6 +62,27 @@ const COMPARE: Record<string, { text: string; tone: string }> = {
             <span class="grow"><b>{{ t('No agent') }}</b><small>{{ t('Add one now') }}</small></span><ion-icon name="chevron-forward" /></button>
         }
       </div>
+
+      <!-- Where it is: the agent's pin to confirm, or nothing yet (then directions can't be trusted) -->
+      @if (v.location; as l) {
+        <p class="section-title">{{ t('Where it is') }}</p>
+        <div class="card loc">
+          <button class="row-item plain" [routerLink]="['/pin-unit', v.unit.code]">
+            <span class="ico" [class]="'ico ' + (l.status === 'confirmed' ? 'teal' : l.status === 'none' ? 'orange' : 'blue')">
+              <ion-icon [name]="l.status === 'confirmed' ? 'checkmark-circle' : l.status === 'none' ? 'help-circle' : 'location'" /></span>
+            <span class="grow"><b>{{ t(locTitle[l.status]) }}</b>
+              <small>@if (l.landmark) { {{ l.landmark }} } @else { {{ t(l.status === 'none' ? 'Directions to this unit are not known' : 'No landmark yet') }} }</small>
+              @if (l.differs_m) { <small class="warn">{{ t("Your pin and the agent's are") }} {{ l.differs_m >= 1000 ? (l.differs_m / 1000).toFixed(1) + ' km' : l.differs_m + ' m' }} {{ t('apart') }}</small> }</span>
+            <ion-icon name="chevron-forward" />
+          </button>
+          @if (l.status === 'agent') {
+            <div class="locact">
+              <button class="confirm" (click)="confirmLoc(v.unit.code)" [disabled]="busy()"><ion-icon name="checkmark-circle" />{{ t('Confirm') }}</button>
+              <a class="seemap" [href]="'https://www.google.com/maps/search/?api=1&query=' + l.lat + ',' + l.lng" target="_blank">{{ t('See it on the map') }}</a>
+            </div>
+          }
+        </div>
+      }
 
       @if (v.election) {
         <!-- Live count: an estimate while counting, before the result is announced -->
@@ -122,6 +145,10 @@ const COMPARE: Record<string, { text: string; tone: string }> = {
     .plain { border: 0; background: none; padding: 0; text-align: left; font: inherit; color: var(--r-ink); }
     .ok { color: #16a34a; font-weight: 700; } .warn { color: var(--r-high); font-weight: 700; }
     .av.sm { width: 40px; height: 40px; font-size: 14px; }
+    .loc .row-item { width: 100%; } .loc .warn { color: #b45309 !important; }
+    .locact { display: flex; align-items: center; gap: 14px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--r-line); }
+    .confirm { display: inline-flex; align-items: center; gap: 6px; border: 0; border-radius: 12px; padding: 10px 14px; background: var(--r-accent); color: #fff; font: inherit; font-weight: 700; }
+    .seemap { color: var(--r-accent); font-weight: 700; font-size: 14px; text-decoration: none; }
     .round { width: 38px; height: 38px; border-radius: 50%; border: 0; background: var(--r-accent-soft); color: var(--r-accent); display: grid; place-items: center; font-size: 18px; flex: none; }
     .round.green { background: #16a34a; color: #fff; }
     .add, .plainrow { width: 100%; background: #fff; border-left: 0; border-right: 0; border-top: 0; font: inherit; text-align: left; color: var(--r-ink); }
@@ -162,6 +189,16 @@ export default class UnitViewPage {
   sheet = signal<string | null>(null);
   big = signal<string | null>(null);
   busy = signal(false);
+  readonly locTitle: Record<string, string> = { none: 'Not pinned yet', official: "From INEC's list", agent: 'Pinned by the agent: confirm it', confirmed: 'Location confirmed' };
+
+  async confirmLoc(code: string) {
+    this.busy.set(true);
+    try {
+      const l = await this.api.post<UnitLocation>(`/units/${code}/location/confirm`, {});
+      this.v.update((v) => (v ? { ...v, location: l } : v));
+      await this.ui.toast('Confirmed');
+    } catch (e) { await this.ui.error(e); } finally { this.busy.set(false); }
+  }
 
   constructor() { effect(() => void this.load(this.code())); }
   /** Back from entering a result or adding a person: show the latest */

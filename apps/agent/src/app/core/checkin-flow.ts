@@ -8,6 +8,7 @@ import { Checklist } from './checklist';
 import { I18n } from './i18n';
 import { Outbox } from './outbox';
 import { Ui } from './ui';
+import { PIN_ACCURACY_M, UnitLocations } from './unit-location';
 
 const PLACE: Record<string, string> = { ward: 'your ward', unit: 'your polling unit', lga: 'your LGA', state: 'your state' };
 const km = (m: number) => (m >= 1000 ? `${(m / 1000).toFixed(1)} km` : `${m} m`);
@@ -26,6 +27,7 @@ export class CheckinFlow {
   private checklist = inject(Checklist);
   private outbox = inject(Outbox);
   private ui = inject(Ui);
+  private units = inject(UnitLocations);
   private t = inject(I18n).t;
 
   /** Returns true when a check-in was recorded. */
@@ -40,7 +42,7 @@ export class CheckinFlow {
     const ok = this.ci.onlyOutside()
       ? await this.ui.confirm('Check in again?', 'Your last check-in was outside your area. Check in again now that you are there. The earlier one is kept.', 'Check in again', 'Cancel')
       : s.first
-        ? await this.ui.confirm('Check in again?', `${this.t('You checked in at')} ${time(s.arrival ?? s.first)}. ${this.t('Only check in again if you left and came back, or your unit moved to a new place.')}`, 'Check in again', 'Cancel')
+        ? await this.ui.confirm('Check in again?', `${this.t('You checked in at')} ${time(s.arrival ?? s.last ?? s.first)}. ${this.t('Only check in again if you left and came back, or your unit moved to a new place.')}`, 'Check in again', 'Cancel')
         : await this.ui.confirm('Check in now?', `${this.t('Only check in when you are at your polling unit')} (${this.api.me()!.area_code}). ${this.t('The situation room sees the time and your location.')}`, 'I am here', 'Cancel');
     if (!ok) return false;
     const at = new Date();
@@ -77,7 +79,25 @@ export class CheckinFlow {
     }
     await this.ui.toast(j.inside === false ? 'Checked in outside your area. Check in again when you get there.' : 'Checked in',
       j.inside === false ? 'medium' : 'success');
+    await this.offerPin(j.inside, pos);
     return true;
   }
 
+  /**
+   * Nobody has said where the unit is yet, and they just checked in from inside their area with a precise fix:
+   * ask once whether they are standing at it, and keep that spot (with what is near it) for directions.
+   */
+  private async offerPin(inside: boolean | null, pos: { lat?: number; lng?: number; accuracy?: number }) {
+    if (inside !== true || pos.lat == null || pos.lng == null || pos.accuracy == null || pos.accuracy > PIN_ACCURACY_M) return;
+    if (this.api.me()?.level !== 'pu' || this.units.known() || localStorage.getItem(this.askedKey())) return;
+    localStorage.setItem(this.askedKey(), '1');
+    const yes = await this.ui.confirm('Are you at your polling unit now?',
+      'We do not know exactly where your unit is yet. If you are standing at it, we keep this spot so coordinators can find it.', 'Yes, keep it', 'Not now');
+    if (!yes) return;
+    const landmark = await this.ui.prompt("What's near it?", 'Something people can find by asking. For example: Agalawa Primary School, beside the central mosque.',
+      { placeholder: 'Optional', ok: 'Save' });
+    await this.units.pin({ lat: pos.lat, lng: pos.lng, accuracy: Math.round(pos.accuracy), at: new Date().toISOString() }, landmark ?? '');
+    await this.ui.toast('Unit location saved. Your coordinator will confirm it.');
+  }
+  private askedKey() { const me = this.api.me(); return `rumfa.pinasked.${me?.tenant_id}.${me?.id}`; }
 }

@@ -14,7 +14,7 @@ import { photoMeta, type PhotoMeta } from './photo-meta';
  * also go by SMS: the app builds the coded message from the saved form, so the
  * agent never types it.
  */
-export type ItemKind = 'incident' | 'incident_details' | 'result' | 'callback' | 'checkin' | 'checklist' | 'quick' | 'message' | 'figures';
+export type ItemKind = 'incident' | 'incident_details' | 'result' | 'callback' | 'checkin' | 'checklist' | 'quick' | 'message' | 'figures' | 'pu_location';
 export interface OutItem {
   id: string;                 // client_id, makes server writes idempotent
   kind: ItemKind;
@@ -349,6 +349,9 @@ export class Outbox {
         return;
       case 'checkin':
         await this.api.post('/checkins', { pu: p['pu'], lat: p['lat'], lng: p['lng'], accuracy: p['accuracy'], at: p['at'] ?? new Date(i.createdAt).toISOString(), note: p['note'] ?? undefined, clientId });
+        return;
+      case 'pu_location':
+        await this.api.put(`/units/${p['pu']}/location`, { lat: p['lat'], lng: p['lng'], accuracy: p['accuracy'], landmark: p['landmark'] });
         return;
       case 'checklist':
         await this.api.put('/checklist', { pu: p['pu'], item: p['item'], answer: p['answer'], clientId });

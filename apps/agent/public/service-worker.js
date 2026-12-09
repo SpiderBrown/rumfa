@@ -1,4 +1,4 @@
-const CACHE_NAME = 'rumfa-agent-shell-v7';
+const CACHE_NAME = 'rumfa-agent-shell-v11';
 // A local copy (ng serve, a dev build): file names don't change with the code, so nothing is cached there
 const LOCAL = ['localhost', '127.0.0.1', '[::1]'].includes(self.location.hostname);
 const APP_SHELL = [

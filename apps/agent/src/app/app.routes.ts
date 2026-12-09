@@ -58,6 +58,8 @@ export const routes: Routes = [
   { path: 'coord/contact', canActivate: [ready], loadComponent: () => import('./pages/coord-contact').then((m) => m.default) },
   { path: 'person/:id', canActivate: [ready], loadComponent: () => import('./pages/person').then((m) => m.default) },
   { path: 'issue/:id', canActivate: [ready], loadComponent: () => import('./pages/issue').then((m) => m.default) },
+  { path: 'pin-unit', canActivate: [ready], loadComponent: () => import('./pages/pin-unit').then((m) => m.default) },
+  { path: 'pin-unit/:code', canActivate: [ready], loadComponent: () => import('./pages/pin-unit').then((m) => m.default) },
   { path: 'unit-view/:code', canActivate: [ready], loadComponent: () => import('./pages/unit-view').then((m) => m.default) },
   { path: 'task-new', canActivate: [ready], loadComponent: () => import('./pages/new-task').then((m) => m.default) },
   { path: 'task/:id', canActivate: [ready], loadComponent: () => import('./pages/task').then((m) => m.default) },

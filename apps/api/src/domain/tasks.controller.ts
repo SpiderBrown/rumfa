@@ -11,6 +11,7 @@ import type { AuthUser } from '../auth/auth.types';
 import { Db } from '../database/db.service';
 import { elections } from '../common/fn';
 import { metres } from '../shared';
+import { UNIT_LOC_COLS, unitLocationSql } from './unit-locations.controller';
 import { ROOM } from './roles';
 import { TASK_TYPES } from '../common/rules';
 import { touchChannel } from './chat-tools';
@@ -59,7 +60,11 @@ const COLS = `t.id, t.kind, t.task_type, t.title, t.body, t.priority, t.status, 
   t.on_way_at, t.arrived_at, t.done_at, t.cleared_at, t.cleared_reason, t.assignee_id, t.created_by, t.tries, t.missed, t.last_try_at,
   t.arrived_distance_m, t.outcome, t.group_task_id, t.progress,
   (select g.channel_id from public.group_tasks g where g.id = t.group_task_id) as group_channel_id,
-  pu.name as pu_name, pu.lat as pu_lat, pu.lng as pu_lng,
+  pu.name as pu_name, ${UNIT_LOC_COLS},
+  -- the unit's agent: who to call for directions when nobody has pinned it
+  (select json_build_object('id', v.id, 'full_name', v.full_name, 'phone', v.phone, 'role', v.role, 'area_code', v.area_code)
+     from public.volunteers v where t.pu_code is not null and v.tenant_id = t.tenant_id and v.area_code = t.pu_code and v.role = 'agent'
+      and v.status = 'active' order by v.full_name limit 1) as pu_agent,
   case when a.id is null then null else json_build_object('id', a.id, 'full_name', a.full_name, 'phone', a.phone, 'role', a.role, 'area_code', a.area_code) end as about,
   (select v.full_name from public.volunteers v where v.id = t.created_by) as created_by_name,
   (select json_build_object('id', v.id, 'full_name', v.full_name, 'phone', v.phone, 'role', v.role, 'area_code', v.area_code)
@@ -69,7 +74,7 @@ const COLS = `t.id, t.kind, t.task_type, t.title, t.body, t.priority, t.status, 
   (select json_build_object('lat', g.lat, 'lng', g.lng, 'accuracy_m', g.accuracy_m, 'at', g.captured_at)
      from public.incidents i join public.field_geotags g on g.tenant_id = i.tenant_id and g.client_id = i.client_id and g.kind = 'incident'
     where t.case_id is not null and i.case_id = t.case_id order by i.reported_at limit 1) as geo`;
-const FROM = `from public.field_tasks t left join public.volunteers a on a.id = t.about_id left join public.polling_units pu on pu.code = t.pu_code`;
+const FROM = `from public.field_tasks t left join public.volunteers a on a.id = t.about_id left join public.polling_units pu on pu.code = t.pu_code ${unitLocationSql('t.tenant_id', 't.pu_code')}`;
 
 @ApiTags('Tasks')
 @ApiBearerAuth()
@@ -209,11 +214,14 @@ export class TasksController {
   }
 
   @Post(':id/type') @HttpCode(200) @Roles('coordinator', 'agent', 'volunteer', ...ROOM)
-  @ApiOperation({ summary: 'Change the task type (e.g. a call that gets no answer becomes a visit)' })
+  @ApiOperation({ summary: 'Change the task type: whoever gave it, or the room. The person doing it may only turn a call that keeps going unanswered into a visit' })
   async type(@CurrentUser() u: AuthUser, @Param('id', ParseUUIDPipe) id: string, @Body() d: TypeDto) {
     const t = await this.find(u, id);
     if (t.status === 'done' || t.status === 'cleared') throw new BadRequestException('This task is finished');
     if (t.task_type === d.type) return this.one(u, id);
+    const giver = t.created_by === u.mid || ROOM.includes(u.role as never);
+    const unanswered = t.assignee_id === u.mid && t.task_type === 'phone_call' && d.type === 'go_there' && t.missed >= SUGGEST_VISIT_AFTER;
+    if (!giver && !unanswered) throw new ForbiddenException('Only whoever gave the task can change it');
     // Steps that the new type does not have go back to open (what was done stays in the notes)
     await this.db.system(
       `update public.field_tasks set task_type = $2,

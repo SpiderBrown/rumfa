@@ -776,16 +776,22 @@ describe('API endpoints and webhooks (e2e)', () => {
     const outside = (await http.get(api('/checkins/summary')).set(as(SUP)).expect(200)).body;
     expect(outside.people.find((p: any) => p.id === AGENT4)).toMatchObject({ outside: true, note: 'Unit moved to the school', against: 'ward' });
     expect(outside.people.find((p: any) => p.id === AGENT4).distance).toBeGreaterThan(1000_000);
+    // A second check-in, still outside: the first is kept, and the latest is what the room is shown
+    await new Promise((r) => setTimeout(r, 20));
+    await http.post(api('/checkins')).set(as(AGENT4)).send({ pu: a4.area_code, lat: 0, lng: 0.01, clientId: uuid() }).expect(204);
+    const again = (await http.get(api('/checkins/summary')).set(as(SUP)).expect(200)).body.people.find((p: any) => p.id === AGENT4);
+    expect(again).toMatchObject({ outside: true, arrival: null, count: 2 });
+    expect(Date.parse(again.last)).toBeGreaterThan(Date.parse(again.first));
     // Checking in again from inside the ward corrects it; both are kept
     await http.post(api('/checkins')).set(as(AGENT4)).send({ pu: a4.area_code, lat: 12.1, lng: 8.3, clientId: uuid() }).expect(204);
-    expect((await http.get(api('/checkins/mine')).set(as(AGENT4)).expect(200)).body).toMatchObject({ count: 2, lastInside: true });
+    expect((await http.get(api('/checkins/mine')).set(as(AGENT4)).expect(200)).body).toMatchObject({ count: 3, lastInside: true });
     const sum = (await http.get(api('/checkins/summary')).set(as(SUP)).expect(200)).body;
     expect(sum).toMatchObject({ area: '19', childLevel: 'lga', onTimeBy: '07:30', window: { open: true } });
     expect(sum.checkedIn).toBe(sum.onTime + sum.late);
     expect(sum.agents).toBe(sum.checkedIn + sum.notYet);
     const p3 = sum.people.find((p: any) => p.id === AGENT3);
     expect(p3).toMatchObject({ pu, count: 2, first: tapped });
-    expect(sum.people.find((p: any) => p.id === AGENT4)).toMatchObject({ count: 2, outside: false, unverified: false });
+    expect(sum.people.find((p: any) => p.id === AGENT4)).toMatchObject({ count: 3, outside: false, unverified: false });
     expect(p3).toMatchObject({ unverified: true }); // checked in without a location
     expect(sum.outside).toBe(0);
     const lga = sum.children.find((c: any) => c.code === '19-28');
@@ -962,17 +968,24 @@ describe('API endpoints and webhooks (e2e)', () => {
     await new Promise((r) => setTimeout(r, 20));
     const sent = (await http.post(api(`/channels/${channelId}/messages`)).set(as(ADMIN)).send({ body: 'Are you at the unit?', clientId: uuid() }).expect(201)).body;
     const ticks = async () => (await http.get(api(`/channels/${channelId}/receipts`)).set(as(ADMIN)).expect(200)).body;
+    // the chat list shows the same ticks on my last message
+    const listTick = async () => (await http.get(api('/channels')).set(as(ADMIN)).expect(200)).body.find((c: any) => c.id === channelId)?.last?.tick;
     let t = await ticks();
     expect(new Date(t.delivered_at) < new Date(sent.created_at)).toBe(true);    // ✓ only
+    expect(await listTick()).toBe('sent');
     await http.get(api('/channels')).set(as(AGENT4)).expect(200);               // their app loads its chats
     await new Promise((r) => setTimeout(r, 100));
     t = await ticks();
     expect(new Date(t.delivered_at) >= new Date(sent.created_at)).toBe(true);   // ✓✓
     expect(new Date(t.read_at) < new Date(sent.created_at)).toBe(true);         // not blue yet
+    expect(await listTick()).toBe('delivered');
     const opened = (await http.get(api(`/channels/${channelId}`)).set(as(AGENT4)).expect(200)).body;
     expect(Object.keys(opened.receipts).sort()).toEqual(['delivered_at', 'read_at']);   // they see the admin's side (direct chats have ticks)
     t = await ticks();
     expect(new Date(t.read_at) >= new Date(sent.created_at)).toBe(true);        // blue ✓✓
+    expect(await listTick()).toBe('read');
+    // their list has no ticks on my message (not theirs)
+    expect((await http.get(api('/channels')).set(as(AGENT4)).expect(200)).body.find((c: any) => c.id === channelId).last.tick).toBeUndefined();
     // the chat's open screen also gets them with the messages; group chats have none (direct chats only)
     expect((await http.get(api(`/channels/${channelId}`)).set(as(ADMIN)).expect(200)).body.receipts.read_at).toBe(t.read_at);
     await ds.query(`delete from public.outbox where template in ('new_message', 'new_message_sms')`);
@@ -1661,6 +1674,43 @@ describe('API endpoints and webhooks (e2e)', () => {
     await ds.query(`delete from public.field_tasks where id = $1`, [t.id]);
   });
 
+  it('unit locations: the agent pins it, a coordinator confirms or sets it; tasks get it for directions', async () => {
+    const pu = '19-28-02-003';
+    const [a4] = await ds.query(`select area_code from public.volunteers where id = $1`, [AGENT4]);
+    await ds.query(`delete from public.unit_locations where pu_code = $1`, [pu]);
+    const loc = async (who: string) => (await http.get(api(`/units/${pu}/location`)).set(as(who)).expect(200)).body;
+    expect((await loc(AGENT3)).status).toMatch(/^(none|official)$/);
+    // Only precise fixes, only their own unit
+    await http.put(api(`/units/${pu}/location`)).set(as(AGENT3)).send({ lat: 12.0751, lng: 8.4917, accuracy: 120 }).expect(400);
+    await http.put(api(`/units/${pu}/location`)).set(as(AGENT3)).send({ lat: 12.0751, lng: 8.4917 }).expect(400);
+    if (a4.area_code !== pu) await http.put(api(`/units/${pu}/location`)).set(as(AGENT4)).send({ lat: 12.0751, lng: 8.4917, accuracy: 10 }).expect(403);
+    let l = (await http.put(api(`/units/${pu}/location`)).set(as(AGENT3)).send({ lat: 12.0751, lng: 8.4917, accuracy: 12.4, landmark: '  Beside the central mosque ' }).expect(200)).body;
+    expect(l).toMatchObject({ status: 'agent', lat: 12.0751, lng: 8.4917, accuracy_m: 12, landmark: 'Beside the central mosque', set_role: 'agent', confirmed_at: null });
+    // The ward coordinator sees it on the unit, and confirms it; then the agent cannot move it
+    expect((await http.get(api(`/team/unit/${pu}`)).set(as(WARD)).expect(200)).body.location).toMatchObject({ status: 'agent', landmark: 'Beside the central mosque' });
+    await http.post(api(`/units/${pu}/location/confirm`)).set(as(AGENT3)).expect(403);
+    l = (await http.post(api(`/units/${pu}/location/confirm`)).set(as(WARD)).expect(200)).body;
+    expect(l).toMatchObject({ status: 'confirmed', lat: 12.0751 });
+    expect(l.confirmed_by).toBeTruthy();
+    await http.put(api(`/units/${pu}/location`)).set(as(AGENT3)).send({ lat: 12.08, lng: 8.5, accuracy: 10 }).expect(409);
+    await http.put(api(`/units/${pu}/location`)).set(as(AGENT3)).send({ landmark: 'Elsewhere' }).expect(409);
+    // A coordinator's own pin far from the agent's: kept, confirmed, and the gap shown
+    await ds.query(`update public.unit_locations set confirmed_at = null, confirmed_by = null where pu_code = $1`, [pu]);
+    l = (await http.put(api(`/units/${pu}/location`)).set(as(WARD)).send({ lat: 12.0851, lng: 8.4917, accuracy: 8 }).expect(200)).body;
+    expect(l).toMatchObject({ status: 'confirmed', set_role: 'coordinator', landmark: 'Beside the central mosque' });
+    expect(l.differs_m).toBeGreaterThan(1000);
+    // Outside their area: refused
+    await http.put(api('/units/20-01-01-001/location')).set(as(WARD)).send({ landmark: 'x' }).expect(403);
+    // A task about the unit: where it is, how sure, the landmark, and its agent to call
+    const t = (await http.post(api('/tasks')).set(as(WARD)).send({ to: AGENT3, type: 'go_there', title: 'Check the queue', pu }).expect(201)).body;
+    const k = (await http.get(api(`/tasks/${t.id}`)).set(as(WARD)).expect(200)).body;
+    expect(k).toMatchObject({ pu_loc: 'confirmed', pu_lat: 12.0851, pu_landmark: 'Beside the central mosque' });
+    expect(k.pu_agent).toMatchObject({ id: AGENT3 });
+    await ds.query(`delete from public.field_task_notes where task_id = $1`, [t.id]).catch(() => undefined);
+    await ds.query(`delete from public.field_tasks where id = $1`, [t.id]);
+    await ds.query(`delete from public.unit_locations where pu_code = $1`, [pu]);
+  });
+
   it('task types: each has its own steps; calls are counted; the type can change; arrival is checked against the place', async () => {
     // The type a task starts as: by why it exists, and for reports by category (which the client can change)
     const def = async (kind: string, cat: string | null) => (await ds.query(`select app.default_task_type($1, $2, $3) as t`, [T_A, kind, cat]))[0].t;
@@ -1677,13 +1727,16 @@ describe('API endpoints and webhooks (e2e)', () => {
     await http.post(api(`/cases/${rep.case_id}/tasks`)).set(as(SUP)).send({ to: WARD, text: 'x', type: 'fly_there' }).expect(400);
     const k = (await http.get(api('/tasks/mine')).set(as(WARD)).expect(200)).body.find((x: any) => x.case_id === rep.case_id && x.kind === 'room');
     expect(k).toMatchObject({ task_type: 'phone_call', status: 'open', tries: 0 });
+    // The person doing it cannot change what they were asked to do
+    await http.post(api(`/tasks/${k.id}/type`)).set(as(WARD)).send({ type: 'simple' }).expect(403);
+    await http.post(api(`/tasks/${k.id}/type`)).set(as(WARD)).send({ type: 'go_there' }).expect(403);
     // Three calls, not answered: counted (the app then suggests going there)
     for (const result of ['no_answer', 'busy', 'off']) await http.post(api(`/tasks/${k.id}/tries`)).set(as(WARD)).send({ result }).expect(200);
     let t = (await http.get(api(`/tasks/${k.id}`)).set(as(WARD)).expect(200)).body;
     expect(t).toMatchObject({ status: 'started', tries: 3, missed: 3 });
     expect(t.started_at).not.toBeNull();
     await http.post(api(`/tasks/${k.id}/tries`)).set(as(AGENT3)).send({ result: 'answered' }).expect(404);
-    // Becomes a visit: back to open, then arriving 0 m from the unit, then reported back with an outcome
+    // After unanswered calls they may turn it into a visit (only that): back to open, then arriving 0 m from the unit, then reported back with an outcome
     t = (await http.post(api(`/tasks/${k.id}/type`)).set(as(WARD)).send({ type: 'go_there' }).expect(200)).body;
     expect(t).toMatchObject({ task_type: 'go_there', status: 'open' });
     await ds.query(`update public.polling_units set lat = 12.01, lng = 8.38 where code = '19-28-02-003' and lat is null`);

@@ -13,6 +13,7 @@ import { rulesOf } from '../common/rules';
 import { ROOM } from './roles';
 import { AnnouncementsInbox } from './announcements-inbox';
 import { childLength, inScope, mapScope } from './map.controller';
+import { readUnitLocation } from './unit-locations.controller';
 
 export const NEEDS = ['callback', 'notin', 'silent', 'trouble', 'turnout'] as const;
 type Need = (typeof NEEDS)[number];
@@ -237,7 +238,8 @@ export class TeamController {
               (select min(c.at) from public.checkins c where c.volunteer_id = v.id and c.election_id is not distinct from $3) as checked_in_at
          from public.volunteers v where v.tenant_id = $1 and v.area_code = $2 and v.status in ('active', 'invited') order by v.role, v.full_name`,
       [u.tid, pu, live]);
-    if (!live) return { unit, people, election: null, liveCount: null, result: null, irev: null, issues: [] };
+    const location = await readUnitLocation(this.db, u.tid, pu);
+    if (!live) return { unit, people, location, election: null, liveCount: null, result: null, irev: null, issues: [] };
     const [liveCount] = await this.db.system(
       `select counts, invalid, total, status, updated_at, finished_at from public.live_counts where tenant_id = $1 and election_id = $2 and pu_code = $3`, [u.tid, live, pu]);
     const [result] = await this.db.system(
@@ -253,7 +255,7 @@ export class TeamController {
     const issues = await this.db.asUser(u, (q) => q(
       `select id, title, category, severity, status, report_count, created_at from public.cases
         where tenant_id = $1 and pu_code = $2 and status in ('queued', 'assigned', 'in_progress', 'escalated') order by created_at desc`, [u.tid, pu]));
-    return { unit, people, election: live, liveCount: liveCount ?? null, result: result ?? null, irev: irev ?? null, issues };
+    return { unit, people, location, election: live, liveCount: liveCount ?? null, result: result ?? null, irev: irev ?? null, issues };
   }
 
   /** "I looked at the figures and the photo, and they are right" (a coordinator above the unit) */

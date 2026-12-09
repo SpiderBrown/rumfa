@@ -1,4 +1,4 @@
-import { Injectable, effect, inject, signal } from '@angular/core';
+import { Injectable, computed, effect, inject, signal } from '@angular/core';
 import { Api } from './api';
 import { Outbox } from './outbox';
 
@@ -25,15 +25,28 @@ export function diffLines(r: MyResult): DiffLine[] {
     : { key: k, label: LABEL[k] ?? k, mine: (r[MINE[k]] as number) ?? null, sheet: (r.review?.sheet as any)?.[k] ?? null });
 }
 
+/** Where the check of my result stands: being read, needs me, fine, or nothing more to say */
+export type CheckState = 'reading' | 'action' | 'ok' | 'info';
+export function checkState(r: MyResult | null): CheckState | null {
+  if (!r) return null;
+  if (r.review?.review === 'needed') return 'action';
+  if (r.review?.review === 'resolved') return 'ok';
+  if (r.sheet_status === 'differs' || r.sheet_status === 'unreadable' || r.sheet_status === 'wrong_unit') return 'action';
+  if (r.sheet_status === 'reading' || !r.processed_at) return 'reading';
+  return r.sheet_status === 'matches' ? 'ok' : 'info';
+}
+
 /**
  * What happened to the agent's result after it was saved: the server checks it in the background (figures add up,
- * IReV sheet, a change since last time) and says so here and by a notification. Updated the moment it is done when
- * the app is open; otherwise checked again every 20 s until then.
+ * IReV sheet, a change since last time) and reads the sheet photo, and says so here and by a notification. Updated
+ * the moment it is done when the app is open (live event); without a live connection, asked again every 5 s while the
+ * photo is being read (the agent is waiting, sheet in hand) and every 20 s while the rest is checked.
  */
 @Injectable({ providedIn: 'root' })
 export class ResultStatus {
   private api = inject(Api);
   readonly latest = signal<MyResult | null>(null);
+  readonly check = computed(() => checkState(this.latest()));
   private started = false;
   private timer: ReturnType<typeof setInterval> | null = null;
 
@@ -43,7 +56,11 @@ export class ResultStatus {
     void this.load();
     this.api.onChange(() => void this.load(), ['result_processed']);
     // A live update says when it's done; this is the fallback while something is still being checked or read
-    this.timer = setInterval(() => { const r = this.latest(); if (r && (!r.processed_at || r.sheet_status === 'reading')) void this.load(); }, 20_000);
+    let ticks = 0;
+    this.timer = setInterval(() => {
+      const r = this.latest(); ticks++;
+      if (r?.sheet_status === 'reading' || (r && !r.processed_at && ticks % 4 === 0)) void this.load();
+    }, 5_000);
   }
   private outbox = inject(Outbox);
   /** A result just went: show "checking", then what the check found */

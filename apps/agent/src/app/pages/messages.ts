@@ -18,6 +18,7 @@ import { CALLBACK_REASONS } from '@rumfa/shared';
 import { AgoPipe } from '../core/clock';
 import { type Channel, channelPreview, channelSubtitle, channelTime, channelTitle, lastCall } from '../core/channel-label';
 import { CallGlyph } from '../core/call-glyph';
+import { Ticks } from '../core/ticks';
 import { ChatStore } from '../core/chat-store';
 
 const LEVEL_ORDER: Record<string, number> = { ward: 0, lga: 1, state: 2 };
@@ -30,7 +31,7 @@ const teamOrder = (c: Channel) => (c.lead ? -1 : LEVEL_ORDER[c.kind] ?? 9);
  */
 @Component({
   selector: 'page-messages',
-  imports: [NgTemplateOutlet, RouterLink, CallGlyph, AppBar, AgoPipe, IonBadge, IonContent, IonFab, IonIcon, IonItem, IonLabel, IonList, IonNote,
+  imports: [NgTemplateOutlet, RouterLink, CallGlyph, Ticks, AppBar, AgoPipe, IonBadge, IonContent, IonFab, IonIcon, IonItem, IonLabel, IonList, IonNote,
     IonRefresher, IonRefresherContent],
   template: `
   <app-bar [title]="t('Chats')" [sos]="api.atUnit()" />
@@ -116,7 +117,7 @@ const teamOrder = (c: Channel) => (c.lead ? -1 : LEVEL_ORDER[c.kind] ?? 9);
             @if (c.lead) { <span class="chip">{{ t('You lead') }}</span> }
           </h2>
           <p class="sub">{{ subtitle(c) }}</p>
-          <p class="prev" [class.miss]="callOf(c)?.missed">@if (callOf(c); as k) { <app-call-glyph [way]="k.way" [missed]="k.missed" [size]="15" /> }{{ preview(c) }}</p>
+          <p class="prev" [class.miss]="callOf(c)?.missed">@if (callOf(c); as k) { <app-call-glyph [way]="k.way" [missed]="k.missed" [size]="15" /> }@if (c.last?.mine && c.last?.tick; as tk) { <app-ticks [state]="tk" /> }{{ preview(c) }}</p>
         </ion-label>
         <div slot="end" class="end">
           <ion-note>@if (pinned) { <ion-icon name="pin" class="pin" [attr.aria-label]="t('Pinned')" /> }{{ when(c) }}</ion-note>
@@ -218,7 +219,8 @@ export default class MessagesPage implements OnDestroy, ViewWillEnter {
   cases = computed(() => this.all().filter((c) => c.kind === 'case').slice(0, 50));
   private unfollow: (() => void)[] = [];
   // a call opens a direct chat too (it shows here with the call as its last line)
-  private stopLive = this.api.onChange(() => this.soon(), ['messages', 'calls']);
+  // receipts: the other person got or read my message (my ticks turn); not my own app saying it got theirs
+  private stopLive = this.api.onChange((c) => { if (c.t !== 'receipts' || (c as any).volunteer_id !== this.api.me()?.id) this.soon(); }, ['messages', 'calls', 'receipts']);
   private stopCallback = this.api.onChange(() => void this.loadCallback(), ['callback_requests']);
   private pending: ReturnType<typeof setTimeout> | null = null;
 

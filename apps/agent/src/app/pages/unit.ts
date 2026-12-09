@@ -4,18 +4,20 @@ import { Router, RouterLink } from '@angular/router';
 import { IonButton, IonContent, IonFab, IonIcon } from '@ionic/angular';
 import { AppBar } from '../core/app-bar';
 import { type UnitFigures, UNIT_FIGURE_ITEMS, figureFlags, usedBallots } from '@rumfa/shared';
+import { UnitLocations } from '../core/unit-location';
 import { Api } from '../core/api';
 import { I18n } from '../core/i18n';
 import { Ui } from '../core/ui';
 import { Outbox } from '../core/outbox';
 import { Checkin } from '../core/checkin';
 import { CheckinFlow } from '../core/checkin-flow';
-import { Checklist, DAY_STAGES, type ChecklistItem, type DayStage } from '../core/checklist';
+import { Checklist, DAY_STAGES, PHASES, STAGES, stagesOf, type ChecklistItem, type DayStage, type Phase } from '../core/checklist';
 import { DayJourney } from '../core/day';
 import { IrevChecks } from '../core/irev-checks';
 import { TASK_TYPES, Tasks, type FieldTask } from '../core/tasks';
 import { LiveCount } from '../core/live-count';
-import { ResultStatus, diffLines, type MyResult } from '../core/result-status';
+import { ResultStatus } from '../core/result-status';
+import { ResultCheck } from '../core/result-check';
 import { type Stage, UnitFiguresService } from '../core/unit-figures';
 
 const ITEM = Object.fromEntries(UNIT_FIGURE_ITEMS.map((i) => [i.key, i]));
@@ -27,7 +29,7 @@ const ITEM = Object.fromEntries(UNIT_FIGURE_ITEMS.map((i) => [i.key, i]));
  */
 @Component({
   selector: 'page-unit',
-  imports: [FormsModule, RouterLink, AppBar, IonButton, IonContent, IonFab, IonIcon],
+  imports: [FormsModule, RouterLink, AppBar, IonButton, IonContent, IonFab, IonIcon, ResultCheck],
   template: `
   <app-bar [title]="t('Today')" [sub]="api.brand() + ' · ' + (api.me()?.area_code ?? '')" [sos]="api.atUnit()" />
   <ion-content [scrollEvents]="true" (ionScroll)="onScroll($event)">
@@ -35,26 +37,42 @@ const ITEM = Object.fromEntries(UNIT_FIGURE_ITEMS.map((i) => [i.key, i]));
       <div class="empty"><ion-icon name="today" /><b>{{ t('No polling unit assigned to you') }}</b>
         <p>{{ t('Your coordinator assigns polling units. Use Chats to reach them.') }}</p></div>
     } @else {
-    <!-- Where the day stands: the stage now, the next thing to do, and quick ways out -->
-    <div class="hero">
+    <!-- Before, election day, after: opens on the phase the agent is in; they can look at the others -->
+    <div class="phases" role="tablist">
+      @for (p of phases; track p.id) {
+        <button role="tab" [class.on]="phase() === p.id" [attr.aria-selected]="phase() === p.id" (click)="pickPhase(p.id)">
+          {{ t(p.title) }}@if (p.id === day.phase() && phase() !== p.id) { <i class="live" [attr.aria-label]="t('Now')"></i> }
+        </button>
+      }
+    </div>
+
+    <!-- Where the agent stands: the phase, the one next thing, and a button that does it -->
+    <div class="hero" [class.before]="phase() === 'before' && !mustAct()" [class.after]="phase() === 'after' && !mustAct()" [class.needs]="mustAct()">
       <div class="hero-top">
-        <span class="eyebrow">{{ current() ? t('Now') : t('All done') }}</span>
-        <span class="count">{{ doneStages() }} / {{ stages.length }} {{ t('stages') }}</span>
+        <span class="eyebrow">{{ eyebrow() }}</span>
+        @if (phase() === 'day') { <span class="count">{{ doneStages() }} / {{ stages.length }}</span> }
       </div>
-      <b class="stage-now">{{ currentTitle() }}</b>
-      <div class="segs">@for (s of stages; track s.id) { <i [class.done]="stageDone(s.id)" [class.now]="current() === s.id"></i> }</div>
-      @if (nextStep(); as n) { <p class="next"><ion-icon name="arrow-forward" /> {{ n }}</p> }
-      @if (turnout() !== null) {
+      <b class="stage-now">{{ heroTitle() }}</b>
+      @if (phase() === 'day') {
+        <div class="segs">@for (s of stages; track s.id) { <i [class.done]="stageDone(s.id)" [class.now]="current() === s.id"></i> }</div>
+      }
+      @if (phase() === 'day' && turnout() !== null && !mustAct()) {
         <div class="turn"><b>{{ pct(turnout()!) }}</b><span>{{ t('turnout so far') }} · {{ latest().accredited }} / {{ latest().registered }}</span></div>
+      }
+      @if (heroAction(); as a) {
+        <button class="cta" (click)="a.run()"><ion-icon [name]="a.icon" />{{ t(a.label) }}</button>
       }
       @if (figs.pendingCount()) { <div class="wait"><ion-icon name="cloud-offline" /> {{ figs.pendingCount() }} {{ t('saved on phone, will send when there is signal') }}</div> }
     </div>
 
-    <div class="quick">
-      <button (click)="report()"><span class="ico orange"><ion-icon name="warning" /></span>{{ t('Report') }}</button>
-      <button routerLink="/count" [disabled]="ci.required()"><span class="ico teal"><ion-icon name="speedometer" /></span>{{ t('Live count') }}</button>
-      <button routerLink="/result" [disabled]="ci.required()"><span class="ico blue"><ion-icon name="document-text" /></span>{{ t('Result') }}</button>
-      <button routerLink="/callback"><span class="ico grey"><ion-icon name="call" /></span>{{ t('Ask to be called') }}</button>
+    <!-- The check of the result just sent (sheet photo being read, then what it found), until it is settled -->
+    @if (api.isAgent() && phase() !== 'before') { <result-check class="pinned" [fade]="true" /> }
+
+    <!-- Quick ways out: only what can be used now. Live count and Result join once counting starts. -->
+    <div class="quick" [style.grid-template-columns]="'repeat(' + quick().length + ', 1fr)'">
+      @for (q of quick(); track q.label) {
+        <button (click)="q.run()"><span class="ico" [class]="'ico ' + q.tone"><ion-icon [name]="q.icon" /></span>{{ t(q.label) }}</button>
+      }
     </div>
 
     <!-- Tasks the situation room or my coordinator sent me -->
@@ -66,14 +84,25 @@ const ITEM = Object.fromEntries(UNIT_FIGURE_ITEMS.map((i) => [i.key, i]));
       </button>
     }
 
-    <p class="section-title">{{ t('Your day') }}</p>
-    @for (s of stages; track s.id; let i = $index) {
-      <section class="step" [class.done]="stageDone(s.id)" [class.now]="current() === s.id" [class.locked]="locked(s.id)">
-        <button class="head" (click)="toggle(s.id)">
-          <span class="dot">@if (stageDone(s.id)) { <ion-icon name="checkmark" /> } @else if (locked(s.id)) { <ion-icon name="lock-closed" /> } @else { {{ i + 1 }} }</span>
+    <!-- On election day, a sheet already on IReV is worth stopping for -->
+    @if (phase() === 'day' && irev.pending().length) {
+      <button class="card irevnow" routerLink="/irev-check">
+        <span class="ico orange"><ion-icon name="alert-circle" /></span>
+        <span class="rt"><small>{{ t('Your sheet is on IReV') }}</small><b>{{ t('Compare with IReV now') }}</b></span>
+        <ion-icon name="chevron-forward" />
+      </button>
+    }
+
+    <p class="section-title">{{ t(sectionTitle()) }}</p>
+    @for (s of phaseStages(); track s.id; let i = $index) {
+      <section class="step" [id]="'stage-' + s.id" [class.done]="stageDone(s.id)" [class.now]="isNow(s.id)" [class.locked]="locked(s.id)">
+        <button class="head" (click)="toggle(s.id)" [attr.aria-expanded]="isOpen(s.id)">
+          <span class="dot">@if (stageDone(s.id)) { <ion-icon name="checkmark" /> } @else if (locked(s.id)) { <ion-icon name="lock-closed" /> }
+            @else if (optional(s.id)) { <ion-icon name="create-outline" /> } @else { {{ i + 1 }} }</span>
           <span class="ht"><b>{{ t(s.title) }}</b><small>{{ summary(s.id) || t(s.when) }}</small></span>
-          @if (current() === s.id && !stageDone(s.id)) { <span class="tag">{{ t('Now') }}</span> }
+          @if (isNow(s.id)) { <span class="tag">{{ t('Now') }}</span> }
           @else if (left(s.id) && isBefore(s.id)) { <span class="tag left">{{ left(s.id) }} {{ t('left') }}</span> }
+          <ion-icon class="chev" [name]="isOpen(s.id) ? 'chevron-up' : 'chevron-down'" />
         </button>
 
         @if (isOpen(s.id)) {
@@ -85,7 +114,7 @@ const ITEM = Object.fromEntries(UNIT_FIGURE_ITEMS.map((i) => [i.key, i]));
                   @case ('checkin') {
                     <div class="task" [class.ok]="ci.checkedIn() && !ci.onlyOutside()">
                       @if (ci.checkedIn()) {
-                        <div class="q">{{ ci.onlyOutside() ? t('Checked in outside your area') : t('Checked in') }} · {{ time(ci.state().arrival ?? ci.state().first!) }}</div>
+                        <div class="q">{{ ci.onlyOutside() ? t('Checked in outside your area') : t('Checked in') }} · {{ time(ci.state().arrival ?? ci.state().last ?? ci.state().first!) }}</div>
                         @if (arrivedNote()) { <div class="sub">{{ t(arrivedNote()) }}</div> }
                         @if (ci.onlyOutside()) { <ion-button size="small" (click)="checkIn()">{{ t('Check in again from your area') }}</ion-button> }
                       } @else {
@@ -97,11 +126,15 @@ const ITEM = Object.fromEntries(UNIT_FIGURE_ITEMS.map((i) => [i.key, i]));
                   @case ('question') {
                     <div class="task" [class.ok]="cl.status(task.item) === 'done'" [class.bad]="cl.status(task.item) === 'problem'">
                       <div class="q">{{ t(task.item.text) }}</div>
+                      @if (task.item.code === 'unit_confirmed') { <div class="unitline"><ion-icon name="location" />{{ unitLine() }}</div> }
                       @if (task.item.hint) { <div class="sub">{{ t(task.item.hint) }}</div> }
                       @if (task.item.kind === 'yesno') {
+                        <!-- The answers say what happened (yes is always the good one), so nobody has to untangle a double negative -->
                         <div class="yn">
-                          <button class="yes" [class.on]="answer(task.item) === 'yes'" (click)="setAnswer(task.item, 'yes')">{{ t('Yes') }}</button>
-                          <button class="no" [class.on]="answer(task.item) === 'no'" (click)="setAnswer(task.item, 'no')">{{ t('No') }}</button>
+                          <button class="yes" [class.on]="answer(task.item) === 'yes'" (click)="setAnswer(task.item, 'yes')">
+                            @if (answer(task.item) === 'yes') { <ion-icon name="checkmark" /> }{{ t(task.item.yes ?? 'Yes') }}</button>
+                          <button class="no" [class.on]="answer(task.item) === 'no'" (click)="setAnswer(task.item, 'no')">
+                            @if (answer(task.item) === 'no') { <ion-icon name="alert-circle" /> }{{ t(task.item.no ?? 'No') }}</button>
                         </div>
                       } @else if (task.item.kind === 'time') {
                         @if (answer(task.item) && editing() !== task.item.code) {
@@ -159,70 +192,64 @@ const ITEM = Object.fromEntries(UNIT_FIGURE_ITEMS.map((i) => [i.key, i]));
                       <ion-button expand="block" routerLink="/count"><ion-icon slot="start" name="speedometer" />{{ t('Open live count') }}</ion-button>
                     </div>
                   }
+                  @case ('irev') {
+                    <!-- Waits for INEC, not the agent: Rumfa watches IReV and says when the sheet is there -->
+                    <div class="task irev" [class.ok]="irevState() === 'matches'" [class.ready]="irevState() === 'ready'" [class.bad]="irevState() === 'differs'">
+                      <div class="q"><ion-icon [name]="irevState() === 'matches' ? 'cloud-done' : irevState() === 'ready' ? 'alert-circle' : 'cloud-download-outline'" class="qi" />{{ t('Check IReV for your unit') }}</div>
+                      @switch (irevState()) {
+                        @case ('no_result') { <div class="sub">{{ t('Send your result first. Then Rumfa watches IReV for your unit and tells you when the sheet is there.') }}</div> }
+                        @case ('waiting') {
+                          <div class="sub">{{ t('Waiting for INEC to upload your sheet. Rumfa looks every 5 minutes and sends you a notification.') }}
+                            @if (irev.lastLook(); as at) { · {{ t('Last looked') }} {{ clock(at) }} }</div>
+                          <ion-button expand="block" fill="outline" (click)="lookNow()" [disabled]="looking()">{{ t('Look now') }}</ion-button>
+                        }
+                        @case ('ready') {
+                          <div class="sub">{{ t('Your sheet is on IReV. Compare it with the one you signed: if anything is different, the room opens a case with both sheets as evidence.') }}</div>
+                          <ion-button expand="block" color="warning" routerLink="/irev-check"><ion-icon slot="start" name="alert-circle" />{{ t('Compare with IReV now') }}</ion-button>
+                        }
+                        @case ('matches') { <div class="sub">{{ t('IReV matches your sheet. Your day is done, thank you.') }}</div>
+                          <ion-button expand="block" fill="clear" routerLink="/irev-check">{{ t('See the IReV sheet') }}</ion-button> }
+                        @case ('differs') { <div class="sub">{{ t('You reported that IReV is different. The room has it, with both sheets.') }}</div>
+                          <ion-button expand="block" fill="clear" routerLink="/irev-check">{{ t('See your IReV check') }}</ion-button> }
+                      }
+                    </div>
+                  }
+                  @case ('pin') {
+                    <!-- Where the unit really is: coordinators find it on election day (INEC's list rarely says) -->
+                    <div class="task" [class.ok]="loc.known()">
+                      @switch (loc.mine().status) {
+                        @case ('none') {
+                          <div class="q"><ion-icon name="location-outline" class="qi" />{{ t('Pin where your unit is') }}</div>
+                          <div class="sub">{{ t('When you are there, tap the button and say what is near it. Coordinators use it to find your unit on election day.') }}</div>
+                          <ion-button expand="block" fill="outline" routerLink="/pin-unit"><ion-icon slot="start" name="locate" />{{ t('I am at my unit: pin it') }}</ion-button>
+                        }
+                        @case ('official') {
+                          <div class="q"><ion-icon name="location" class="qi" />{{ t("Your unit is on INEC's map") }}</div>
+                          <div class="sub">{{ t('It may not be exact. When you are there, pin it and say what is near it.') }}</div>
+                          <ion-button expand="block" fill="clear" routerLink="/pin-unit">{{ t('Pin it from there') }}</ion-button>
+                        }
+                        @default {
+                          <div class="q"><ion-icon [name]="loc.confirmed() ? 'checkmark-circle' : 'location'" class="qi" />{{ t(loc.confirmed() ? 'Unit location confirmed' : 'Unit location pinned') }}</div>
+                          <div class="sub">@if (loc.mine().landmark; as lm) { {{ lm }} · }{{ t(loc.confirmed() ? 'by your coordinator' : 'waiting for your coordinator to confirm') }}</div>
+                          <ion-button expand="block" fill="clear" routerLink="/pin-unit">{{ t(loc.confirmed() ? 'See it' : 'See or change it') }}</ion-button>
+                        }
+                      }
+                    </div>
+                  }
+                  @case ('report') {
+                    <div class="task plain">
+                      <div class="q">{{ t('Did you see anything you would testify to?') }}</div>
+                      <div class="sub">{{ t('Vote buying, violence, a sheet changed after signing. Say what, where and when; add photos or a voice note.') }}</div>
+                      <ion-button expand="block" fill="outline" (click)="report()"><ion-icon slot="start" name="create-outline" />{{ t('Report what you saw') }}</ion-button>
+                    </div>
+                  }
                   @case ('result') {
                     <div class="task" [class.ok]="resultSent()">
                       <div class="q">{{ t('The announced figures, the votes for each party and a photo of the signed sheet') }}</div>
                       <div class="sub">{{ resultSent() ? t('Result sent') : t('The figures you already sent are filled in for you.') }}</div>
-                      @if (resultStatus.latest(); as r) {
-                        <!-- What the server found when it checked the result (also sent as a notification) -->
-                        <div class="outcome" [class.review]="r.review_needed" [class.wait]="!r.processed_at">
-                          <ion-icon [name]="!r.processed_at ? 'time-outline' : r.review_needed ? 'alert-circle' : 'checkmark-circle'" />
-                          <span>{{ r.processed_at ? r.outcome : t('Saved. Checking it now…') }}</span>
-                        </div>
-                        <!-- The reading of the sheet photo, seconds after it is saved: tell the agent while they still hold the sheet -->
-                        @switch (r.sheet_status) {
-                          @case ('reading') { <div class="outcome wait"><ion-icon name="time-outline" /><span>{{ t('Reading your sheet photo…') }}</span></div> }
-                          @case ('matches') { <div class="outcome"><ion-icon name="checkmark-circle" /><span>{{ t('Sheet read: it matches the figures you sent.') }}</span></div> }
-                          @case ('differs') {
-                            @if (!r.review) {
-                              <div class="check">
-                                <b><ion-icon name="alert-circle" /> {{ t('The sheet photo seems to show different figures') }}</b>
-                                <span class="hint">{{ t('Look at the signed sheet. If you typed a figure wrong, correct it. If the photo is unclear, take it again.') }}</span>
-                                <div class="two">
-                                  <ion-button size="small" routerLink="/result">{{ t('Correct my figures') }}</ion-button>
-                                  <ion-button size="small" fill="outline" routerLink="/result" [queryParams]="{ photo: 1 }">{{ t('Take the photo again') }}</ion-button>
-                                </div>
-                              </div>
-                            }
-                          }
-                          @case ('unreadable') {
-                            <div class="check">
-                              <b><ion-icon name="camera" /> {{ t('Your sheet photo could not be read clearly') }}</b>
-                              <span class="hint">{{ t('Take it again: the whole sheet, flat, in good light, not blurred.') }}</span>
-                              <ion-button size="small" routerLink="/result" [queryParams]="{ photo: 1 }">{{ t('Take the photo again') }}</ion-button>
-                            </div>
-                          }
-                          @case ('wrong_unit') {
-                            <div class="check">
-                              <b><ion-icon name="alert-circle" /> {{ t('This photo shows another unit\'s sheet') }}</b>
-                              <span class="hint">{{ t('Take a photo of your own unit\'s signed sheet.') }}</span>
-                              <ion-button size="small" routerLink="/result" [queryParams]="{ photo: 1 }">{{ t('Take the photo again') }}</ion-button>
-                            </div>
-                          }
-                          @case ('not_read') { <div class="outcome wait"><ion-icon name="time-outline" /><span>{{ t('Your sheet photo is saved. The situation room will look at it.') }}</span></div> }
-                        }
-                        @if (r.review?.review === 'needed') {
-                          <!-- The reading of the EC8A photo differs from what was typed: the agent can settle it here -->
-                          <div class="check">
-                            <b><ion-icon name="alert-circle" /> {{ t('The photo of your sheet shows different figures') }}</b>
-                            <table>
-                              <tr><th></th><th>{{ t('You typed') }}</th><th>{{ t('Sheet shows') }}</th></tr>
-                              @for (d of lines(r); track d.key) { <tr><td>{{ t(d.label) }}</td><td>{{ d.mine ?? '–' }}</td><td>{{ d.sheet ?? '–' }}</td></tr> }
-                            </table>
-                            <span class="hint">{{ t('Look at the signed sheet. Which figures are right?') }}</span>
-                            <div class="two">
-                              <ion-button size="small" (click)="settle('agent')">{{ t('Mine are right') }}</ion-button>
-                              <ion-button size="small" fill="outline" (click)="settle('sheet')">{{ t('The sheet is right') }}</ion-button>
-                            </div>
-                            <div class="two">
-                              <ion-button size="small" fill="clear" routerLink="/result">{{ t('Neither: correct my figures') }}</ion-button>
-                              <ion-button size="small" fill="clear" routerLink="/result" [queryParams]="{ photo: 1 }">{{ t('Take the photo again') }}</ion-button>
-                            </div>
-                          </div>
-                        } @else if (r.review?.review === 'resolved') {
-                          <div class="outcome"><ion-icon name="checkmark-circle" /><span>{{ settledText(r) }}</span></div>
-                        }
-                      }
+                      <!-- The full check (reading the sheet photo, settling a difference) is pinned under the top panel until it is done -->
+                      @if (resultStatus.latest() && resultLine(); as l) { <div class="outcome" [class.review]="l.tone === 'act'" [class.wait]="l.tone === 'wait'">
+                        <ion-icon [name]="l.icon" /><span>{{ t(l.text) }}</span></div> }
                       <ion-button expand="block" [fill]="resultSent() ? 'outline' : 'solid'" routerLink="/result">
                         <ion-icon slot="start" name="document-text" />{{ resultSent() ? t('Correct the result') : t('Fill in the result sheet') }}</ion-button>
                     </div>
@@ -235,93 +262,81 @@ const ITEM = Object.fromEntries(UNIT_FIGURE_ITEMS.map((i) => [i.key, i]));
         }
       </section>
     }
-    <!-- The last part: IReV. It looks different because it does not depend on the agent: it waits for INEC to upload the sheet -->
-    @if (api.isAgent()) {
-      <section class="irevstep" [class.ready]="irev.pending().length" [class.done]="irevState() === 'matches'" [class.bad]="irevState() === 'differs'">
-        <div class="ih">
-          <span class="cloud"><ion-icon [name]="irevState() === 'matches' ? 'cloud-done' : irev.pending().length ? 'alert-circle' : 'cloud-download-outline'" /></span>
-          <div class="grow"><small>{{ t('Last step · waits for INEC') }}</small><b>{{ t('Check IReV') }}</b></div>
-          @if (irev.pending().length) { <span class="tag">{{ t('Ready') }}</span> }
-        </div>
-        @switch (irevState()) {
-          @case ('no_result') { <p>{{ t('Send your result first. Then Rumfa watches IReV for your unit and tells you when the sheet is there.') }}</p> }
-          @case ('waiting') {
-            <p>{{ t('Waiting for INEC to upload your sheet. Rumfa looks every 5 minutes and sends you a notification.') }}
-              @if (irev.lastLook(); as at) { <span class="sub">{{ t('Last looked') }} {{ clock(at) }}</span> }</p>
-            <ion-button expand="block" fill="outline" (click)="lookNow()" [disabled]="looking()">{{ t('Look now') }}</ion-button>
-          }
-          @case ('ready') {
-            <p>{{ t('Your sheet is on IReV. Compare it with the one you signed: if anything is different, the room opens a case with both sheets as evidence.') }}</p>
-            <ion-button expand="block" color="warning" routerLink="/irev-check"><ion-icon slot="start" name="alert-circle" />{{ t('Compare with IReV now') }}</ion-button>
-          }
-          @case ('matches') { <p><ion-icon name="checkmark-circle" class="okic" /> {{ t('IReV matches your sheet. Your day is done, thank you.') }}</p>
-            <ion-button expand="block" fill="clear" routerLink="/irev-check">{{ t('See the IReV sheet') }}</ion-button> }
-          @case ('differs') { <p>{{ t('You reported that IReV is different. The room has it, with both sheets.') }}</p>
-            <ion-button expand="block" fill="clear" routerLink="/irev-check">{{ t('See your IReV check') }}</ion-button> }
-        }
-      </section>
-    }
-    <p class="foot hint">{{ t('Copy each figure exactly as announced or written. If a figure does not add up, send it anyway: the situation room needs to know.') }}</p>
+    <p class="foot hint">@if (phase() === 'day') { {{ t('Copy each figure exactly as announced or written. If a figure does not add up, send it anyway: the situation room needs to know.') }} }</p>
     }
     <!-- Report a problem, from anywhere in the day (after check-in) -->
-    @if (api.atUnit()) {
+    <!-- Shown once the Report button at the top has scrolled away, so the screen never shows two -->
+    @if (api.atUnit() && phase() !== 'before' && compact()) {
       <ion-fab slot="fixed" vertical="bottom" horizontal="end">
-        <button class="report" [class.compact]="compact()" (click)="report()" [attr.aria-label]="t('Report a problem')">
-          <ion-icon name="warning" />@if (!compact()) { <span>{{ t('Report') }}</span> }
-        </button>
+        <button class="report" (click)="report()" [attr.aria-label]="t('Report a problem')"><ion-icon name="warning" /><span>{{ t('Report') }}</span></button>
       </ion-fab>
     }
   </ion-content>`,
   styles: `
-    .irevstep { margin: 14px 12px 0; padding: 14px; border-radius: 18px; border: 2px dashed #93c5fd; background: #f0f7ff; }
-    .irevstep.ready { border-style: solid; border-color: #f59e0b; background: #fffbeb; box-shadow: 0 0 0 4px rgba(245,158,11,.15); }
-    .irevstep.done { border-style: solid; border-color: #86efac; background: #f0fdf4; } .irevstep.bad { border-style: solid; border-color: #fca5a5; background: #fef2f2; }
-    .irevstep .ih { display: flex; align-items: center; gap: 12px; } .irevstep .grow { flex: 1; }
-    .irevstep .grow small { display: block; font-size: 12px; font-weight: 700; color: #1d4ed8; text-transform: uppercase; letter-spacing: .04em; }
-    .irevstep .grow b { font-size: 18px; }
-    .irevstep .cloud { width: 42px; height: 42px; border-radius: 12px; background: #dbeafe; color: #1d4ed8; display: grid; place-items: center; font-size: 24px; }
-    .irevstep.ready .cloud { background: #fde68a; color: #92400e; } .irevstep.done .cloud { background: #bbf7d0; color: #166534; }
-    .irevstep .tag { background: #f59e0b; color: #fff; font-size: 12px; font-weight: 800; padding: 3px 10px; border-radius: 999px; }
-    .irevstep p { margin: 10px 0 6px; color: var(--r-ink-2); } .irevstep .sub { display: block; font-size: 12px; color: var(--r-muted); margin-top: 4px; }
     .okic { color: #16a34a; vertical-align: -3px; }
+    /* Before / Election day / After */
+    .phases { display: flex; gap: 4px; margin: 12px 12px 0; padding: 4px; border-radius: 16px; background: #e6e9ee; }
+    .phases button { flex: 1; position: relative; min-height: 42px; border: 0; border-radius: 12px; background: transparent; font: inherit;
+      font-size: 15px; font-weight: 700; color: var(--r-muted); }
+    .phases button.on { background: #fff; color: var(--r-ink); box-shadow: 0 1px 3px rgba(20,23,31,.12); }
+    .phases .live { display: inline-block; width: 7px; height: 7px; margin-left: 5px; vertical-align: 2px; border-radius: 50%; background: var(--r-accent); }
+    /* Where the agent stands, and the one thing to do next */
     .hero { margin: 12px 12px 0; padding: 16px; border-radius: 20px; background: linear-gradient(135deg, #0f766e, #115e59); color: #fff; box-shadow: 0 6px 18px rgba(15,118,110,.25); }
+    .hero.before { background: linear-gradient(135deg, #1f4e8c, #183f72); box-shadow: 0 6px 18px rgba(31,78,140,.22); }
+    .hero.after { background: linear-gradient(135deg, #3d4652, #2b323b); box-shadow: 0 6px 18px rgba(20,23,31,.2); }
     .hero-top { display: flex; justify-content: space-between; align-items: center; font-size: 13px; }
-    .eyebrow { font-weight: 800; letter-spacing: .06em; text-transform: uppercase; opacity: .85; } .count { opacity: .85; }
-    .stage-now { display: block; font-size: 24px; font-weight: 800; margin: 4px 0 10px; }
+    .eyebrow { font-weight: 800; letter-spacing: .06em; text-transform: uppercase; opacity: .85; } .count { opacity: .85; font-weight: 700; }
+    .stage-now { display: block; font-size: 22px; line-height: 1.25; font-weight: 800; margin: 6px 0 12px; }
     .segs { display: flex; gap: 4px; } .segs i { flex: 1; height: 6px; border-radius: 3px; background: rgba(255,255,255,.25); }
     .segs i.done { background: #fff; } .segs i.now { background: #fbbf24; }
-    .next { display: flex; align-items: center; gap: 6px; margin: 12px 0 0; font-size: 15px; font-weight: 600; }
-    .turn { display: flex; align-items: baseline; gap: 8px; margin-top: 10px; padding-top: 10px; border-top: 1px solid rgba(255,255,255,.2); font-size: 14px; }
-    .turn b { font-size: 26px; }
-    .wait { display: flex; align-items: center; gap: 6px; margin-top: 8px; font-size: 13px; background: rgba(255,255,255,.15); padding: 6px 10px; border-radius: 10px; }
-    .roomtask { display: flex; align-items: center; gap: 12px; width: calc(100% - 24px); margin: 0 12px 10px; text-align: left; font: inherit; color: var(--r-ink); border-color: #c7d7ee; background: #f3f7fd; }
+    .turn { display: flex; align-items: baseline; gap: 8px; margin-top: 12px; font-size: 14px; } .turn b { font-size: 26px; }
+    .cta { display: flex; align-items: center; justify-content: center; gap: 8px; width: 100%; min-height: 52px; margin-top: 14px; border: 0; border-radius: 14px;
+      background: #fff; color: #0f5c55; font: inherit; font-size: 17px; font-weight: 800; }
+    .hero.needs { background: linear-gradient(135deg, #c2410c, #9a3412); box-shadow: 0 6px 18px rgba(194,65,12,.25); }
+    .hero.before .cta { color: #183f72; } .hero.after .cta { color: #2b323b; } .hero.needs .cta { color: #9a3412; }
+    result-check.pinned { display: block; margin: 12px 12px 0; }
+    .cta ion-icon { font-size: 22px; } .cta:active { transform: scale(.98); }
+    .wait { display: flex; align-items: center; gap: 6px; margin-top: 10px; font-size: 13px; background: rgba(255,255,255,.15); padding: 6px 10px; border-radius: 10px; }
+    .roomtask, .irevnow { display: flex; align-items: center; gap: 12px; width: calc(100% - 24px); margin: 0 12px 10px; text-align: left; font: inherit; color: var(--r-ink); }
+    .roomtask { border-color: #c7d7ee; background: #f3f7fd; } .irevnow { border-color: #fcd34d; background: #fffbeb; }
     .rt { flex: 1; min-width: 0; } .rt small { display: block; color: var(--r-blue); font-weight: 700; font-size: 12px; } .rt b { display: block; }
+    .irevnow .rt small { color: #92400e; }
     .new { color: var(--r-urgent); }
-    .quick { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 12px; }
+    .quick { display: grid; gap: 8px; margin: 12px; }
     .quick button { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 10px 2px; border: 1px solid var(--r-line); border-radius: 16px;
-      background: #fff; font: inherit; font-size: 12px; font-weight: 700; color: var(--r-ink); text-align: center; line-height: 1.2; }
-    .quick button:disabled { opacity: .45; }
-    .section-title { margin: 18px 16px 4px; }
-    .step { margin: 8px 12px; border-radius: 18px; background: #fff; border: 1px solid var(--r-line); }
-    .step.done { background: #f8fafb; }
+      background: #fff; font: inherit; font-size: 12.5px; font-weight: 700; color: var(--r-ink); text-align: center; line-height: 1.2; }
+    .quick button:active { background: #f8fafb; }
+    .section-title { margin: 20px 16px 6px; }
+    /* Each stage is a card; each question in it a smaller card of its own */
+    .step { margin: 0 12px 10px; border-radius: 18px; background: #fff; border: 1px solid var(--r-line); overflow: hidden; }
     .step.now { border: 2px solid var(--r-accent); box-shadow: 0 4px 14px rgba(15,118,110,.12); }
     .step.locked { opacity: .6; }
-    .head { width: 100%; display: flex; align-items: center; gap: 12px; padding: 12px; background: none; border: 0; text-align: left; font: inherit; color: inherit; }
-    .dot { width: 34px; height: 34px; border-radius: 50%; display: grid; place-items: center; flex: none; font-weight: 700; background: #e2e8f0; color: #475569; }
+    .head { width: 100%; display: flex; align-items: center; gap: 12px; padding: 14px; background: none; border: 0; text-align: left; font: inherit; color: inherit; }
+    .dot { width: 36px; height: 36px; border-radius: 50%; display: grid; place-items: center; flex: none; font-weight: 800; background: #eef1f4; color: var(--r-ink-2); }
+    .dot ion-icon { font-size: 18px; }
     .step.done .dot { background: #16a34a; color: #fff; } .step.now .dot { background: var(--r-accent); color: #fff; }
-    .ht { flex: 1; display: flex; flex-direction: column; } .ht b { font-size: 17px; font-weight: 700; } .ht small { color: var(--ion-color-medium); font-size: 13px; margin-top: 2px; }
-    .tag { font-size: 12px; font-weight: 700; color: #fff; background: var(--r-accent); padding: 2px 8px; border-radius: 10px; white-space: nowrap; }
-    .tag.left { background: #f59e0b; color: #111; }
-    .body { padding: 0 12px 12px; }
-    .task { border-left: 4px solid #cbd5e1; padding: 8px 0 10px 12px; margin: 6px 0; }
-    .task.ok { border-left-color: #16a34a; } .task.bad { border-left-color: #d97706; } .task.plain { border-left-color: transparent; padding-left: 0; }
-    .q { font-size: 16px; font-weight: 500; line-height: 1.3; } .sub { font-size: 13px; color: var(--ion-color-medium); margin-top: 3px; }
-    .yn { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 8px; }
-    .yn button { min-height: 50px; border-radius: 14px; border: 2px solid #cbd5e1; background: #fff; font: inherit; font-size: 17px; font-weight: 600; color: var(--ion-text-color); }
+    .ht { flex: 1; min-width: 0; display: flex; flex-direction: column; } .ht b { font-size: 17px; font-weight: 800; }
+    .ht small { color: var(--r-muted); font-size: 13px; margin-top: 2px; }
+    .step.done .ht small { color: #15803d; }
+    .chev { color: #98a2b0; font-size: 18px; flex: none; }
+    .tag { font-size: 12px; font-weight: 800; color: #fff; background: var(--r-accent); padding: 3px 9px; border-radius: 999px; white-space: nowrap; }
+    .tag.left { background: #fde7d6; color: var(--r-high); }
+    .body { padding: 0 12px 12px; border-top: 1px solid var(--r-line-soft); }
+    .task { margin: 10px 0 0; padding: 12px; border-radius: 14px; background: #f8fafb; border: 1px solid var(--r-line-soft); }
+    .task.ok { background: #f3faf5; border-color: #d3ecdb; } .task.bad { background: #fff7ed; border-color: #fed7aa; }
+    .task.irev.ready { background: #fffbeb; border-color: #fcd34d; } .task.plain { background: #fff; }
+    .q { font-size: 16px; font-weight: 700; line-height: 1.3; color: var(--r-ink); } .qi { font-size: 20px; vertical-align: -4px; margin-right: 6px; color: var(--r-blue); }
+    .sub { font-size: 13px; color: var(--r-muted); margin-top: 4px; line-height: 1.4; }
+    .unitline { display: flex; align-items: center; gap: 6px; margin-top: 6px; font-weight: 700; color: var(--r-ink-2); } .unitline ion-icon { color: var(--r-accent); }
+    .yn { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
+    .yn button { display: flex; align-items: center; justify-content: center; gap: 6px; min-height: 52px; padding: 6px 8px; border-radius: 14px;
+      border: 1.5px solid #d5dae1; background: #fff; font: inherit; font-size: 15px; font-weight: 700; line-height: 1.2; color: var(--r-ink); }
+    .yn button ion-icon { font-size: 18px; flex: none; }
     .yn .yes.on { background: #16a34a; border-color: #16a34a; color: #fff; } .yn .no.on { background: #d97706; border-color: #d97706; color: #fff; }
+    .task ion-button { margin-top: 10px; }
     .timeset { display: flex; gap: 10px; margin-top: 8px; }
     .timeset .now { flex: 1; min-height: 50px; border-radius: 14px; border: 0; background: var(--r-accent); color: #fff; font: inherit; font-weight: 600; font-size: 16px; }
-    .timeset input { width: 130px; font-size: 18px; padding: 8px; border: 2px solid #cbd5e1; border-radius: 12px; background: #fff; }
+    .timeset input { width: 130px; font-size: 18px; padding: 8px; border: 1.5px solid #d5dae1; border-radius: 12px; background: #fff; }
     .timev { display: flex; align-items: baseline; gap: 12px; margin-top: 6px; } .timev b { font-size: 20px; }
     .link { background: none; border: 0; color: var(--ion-color-primary); font: inherit; font-weight: 600; padding: 0; }
     .field { display: block; margin: 10px 0; } .lbl { display: block; font-size: 14px; margin-bottom: 4px; }
@@ -360,32 +375,28 @@ export default class UnitPage {
   private router = inject(Router);
   t = inject(I18n).t;
   stages = DAY_STAGES;
+  phases = PHASES;
   latest = this.figs.latest;
   draft: Record<string, number | null> = {};
   editing = signal<string | null>(null);
   private rev = signal(0);
   /** null: follow the current stage; 'none': all closed; otherwise the stage the agent opened */
   private opened = signal<DayStage | 'none' | null>(null);
+  /** null: follow the phase the agent is in; otherwise the one they tapped to look at */
+  private picked = signal<Phase | null>(null);
 
   tasks = inject(Tasks);
   taskIcon(k: FieldTask) { return (TASK_TYPES[k.task_type] ?? TASK_TYPES.go_there).icon; }
   openTask(id: string) { void this.router.navigate(['/task', id]); }
   resultStatus = inject(ResultStatus);
-  lines = diffLines;
-  /** The agent settles a check: their figures, or the sheet reading's, become our final result */
-  async settle(choice: 'agent' | 'sheet') {
-    const ok = await this.ui.confirm(choice === 'agent' ? 'Keep your figures?' : 'Use the figures on the sheet?',
-      choice === 'agent' ? 'Your figures become the final result for your unit. The situation room can still see both.'
-        : 'The figures read from the sheet photo become the final result for your unit.', 'Yes', 'Cancel');
-    if (!ok) return;
-    try { await this.resultStatus.resolve(choice); await this.ui.toast('Saved as the final result'); }
-    catch (e) { await this.ui.error(e); }
-  }
-  settledText(r: MyResult) {
-    const who = r.review?.decided_by === 'you' ? this.t('You') : r.review?.decided_by === 'room' ? this.t('The situation room') : this.t('Your team');
-    const what = r.review?.final_choice === 'sheet' ? this.t('kept the sheet figures') : r.review?.final_choice === 'custom' ? this.t('entered the checked figures')
-      : this.t('kept your figures');
-    return `${who} ${what}.`;
+  /** One line in the Counting card on how the check of the result went (the full card is pinned at the top) */
+  resultLine(): { icon: string; text: string; tone: 'ok' | 'act' | 'wait' } | null {
+    const r = this.resultStatus.latest(), c = this.resultStatus.check();
+    if (!r || !c) return null;
+    if (c === 'reading') return { icon: 'time-outline', text: r.sheet_status === 'reading' ? 'Reading your sheet photo…' : 'Saved. Checking it now…', tone: 'wait' };
+    if (c === 'action') return { icon: 'alert-circle', text: 'Your result needs you: see the top of the screen', tone: 'act' };
+    if (r.review?.review === 'resolved') return { icon: 'checkmark-circle', text: 'Final result agreed', tone: 'ok' };
+    return { icon: 'checkmark-circle', text: r.sheet_status === 'matches' ? 'Sheet read: it matches the figures you sent.' : 'Result received', tone: 'ok' };
   }
   constructor() { this.tasks.start(); if (this.api.isAgent()) { void this.lc.open(); this.irev.watch(() => this.resultSent()); this.resultStatus.start(); } }
 
@@ -405,6 +416,7 @@ export default class UnitPage {
   turnout = computed(() => { const l = this.latest(); return l.registered && l.accredited != null ? l.accredited / l.registered : null; });
   resultSent = this.day.resultSent;
   irev = inject(IrevChecks);
+  loc = inject(UnitLocations);
   looking = signal(false);
   /** Where the IReV step stands: no result yet, waiting for INEC, sheet ready to compare, or answered */
   irevState = computed<'no_result' | 'waiting' | 'ready' | 'matches' | 'differs'>(() => {
@@ -432,12 +444,93 @@ export default class UnitPage {
   left(id: DayStage) { this.rev(); return this.day.left(id); }
   stageDone(id: DayStage) { return this.left(id) === 0; }
   doneStages = this.day.doneStages;
-  currentTitle() { const c = this.current(); return c ? this.t(DAY_STAGES.find((s) => s.id === c)!.title) : this.t('Your day is complete'); }
-  /** The first thing still to do in the current stage, said plainly */
+  // ---- phases ----
+  phase = computed<Phase>(() => this.picked() ?? this.day.phase());
+  pickPhase(p: Phase) { this.picked.set(p === this.day.phase() ? null : p); this.opened.set(null); }
+  phaseStages = computed(() => { this.rev(); return stagesOf(this.phase()).filter((s) => this.tasksOf(s.id).length); });
+  sectionTitle() { return PHASES.find((p) => p.id === this.phase())!.section; }
+  /** The stage being worked on in the phase on screen */
+  here = computed(() => { this.rev(); this.cl.answers(); this.figs.history(); return this.day.currentIn(this.phase()); });
+  isNow(id: DayStage) { return this.here() === id && !this.stageDone(id) && !this.locked(id); }
+  optional(id: DayStage) { this.rev(); return this.day.optional(id); }
+  unitLine() { const m = this.api.me(); return [m?.area_name, m?.area_code].filter(Boolean).join(' · '); }
+
+  /** The result check needs the agent (different figures, unreadable photo, another unit's sheet): it leads the screen */
+  mustAct = computed(() => this.api.isAgent() && this.phase() !== 'before' && this.resultStatus.check() === 'action');
+  eyebrow(): string {
+    if (this.mustAct()) return this.t('Action needed · result');
+    switch (this.phase()) {
+      case 'before': {
+        const d = this.day.daysToGo();
+        return d == null || d < 0 ? this.t('Before election day') : d === 0 ? this.t('Election day is today')
+          : d === 1 ? this.t('Election day is tomorrow') : `${d} ${this.t('days to election day')}`;
+      }
+      case 'after': return this.t('After election day');
+      default: { const c = this.current(); return c ? `${this.t('Now')} · ${this.t(STAGES.find((s) => s.id === c)!.title)}` : this.t('All done'); }
+    }
+  }
+  /** The one next thing to do in the phase on screen, said plainly */
+  heroTitle(): string {
+    if (this.mustAct()) {
+      const r = this.resultStatus.latest()!;
+      return this.t(r.sheet_status === 'unreadable' ? 'Take the sheet photo again' : r.sheet_status === 'wrong_unit' ? 'This photo shows another unit\'s sheet'
+        : 'Your sheet photo shows different figures');
+    }
+    const n = this.nextStep();
+    if (n) return n;
+    if (this.phase() === 'before') return this.t('You are ready for election day');
+    if (this.phase() === 'after') return this.irevState() === 'waiting' ? this.t('Waiting for INEC to upload your sheet') : this.t('Thank you. Your work is done.');
+    return this.t('Your day is complete');
+  }
+  /** What the big button in the hero does: the next task itself where it has a page, otherwise opens its card */
+  heroAction(): { label: string; icon: string; run: () => void } | null {
+    this.rev();
+    if (this.mustAct()) {
+      const r = this.resultStatus.latest()!;
+      if (r.sheet_status === 'unreadable' || r.sheet_status === 'wrong_unit') {
+        return { label: 'Take the photo again', icon: 'camera', run: () => void this.router.navigate(['/result'], { queryParams: { photo: 1 } }) };
+      }
+      return { label: 'Check it now', icon: 'arrow-down', run: () => document.getElementById('result-check')?.scrollIntoView({ behavior: 'smooth', block: 'center' }) };
+    }
+    const id = this.here(); if (!id) return null;
+    if (this.locked(id) || (id === 'opening' && !this.ci.checkedIn())) return { label: 'Check in', icon: 'location', run: () => void this.checkIn() };
+    const task = this.tasksOf(id).find((x) => this.day.taskDone(x) === false);
+    if (!task) return null;
+    const go = (url: string) => () => void this.router.navigateByUrl(url);
+    switch (task.kind) {
+      case 'accreditation': return { label: 'Count accredited voters', icon: 'people', run: go('/accredited') };
+      case 'count': return { label: 'Open live count', icon: 'speedometer', run: go('/count') };
+      case 'result': return { label: 'Fill in the result sheet', icon: 'document-text', run: go('/result') };
+      case 'irev': return this.irevState() === 'ready' ? { label: 'Compare with IReV now', icon: 'alert-circle', run: go('/irev-check') } : null;
+      case 'figures': return { label: 'Enter the figures', icon: 'create-outline', run: () => this.focus(id) };
+      default: return { label: 'Answer now', icon: 'chevron-down', run: () => this.focus(id) };
+    }
+  }
+  /** Open a stage's card and bring it into view */
+  private focus(id: DayStage) {
+    this.opened.set(id);
+    setTimeout(() => document.getElementById('stage-' + id)?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 50);
+  }
+  /** The buttons under the hero: only what can be used now. Live count and Result join once counting starts. */
+  quick = computed(() => {
+    this.rev();
+    const go = (url: string) => () => void this.router.navigateByUrl(url);
+    const report = { icon: 'warning', tone: 'orange', label: 'Report', run: () => void this.report() };
+    const call = { icon: 'call', tone: 'grey', label: 'Ask to be called', run: go('/callback') };
+    const count = { icon: 'speedometer', tone: 'teal', label: 'Live count', run: go('/count') };
+    const result = { icon: 'document-text', tone: 'blue', label: 'Result', run: go('/result') };
+    if (this.phase() === 'before') return [call, { icon: 'chatbubbles', tone: 'teal', label: 'Message your coordinator', run: go('/tabs/chats') }];
+    if (this.phase() === 'after') return this.api.isAgent() ? [result, report, call] : [report, call];
+    const c = this.current();
+    const counting = !c || DAY_STAGES.findIndex((s) => s.id === c) >= DAY_STAGES.findIndex((s) => s.id === 'counting') || this.lc.state()?.seq || this.resultSent();
+    return counting && this.api.isAgent() ? [count, result, report, call] : [report, call];
+  });
+
+  /** The first thing still to do in the stage being worked on, said plainly */
   nextStep(): string {
     this.rev();
-    const c = this.current(); if (!c) return '';
-    if (this.locked(c) || (c === 'arrival' && !this.ci.checkedIn())) return this.t('Check in when you reach your polling unit');
+    const c = this.here(); if (!c) return '';
+    if (this.locked(c) || (c === 'opening' && !this.ci.checkedIn())) return this.t('Check in when you reach your polling unit');
     const task = this.tasksOf(c).find((x) => this.day.taskDone(x) === false);
     if (!task) return '';
     switch (task.kind) {
@@ -446,14 +539,18 @@ export default class UnitPage {
       case 'accreditation': return this.t('Send how many are accredited so far');
       case 'count': return this.t('Open live count and tap each ballot');
       case 'result': return this.t('Fill in the result sheet');
+      case 'irev': return this.irevState() === 'ready' ? this.t('Your sheet is on IReV. Compare it now.') : this.t('Check IReV for your unit');
       default: return '';
     }
   }
-  progress = computed(() => this.doneStages() / DAY_STAGES.length);
   current = this.day.current;
-  isBefore(id: DayStage) { const c = this.current(); return !!c && DAY_STAGES.findIndex((s) => s.id === id) < DAY_STAGES.findIndex((s) => s.id === c); }
-  locked(id: DayStage) { return id !== 'arrival' && this.ci.required(); }
-  isOpen(id: DayStage) { this.rev(); return (this.opened() ?? this.current()) === id; }
+  isBefore(id: DayStage) {
+    const c = this.here(), list = stagesOf(this.phase());
+    return !!c && list.findIndex((s) => s.id === id) < list.findIndex((s) => s.id === c);
+  }
+  /** Election day waits for a check-in (opening holds the check-in itself) */
+  locked(id: DayStage) { return this.day.phaseOf(id) === 'day' && id !== 'opening' && this.ci.required(); }
+  isOpen(id: DayStage) { this.rev(); return (this.opened() ?? this.here()) === id; }
   toggle(id: DayStage) { this.opened.set(this.isOpen(id) ? 'none' : id); }
 
   // ---- arrival ----
@@ -521,14 +618,15 @@ export default class UnitPage {
     const n = this.tasksOf(id).filter((t) => this.day.taskDone(t) === true).length, all = this.tasksOf(id).filter((t) => this.day.taskDone(t) !== null).length;
     const parts: string[] = [];
     switch (id) {
-      case 'arrival': if (this.ci.checkedIn()) parts.push(`${this.t('Checked in')} ${this.time(this.ci.state().arrival ?? this.ci.state().first!)}`); break;
-      case 'setup': if (l.registered != null) parts.push(`${l.registered} ${this.t('on register')} · ${l.ballots_received ?? '?'} ${this.t('ballot papers')}`); break;
+      case 'opening': if (this.ci.checkedIn()) parts.push(`${this.t('Checked in')} ${this.time(this.ci.state().arrival ?? this.ci.state().last ?? this.ci.state().first!)}`);
+        if (l.registered != null) parts.push(`${l.registered} ${this.t('on register')}`); break;
       case 'voting': if (a['start_time']) parts.push(`${this.t('started')} ${this.clock12(a['start_time'])}`);
-        if (l.accredited != null) parts.push(`${l.accredited} ${this.t('accredited')}`); break;
-      case 'close': if (a['voting_ended']) parts.push(`${this.t('ended')} ${this.clock12(a['voting_ended'])}`);
-        if (this.figuresDone('close')) parts.push(`${l.unused} ${this.t('unused')} · ${l.spoiled} ${this.t('spoiled')}`); break;
-      case 'counting': if (this.total()) parts.push(`${this.total()} ${this.t('ballots called')}`); break;
-      case 'result': if (l.total_valid != null) parts.push(`${l.total_valid} ${this.t('valid')} · ${this.t('used')} ${usedBallots(l) ?? '?'}`); break;
+        if (l.accredited != null) parts.push(`${l.accredited} ${this.t('accredited')}`);
+        if (a['voting_ended']) parts.push(`${this.t('ended')} ${this.clock12(a['voting_ended'])}`); break;
+      case 'counting': if (l.total_valid != null) parts.push(`${l.total_valid} ${this.t('valid')} · ${this.t('used')} ${usedBallots(l) ?? '?'}`);
+        else if (this.total()) parts.push(`${this.total()} ${this.t('ballots called')}`); break;
+      case 'sheet': if (a['ec8a_handed'] === 'yes') parts.push(this.t('Copy handed in'));
+        if (this.irevState() === 'matches') parts.push(this.t('IReV matches')); else if (this.irevState() === 'differs') parts.push(this.t('IReV differs')); break;
     }
     if (!parts.length && !n) return '';
     if (n < all) parts.push(`${n}/${all}`);

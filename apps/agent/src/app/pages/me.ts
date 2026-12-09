@@ -99,6 +99,15 @@ const SPOKEN = [{ code: 'en', name: 'English' }, { code: 'ha', name: 'Hausa' }, 
         <span class="grow">{{ t('Agent code') }}<small>{{ t('Used in SMS reports') }}</small></span><b class="code">{{ api.me()?.agent_code ?? '—' }}</b></div>
     </div>
 
+    <!-- Demo servers only (the server says whether it is on): start the day again without a new user -->
+    @if (demoReset()) {
+      <p class="section-title">{{ t('Demo') }}</p>
+      <div class="card flat">
+        <button class="row-item" (click)="resetDay()" [disabled]="resetting()"><span class="ico orange"><ion-icon name="refresh" /></span>
+          <span class="grow">{{ t('Start my day afresh') }}<small>{{ t('Clears your check-in, answers, events, result, reports and their cases') }}</small></span></button>
+      </div>
+    }
+
     <button class="signout" (click)="signOut()"><ion-icon name="log-out" />{{ t('Sign out') }}</button>
     <p class="ver">Rumfa · {{ api.brand() }} · {{ api.me()?.phone }}</p>
 
@@ -295,6 +304,29 @@ export default class MePage {
       this.editing.set(false);
       await this.ui.toast('Profile saved');
     } catch (e) { await this.ui.error(e); } finally { this.saving.set(false); }
+  }
+
+  // ---- demo reset (local and demo servers only) ----
+  demoReset = signal(false);
+  resetting = signal(false);
+  private checkDemo = this.api.get('/demo/reset').then(() => this.demoReset.set(true), () => undefined);
+  async resetDay() {
+    if (!(await this.ui.confirm('Start your day afresh?', 'Everything you did is deleted on the server and on this phone: check-in, answers, unit stage and events, result and sheet photos, live count, reports, and the cases they opened at your unit. Your account, PIN and chats stay.', 'Delete and start again', 'Cancel'))) return;
+    this.resetting.set(true);
+    try {
+      const r = await this.api.post<{ deleted: Record<string, number> }>('/demo/reset', {});
+      await this.outbox.clearAll();
+      // This person's copies on the phone (keeps sign-in, PIN, language and the device id)
+      const me = this.api.me(), keep = /^rumfa\.(session|pin|lang|device|context|map\.names)/;
+      for (const k of Object.keys(localStorage)) {
+        if (!k.startsWith('rumfa.') || keep.test(k)) continue;
+        if (/^rumfa\.(sheetkeep|sheetflag|checklist|result\.version)$/.test(k) || (me && (k.includes(me.id) || (!!me.area_code && k.includes(me.area_code))))) localStorage.removeItem(k);
+      }
+      const total = Object.values(r.deleted).reduce((a, b) => a + b, 0);
+      await this.ui.toast(`${this.t('Done. Records deleted')}: ${total}`);
+      this.api.restart('/tabs/today');
+    } catch (e) { await this.ui.error(e); }
+    this.resetting.set(false);
   }
 
   async signOut() {

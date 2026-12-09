@@ -153,6 +153,12 @@ export class Outbox {
     return path;
   }
 
+  /** Demo reset only: drops everything on this phone's outbox, sent or not (messages too) */
+  async clearAll() {
+    await tx('readwrite', (s) => s.clear());
+    await this.reload();
+  }
+
   /** Takes back something not sent yet (e.g. an SOS sent by mistake while there was no signal). False if it already went. */
   async remove(id: string): Promise<boolean> {
     const i = this.all().find((x) => x.id === id);

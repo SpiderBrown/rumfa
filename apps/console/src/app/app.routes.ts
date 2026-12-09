@@ -17,6 +17,7 @@ export const routes: Routes = [
       { path: 'parties', loadComponent: () => import('./pages/parties').then((m) => m.PartiesPage) },
       { path: 'contacts', loadComponent: () => import('./pages/contacts').then((m) => m.ContactsPage) },
       { path: 'places', loadComponent: () => import('./pages/places').then((m) => m.PlacesPage) },
+      { path: 'day-questions', loadComponent: () => import('./pages/day-questions').then((m) => m.DayQuestionsPage) },
       { path: 'elections', loadComponent: () => import('./pages/elections').then((m) => m.ElectionsPage) },
       { path: 'providers', loadComponent: () => import('./pages/providers').then((m) => m.ProvidersPage) },
       { path: 'data-plans', loadComponent: () => import('./pages/data-plans').then((m) => m.DataPlansPage) },

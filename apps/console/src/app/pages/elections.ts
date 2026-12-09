@@ -10,14 +10,14 @@ import { Ui, label } from '../core/ui';
 
 interface Election {
   id: string; name: string; election_type: string; election_date: string; irev_election_id: string | null; scope_state_code: string | null;
-  status: string; parties: string[]; clients: number;
+  status: string; parties: string[]; clients: number; day_template?: string;
 }
 interface Party { acronym: string; name: string; logoUrl: string | null; colour: string | null }
-interface Form { id: string | null; name: string; electionType: string; electionDate: string; scopeStateCode: string | null; irevElectionId: string; status: string }
+interface Form { id: string | null; name: string; electionType: string; electionDate: string; scopeStateCode: string | null; irevElectionId: string; status: string; dayTemplate: string }
 
 const TYPES = ['presidential', 'governorship', 'senate', 'reps', 'state_assembly', 'chairman', 'councillor', 'fct_area_council'];
 const STATUSES = ['upcoming', 'live', 'collation', 'closed'];
-const blank = (): Form => ({ id: null, name: '', electionType: 'governorship', electionDate: '', scopeStateCode: null, irevElectionId: '', status: 'upcoming' });
+const blank = (): Form => ({ id: null, name: '', electionType: 'governorship', electionDate: '', scopeStateCode: null, irevElectionId: '', status: 'upcoming', dayTemplate: 'general' });
 
 /** Elections the platform knows about: date, IReV id, status and the ballot (parties in ballot order). */
 @Component({
@@ -46,6 +46,9 @@ const blank = (): Form => ({ id: null, name: '', electionType: 'governorship', e
             @for (s of states(); track s.code) { <mat-option [value]="s.code">{{ s.name }}</mat-option> }</mat-select></mat-form-field>
           <mat-form-field><mat-label>IReV election id (optional)</mat-label><input matInput [(ngModel)]="f.irevElectionId" placeholder="24 characters, from IReV" />
             <mat-hint>Added by INEC shortly before polling day</mat-hint></mat-form-field>
+          <mat-form-field><mat-label>Election day questions</mat-label><mat-select [(ngModel)]="f.dayTemplate">
+            @for (d of dayTemplates(); track d.key) { <mat-option [value]="d.key">{{ d.name }}</mat-option> }</mat-select>
+            <mat-hint>Edited under Election day questions</mat-hint></mat-form-field>
           <mat-form-field><mat-label>Status</mat-label><mat-select [(ngModel)]="f.status">
             @for (s of statuses; track s) { <mat-option [value]="s">{{ label(s) }}</mat-option> }</mat-select></mat-form-field>
         </div>
@@ -111,6 +114,7 @@ export class ElectionsPage {
   form = signal<Form | null>(null);
   ballot = signal<string[]>([]);
   busy = signal(false);
+  dayTemplates = signal<{ key: string; name: string }[]>([{ key: 'general', name: 'General election' }]);
   types = TYPES; statuses = STATUSES; label = label;
   private sorted = computed(() => this.parties().map((p) => p.acronym));
 
@@ -121,6 +125,7 @@ export class ElectionsPage {
         this.api.get<Election[]>('/platform/elections'), this.api.get<{ items: any[] }>('/platform/places'), this.api.get<Party[]>('/platform/parties'),
       ]);
       this.rows.set(rows); this.states.set(st.items); this.parties.set(parties);
+      this.dayTemplates.set((await this.api.get<{ templates: { key: string; name: string }[] }>('/platform/day-templates').catch(() => ({ templates: [] }))).templates);
     } catch (e) { this.ui.error(e); }
   }
   stateName(c: string) { return this.states().find((s) => s.code === c)?.name ?? c; }
@@ -128,7 +133,7 @@ export class ElectionsPage {
   startNew() { this.form.set(blank()); this.ballot.set([]); }
   edit(e: Election) {
     this.form.set({ id: e.id, name: e.name, electionType: e.election_type, electionDate: e.election_date, scopeStateCode: e.scope_state_code,
-      irevElectionId: e.irev_election_id ?? '', status: e.status });
+      irevElectionId: e.irev_election_id ?? '', status: e.status, dayTemplate: e.day_template ?? 'general' });
     this.ballot.set([...e.parties]);
     window.scrollTo(0, 0);
   }
@@ -146,12 +151,12 @@ export class ElectionsPage {
     this.busy.set(true);
     const ok = await this.ui.run(async () => {
       if (f.id) {
-        await this.api.patch(`/platform/elections/${f.id}`, { name: f.name.trim(), electionDate: f.electionDate, irevElectionId: irev || null, status: f.status });
+        await this.api.patch(`/platform/elections/${f.id}`, { name: f.name.trim(), electionDate: f.electionDate, irevElectionId: irev || null, status: f.status, dayTemplate: f.dayTemplate });
         await this.api.put(`/platform/elections/${f.id}/parties`, { parties: this.ballot() });
       } else {
         await this.api.post('/platform/elections', {
           name: f.name.trim(), electionType: f.electionType, electionDate: f.electionDate, scopeStateCode: f.scopeStateCode ?? undefined,
-          irevElectionId: irev || undefined, status: f.status, parties: this.ballot(),
+          irevElectionId: irev || undefined, status: f.status, parties: this.ballot(), dayTemplate: f.dayTemplate,
         });
       }
       return true;

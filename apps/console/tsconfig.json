@@ -14,7 +14,7 @@
     "target": "ES2022",
     "module": "preserve",
     "strict": true,
-    "paths": {}
+    "paths": { "@rumfa/shared": ["../../shared/src/index.ts"] }
   },
   "angularCompilerOptions": {
     "enableI18nLegacyMessageIdFormat": false,

@@ -39,12 +39,14 @@ class ElectionDto {
   @ApiPropertyOptional() @IsOptional() @Matches(/^\d{2}$/) scopeStateCode?: string;
   @ApiPropertyOptional({ enum: ['upcoming', 'live', 'collation', 'closed'] }) @IsOptional() @IsIn(['upcoming', 'live', 'collation', 'closed']) status?: string;
   @ApiPropertyOptional({ description: 'Party acronyms in ballot order', type: [String] }) @IsOptional() @IsArray() @ArrayMaxSize(40) @Matches(/^[A-Z]{1,8}$/, { each: true }) parties?: string[];
+  @ApiPropertyOptional({ description: 'The election day questions template' }) @IsOptional() @Matches(/^[a-z][a-z0-9_]{1,39}$/) dayTemplate?: string;
 }
 class ElectionUpdateDto {
   @ApiPropertyOptional() @IsOptional() @IsString() @Length(3, 120) name?: string;
   @ApiPropertyOptional() @IsOptional() @IsDateString() electionDate?: string;
   @ApiPropertyOptional({ nullable: true }) @IsOptional() @Matches(/^[0-9a-f]{24}$/) irevElectionId?: string | null;
   @ApiPropertyOptional({ enum: ['upcoming', 'live', 'collation', 'closed'] }) @IsOptional() @IsIn(['upcoming', 'live', 'collation', 'closed']) status?: string;
+  @ApiPropertyOptional({ description: 'The election day questions template (Console → Election day)' }) @IsOptional() @Matches(/^[a-z][a-z0-9_]{1,39}$/) dayTemplate?: string;
 }
 class BallotDto {
   @ApiProperty({ description: 'Party acronyms in ballot order', type: [String] }) @IsArray() @ArrayMaxSize(40) @Matches(/^[A-Z]{1,8}$/, { each: true }) parties: string[];
@@ -138,7 +140,7 @@ export class PlatformDataController {
   @Get('elections')
   elections() {
     return this.db.system(
-      `select e.id, e.name, e.election_type, to_char(e.election_date, 'YYYY-MM-DD') as election_date, e.irev_election_id, e.scope_state_code, e.status,
+      `select e.id, e.name, e.election_type, to_char(e.election_date, 'YYYY-MM-DD') as election_date, e.irev_election_id, e.scope_state_code, e.status, e.day_template,
               (select coalesce(json_agg(ep.party order by ep.ballot_order, ep.party), '[]') from public.election_parties ep where ep.election_id = e.id) as parties,
               (select count(*) from public.tenant_elections te where te.election_id = e.id)::int as clients
          from public.elections e order by e.election_date desc, e.name`);
@@ -148,9 +150,9 @@ export class PlatformDataController {
   async addElection(@CurrentStaff() s: PlatformUser, @Body() d: ElectionDto) {
     return this.db.systemTx(async (q) => {
       const [r] = await q(
-        `insert into public.elections (name, election_type, election_date, irev_election_id, scope_state_code, status)
-         values ($1, $2, $3, $4, $5, $6) returning id`,
-        [d.name.trim(), d.electionType, d.electionDate, d.irevElectionId ?? null, d.scopeStateCode ?? null, d.status ?? 'upcoming']);
+        `insert into public.elections (name, election_type, election_date, irev_election_id, scope_state_code, status, day_template)
+         values ($1, $2, $3, $4, $5, $6, $7) returning id`,
+        [d.name.trim(), d.electionType, d.electionDate, d.irevElectionId ?? null, d.scopeStateCode ?? null, d.status ?? 'upcoming', d.dayTemplate ?? 'general']);
       if (d.parties?.length) await this.saveBallot(q, r.id, d.parties);
       await audit(q, s, 'election.add', 'election', r.id, d as any);
       return { id: r.id };
@@ -161,9 +163,10 @@ export class PlatformDataController {
   async updateElection(@CurrentStaff() s: PlatformUser, @Param('id', ParseUUIDPipe) id: string, @Body() d: ElectionUpdateDto) {
     const [r] = await this.db.system(
       `update public.elections set name = coalesce($2, name), election_date = coalesce($3::date, election_date),
-              irev_election_id = case when $6 then $4 else irev_election_id end, status = coalesce($5, status)
+              irev_election_id = case when $6 then $4 else irev_election_id end, status = coalesce($5, status),
+              day_template = coalesce($7, day_template)
         where id = $1 returning id`,
-      [id, d.name?.trim() ?? null, d.electionDate ?? null, d.irevElectionId ?? null, d.status ?? null, d.irevElectionId !== undefined]);
+      [id, d.name?.trim() ?? null, d.electionDate ?? null, d.irevElectionId ?? null, d.status ?? null, d.irevElectionId !== undefined, d.dayTemplate ?? null]);
     if (!r) throw new NotFoundException('Election not found');
     await audit(this.q, s, 'election.update', 'election', id, d as any);
     return { ok: true };

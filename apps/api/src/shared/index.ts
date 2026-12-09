@@ -555,3 +555,187 @@ export function figureFlags(f: UnitFigures, opts: {
   }
   return out;
 }
+
+// ---------------------------------------------------------------------------
+// Election day at a polling unit: fixed stages, the events that move a unit
+// between them, and the template of questions and custom events (kept in the
+// database, edited in Rumfa Console). Stages and built-in events stay in code:
+// each one switches app behaviour (voting turns on accreditation figures,
+// counting the live count, announced the result form, cancelled closes it).
+// ---------------------------------------------------------------------------
+
+export const UNIT_STAGES = ['setup', 'voting', 'stopped', 'closed', 'counting', 'announced', 'done', 'postponed', 'not_held', 'cancelled'] as const;
+export type UnitStage = (typeof UNIT_STAGES)[number];
+/** Stages that end the day at the unit early */
+export const UNIT_STAGE_ENDS: UnitStage[] = ['postponed', 'not_held', 'cancelled'];
+export const UNIT_STAGE_TITLES: Record<UnitStage, string> = {
+  setup: 'Setting up', voting: 'Accreditation and voting', stopped: 'Stopped', closed: 'Voting closed', counting: 'Counting',
+  announced: 'Result announced', done: 'After the result', postponed: 'Postponed', not_held: 'Not held', cancelled: 'Cancelled',
+};
+/** The six steps of the progress strip; stopped counts as the stage it interrupted */
+export const UNIT_STRIP: UnitStage[] = ['setup', 'voting', 'closed', 'counting', 'announced', 'done'];
+
+export interface DayEventReason { code: string; label: string; category: string; severity?: Severity }
+export interface DayEventDef {
+  code: string;
+  label: string;
+  /** Stages it can be reported from */
+  from: UnitStage[];
+  /** Where it moves the unit; 'back' returns to the stage before the stop; none: the stage stays */
+  to?: UnitStage | 'back';
+  /** Opens a case in this category (or the chosen reason's) */
+  category?: string;
+  severity?: Severity;
+  reasons?: DayEventReason[];
+  /** Closes the case the stop opened, with the agent's words */
+  resolves?: boolean;
+  /** What the agent must say: a note (required) or nothing */
+  note?: 'required' | 'optional';
+  notePrompt?: string;
+  tone: 'go' | 'bad' | 'plain';
+  /** Only offered while stopped for this reason */
+  whenStoppedBy?: 'bvas' | 'other';
+}
+
+export const DAY_EVENTS: DayEventDef[] = [
+  { code: 'voting_started', label: 'Voting has started', from: ['setup'], to: 'voting', tone: 'go' },
+  { code: 'not_held', label: 'It did not hold', from: ['setup'], to: 'not_held', tone: 'bad', category: 'materials_late', severity: 'high',
+    note: 'required', notePrompt: 'Why did it not hold?' },
+  { code: 'postponed', label: 'Moved to tomorrow', from: ['setup', 'voting', 'stopped', 'closed', 'counting'], to: 'postponed', tone: 'plain',
+    note: 'optional', notePrompt: 'Who said so, and why?' },
+  { code: 'bvas_stopped', label: 'BVAS stopped', from: ['voting'], to: 'stopped', tone: 'plain', category: 'bvas_failure' },
+  { code: 'disrupted', label: 'Disrupted', from: ['voting', 'closed', 'counting'], to: 'stopped', tone: 'bad', note: 'optional', notePrompt: 'What happened?', reasons: [
+    { code: 'snatched', label: 'Ballot box snatched', category: 'ballot_snatching', severity: 'critical' },
+    { code: 'violence', label: 'Violence or attack', category: 'violence', severity: 'critical' },
+    { code: 'thugs', label: 'Thugs or intimidation', category: 'thugs', severity: 'high' },
+    { code: 'other', label: 'Something else', category: 'other', severity: 'high' },
+  ] },
+  { code: 'working_again', label: 'Working again', from: ['stopped'], to: 'back', resolves: true, note: 'required', notePrompt: 'What happened?', tone: 'go', whenStoppedBy: 'bvas' },
+  { code: 'bvas_replaced', label: 'BVAS replaced', from: ['stopped'], to: 'back', resolves: true, note: 'required', notePrompt: 'What happened?', tone: 'plain', whenStoppedBy: 'bvas' },
+  { code: 'resumed', label: 'Started again', from: ['stopped'], to: 'back', resolves: true, note: 'required', notePrompt: 'What happened?', tone: 'go', whenStoppedBy: 'other' },
+  { code: 'cancelled', label: 'Cancelled at this unit', from: ['voting', 'stopped', 'closed', 'counting'], to: 'cancelled', tone: 'bad',
+    category: 'result_dispute', severity: 'high', note: 'required', notePrompt: 'Why was it cancelled?' },
+  { code: 'voting_closed', label: 'Voting has closed', from: ['voting'], to: 'closed', tone: 'go' },
+  { code: 'counting_started', label: 'Counting has started', from: ['closed'], to: 'counting', tone: 'go' },
+  { code: 'result_announced', label: 'Result announced', from: ['counting'], to: 'announced', tone: 'go' },
+  { code: 'sheet_snatched', label: 'Sheet or box snatched', from: ['announced', 'done'], tone: 'bad', category: 'ballot_snatching', severity: 'critical',
+    note: 'optional', notePrompt: 'What happened?' },
+  { code: 'resumed_next_day', label: 'Voting continues today', from: ['postponed'], to: 'setup', tone: 'go' },
+];
+export const dayEvent = (code: string) => DAY_EVENTS.find((e) => e.code === code);
+
+/** A question in the day template. Codes never change meaning: answers are stored by code. */
+export interface DayQuestion {
+  code: string;
+  phase: 'before' | 'day' | 'after';
+  /** before: ready | eve; day: a unit stage; after: sheet | witness | stipend */
+  stage: string;
+  text: string;
+  text_ha?: string;
+  hint?: string;
+  kind: 'yesno' | 'time' | 'number' | 'choice';
+  /** Good answer first: what "yes" and "no" say */
+  yes?: string; no?: string;
+  /** Choices (kind choice), or the items to look for (yesno on the opening card): tapped ones say what is missing */
+  options?: { code: string; label: string; category?: string }[];
+  /** The problem a "no" means: a case in this category */
+  problem?: string;
+  /** auto: the case opens on the answer; offer: the agent is asked first */
+  raise?: 'auto' | 'offer';
+  severity?: Severity;
+  /** Shown on the opening "is all of this true?" card */
+  card?: boolean;
+  /** Before election day: a "no" goes to the coordinator (urgent: they are asked to call); self: only the agent can fix it */
+  readiness?: 'coordinator' | 'urgent' | 'self';
+  /** What a sorted readiness problem says, e.g. "No agent tag" */
+  problemTitle?: string;
+  off?: boolean;
+}
+export interface DayCustomEvent { code: string; label: string; stages: UnitStage[]; category?: string; severity?: Severity; note?: 'required' | 'optional'; off?: boolean }
+export interface DayTemplate {
+  v: 1;
+  questions: DayQuestion[];
+  /** Built-in events: order and wording only (they cannot be removed) */
+  events: { order: string[]; labels: Record<string, string> };
+  custom: DayCustomEvent[];
+  /** Minutes between "accredited so far" prompts while voting */
+  accreditationEvery: number;
+}
+
+export const MATERIALS = ['BVAS', 'Ballot papers', 'EC8A result sheets', 'Ballot box', 'Voting cubicle', 'Indelible ink', 'Stamp and ink pad', 'Register of voters'];
+
+/** The general-election template every new election starts from (same codes as the agent checklist always used) */
+export const DEFAULT_DAY_TEMPLATE: DayTemplate = {
+  v: 1,
+  accreditationEvery: 120,
+  events: { order: DAY_EVENTS.map((e) => e.code), labels: {} },
+  custom: [
+    { code: 'agents_sent_out', label: 'Agents sent out', stages: ['voting', 'closed', 'counting'], category: 'agent_denied', severity: 'high' },
+    { code: 'vote_buying', label: 'Vote buying seen', stages: ['setup', 'voting'], category: 'vote_buying', severity: 'medium' },
+  ],
+  questions: [
+    { code: 'unit_confirmed', phase: 'before', stage: 'ready', kind: 'yesno', text: 'Is this your polling unit?', yes: 'That is right', no: 'Not my unit',
+      readiness: 'urgent', problemTitle: 'Says this is not their unit' },
+    { code: 'agent_tag', phase: 'before', stage: 'ready', kind: 'yesno', text: 'Do you have your INEC agent tag?', yes: 'I have it', no: 'Not yet',
+      readiness: 'coordinator', problemTitle: 'No INEC agent tag' },
+    { code: 'training_done', phase: 'before', stage: 'ready', kind: 'yesno', text: 'Have you done the agent training?', yes: 'Done', no: 'Not yet',
+      readiness: 'coordinator', problemTitle: 'Not trained' },
+    { code: 'phone_ready', phase: 'before', stage: 'eve', kind: 'yesno', text: 'Are your phone and power bank charged?', yes: 'Charged', no: 'Not yet',
+      readiness: 'self', problemTitle: 'Phone not charged' },
+    { code: 'data_received', phase: 'before', stage: 'eve', kind: 'yesno', text: 'Do you have data on this phone?', yes: 'Yes', no: 'No data',
+      readiness: 'coordinator', problemTitle: 'No data' },
+    { code: 'agent_allowed', phase: 'day', stage: 'setup', kind: 'yesno', text: 'You were allowed in as party agent', yes: 'Allowed in', no: 'Refused',
+      problem: 'agent_denied', raise: 'auto', card: true },
+    { code: 'officials_present', phase: 'day', stage: 'setup', kind: 'yesno', text: 'All 4 polling officials are here', yes: 'All here', no: 'Some missing',
+      problem: 'materials_late', raise: 'auto', card: true },
+    { code: 'materials_present', phase: 'day', stage: 'setup', kind: 'yesno', text: 'The voting materials are here', yes: 'All here', no: 'Some missing',
+      problem: 'materials_late', raise: 'auto', card: true, options: MATERIALS.map((m) => ({ code: m.toLowerCase().replace(/[^a-z0-9]+/g, '_'), label: m })) },
+    { code: 'security_present', phase: 'day', stage: 'setup', kind: 'yesno', text: 'Security is here', yes: 'Present', no: 'Not present',
+      problem: 'thugs', raise: 'offer', severity: 'medium', card: true },
+    { code: 'bvas_working', phase: 'day', stage: 'voting', kind: 'yesno', text: 'Is the BVAS working?', yes: 'Working', no: 'Not working', problem: 'bvas_failure', raise: 'auto' },
+    { code: 'voters_turned_away', phase: 'day', stage: 'closed', kind: 'yesno', text: 'Were registered voters turned away?', yes: 'All could vote', no: 'Some turned away',
+      problem: 'voters_turned_away', raise: 'auto' },
+    { code: 'count_public', phase: 'day', stage: 'counting', kind: 'yesno', text: 'Is counting done in public?', yes: 'In public', no: 'Not in public',
+      problem: 'result_dispute', raise: 'auto' },
+    { code: 'ec8a_signed', phase: 'day', stage: 'done', kind: 'yesno', text: 'Did you sign the EC8A and get your copy?', yes: 'Signed, I have my copy', no: 'No copy given',
+      problem: 'result_dispute', raise: 'auto' },
+    { code: 'ec60e_posted', phase: 'day', stage: 'done', kind: 'yesno', text: 'Was the result poster (EC60E) put up?', yes: 'Put up', no: 'Not put up',
+      problem: 'result_not_posted', raise: 'offer' },
+    { code: 'irev_upload', phase: 'day', stage: 'done', kind: 'yesno', text: 'Did you see the sheet uploaded with the BVAS?', yes: 'Uploaded', no: 'Not uploaded',
+      problem: 'upload_failed', raise: 'offer' },
+    { code: 'ec8a_handed', phase: 'after', stage: 'sheet', kind: 'yesno', text: 'Did you hand your EC8A copy to your coordinator?', hint: 'Tribunals accept the paper copy as evidence.',
+      yes: 'Handed in', no: 'Not yet' },
+    { code: 'stipend_received', phase: 'after', stage: 'stipend', kind: 'yesno', text: 'Have you received your stipend?', yes: 'Received', no: 'Not yet' },
+  ],
+};
+
+/** The events a unit in this stage can report, in the template's order (built-in first, then custom ones that apply) */
+export function eventsFor(stage: UnitStage, t: DayTemplate, stoppedBy?: 'bvas' | 'other' | null): { code: string; label: string; tone: 'go' | 'bad' | 'plain'; builtin: boolean }[] {
+  const order = t.events.order.length ? t.events.order : DAY_EVENTS.map((e) => e.code);
+  const built = order.map(dayEvent).filter((e): e is DayEventDef => !!e)
+    .filter((e) => e.from.includes(stage) && (!e.whenStoppedBy || !stoppedBy || e.whenStoppedBy === stoppedBy))
+    .map((e) => ({ code: e.code, label: t.events.labels[e.code] || e.label, tone: e.tone, builtin: true }));
+  const custom = t.custom.filter((c) => !c.off && c.stages.includes(stage)).map((c) => ({ code: c.code, label: c.label, tone: 'plain' as const, builtin: false }));
+  return [...built, ...custom];
+}
+
+/** Checks a template from Console before it is saved: codes unique, built-in events all there, stages known */
+export function checkDayTemplate(t: DayTemplate): string[] {
+  const errs: string[] = [];
+  const codes = new Set<string>();
+  for (const q of t.questions ?? []) {
+    if (!/^[a-z][a-z0-9_]{1,39}$/.test(q.code)) errs.push(`Question code "${q.code}" must be lower case letters, digits and _`);
+    if (codes.has(q.code)) errs.push(`Question code "${q.code}" is used twice`);
+    codes.add(q.code);
+    if (!q.text?.trim()) errs.push(`Question "${q.code}" has no wording`);
+    if (q.phase === 'day' && !(UNIT_STAGES as readonly string[]).includes(q.stage)) errs.push(`Question "${q.code}" is in an unknown stage`);
+    if (q.kind === 'choice' && !(q.options?.length)) errs.push(`Question "${q.code}" needs choices`);
+  }
+  for (const e of DAY_EVENTS) if (!t.events?.order?.includes(e.code)) errs.push(`Built-in event "${e.code}" is missing`);
+  for (const c of t.custom ?? []) {
+    if (dayEvent(c.code) || codes.has(c.code)) errs.push(`Event code "${c.code}" is already used`);
+    if (!c.label?.trim()) errs.push(`Event "${c.code}" has no wording`);
+    if (!c.stages?.length) errs.push(`Event "${c.code}" is in no stage`);
+  }
+  return errs;
+}

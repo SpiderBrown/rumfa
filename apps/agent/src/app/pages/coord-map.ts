@@ -179,6 +179,8 @@ interface Team {
         </div>
       }
 
+      <button class="card manage" routerLink="/coord/ready"><span class="ico blue"><ion-icon name="checkmark-done" /></span>
+        <span class="grow"><b>{{ t('Are my agents ready?') }}</b><small>{{ t('Tag, training, data, the right unit: before election day') }}</small></span><ion-icon name="chevron-forward" /></button>
       <button class="card manage" routerLink="/coord/team"><span class="ico teal"><ion-icon name="people" /></span>
         <span class="grow"><b>{{ t('Manage my team') }}</b><small>{{ t('Add people, activation codes') }}</small></span><ion-icon name="chevron-forward" /></button>
     </div>

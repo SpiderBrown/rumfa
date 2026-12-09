@@ -14,7 +14,7 @@ import { photoMeta, type PhotoMeta } from './photo-meta';
  * also go by SMS: the app builds the coded message from the saved form, so the
  * agent never types it.
  */
-export type ItemKind = 'incident' | 'incident_details' | 'result' | 'callback' | 'checkin' | 'checklist' | 'quick' | 'message' | 'figures' | 'pu_location';
+export type ItemKind = 'incident' | 'incident_details' | 'result' | 'callback' | 'checkin' | 'checklist' | 'quick' | 'message' | 'figures' | 'pu_location' | 'day_event';
 export interface OutItem {
   id: string;                 // client_id, makes server writes idempotent
   kind: ItemKind;
@@ -248,7 +248,7 @@ export class Outbox {
     if (i.kind === 'incident' && (i.payload['sos'] || i.payload['severity'] === 'critical')) return 0;
     // A sheet photo is big and its figures are already in: after everything else
     if (i.kind === 'result' && i.payload['photoOnly']) return 3;
-    if (i.kind === 'result' || i.kind === 'incident' || i.kind === 'incident_details') return 1;
+    if (i.kind === 'result' || i.kind === 'incident' || i.kind === 'incident_details' || i.kind === 'day_event') return 1;
     if (i.kind === 'figures' || i.kind === 'checkin' || i.kind === 'callback' || i.kind === 'quick') return 2;
     return 3;
   }
@@ -352,6 +352,10 @@ export class Outbox {
         return;
       case 'pu_location':
         await this.api.put(`/units/${p['pu']}/location`, { lat: p['lat'], lng: p['lng'], accuracy: p['accuracy'], landmark: p['landmark'] });
+        return;
+      case 'day_event':
+        // In the order they happened; the server keeps a late one that no longer fits without moving the stage
+        await this.api.post('/day/events', { pu: p['pu'], code: p['code'], at: p['at'], note: p['note'], reason: p['reason'], clientId });
         return;
       case 'checklist':
         await this.api.put('/checklist', { pu: p['pu'], item: p['item'], answer: p['answer'], clientId });

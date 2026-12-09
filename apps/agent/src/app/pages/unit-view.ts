@@ -63,6 +63,11 @@ const COMPARE: Record<string, { text: string; tone: string }> = {
         }
       </div>
 
+      <!-- The unit's day in order: stops, cases, result, IReV -->
+      <div class="card"><button class="row-item plain" routerLink="/timeline" [queryParams]="{ pu: v.unit.code }">
+        <span class="ico blue"><ion-icon name="time-outline" /></span><span class="grow"><b>{{ t('Timeline') }}</b><small>{{ t('What happened at this unit, with times') }}</small></span>
+        <ion-icon name="chevron-forward" /></button></div>
+
       <!-- Where it is: the agent's pin to confirm, or nothing yet (then directions can't be trusted) -->
       @if (v.location; as l) {
         <p class="section-title">{{ t('Where it is') }}</p>

@@ -801,4 +801,24 @@ describe('Rumfa Console (e2e)', () => {
       queues: { results: expect.any(Number), notifications: expect.any(Number) }, flow: { live_counts_last_minute: expect.any(Number) } });
     await http.get(api('/platform/health')).set(as(clientAdmin)).expect(401);
   });
+
+  it('election day questions: draft, check, publish; locked within 24 hours of polls', async () => {
+    const list = (await http.get(api('/platform/day-templates')).set(as(owner)).expect(200)).body;
+    expect(list.templates.map((t: any) => t.key)).toContain('general');
+    const t = (await http.get(api('/platform/day-templates/general')).set(as(owner)).expect(200)).body;
+    const draft = { ...t.draft, questions: [...t.draft.questions, { code: 'queue_long', phase: 'day', stage: 'voting', kind: 'yesno', text: 'Is the queue very long?' }] };
+    // A built-in event cannot be removed; codes must be unique
+    await http.put(api('/platform/day-templates/general/draft')).set(as(owner)).send({ template: { ...draft, events: { order: [], labels: {} } } }).expect(400);
+    await http.put(api('/platform/day-templates/general/draft')).set(as(owner)).send({ template: { ...draft, questions: [...draft.questions, draft.questions[0]] } }).expect(400);
+    await http.put(api('/platform/day-templates/general/draft')).set(as(owner)).send({ template: draft }).expect(200);
+    expect((await http.post(api('/platform/day-templates/general/publish')).set(as(owner)).expect(200)).body.version).toBe(1);
+    const again = (await http.get(api('/platform/day-templates/general')).set(as(owner)).expect(200)).body;
+    expect(again.hasDraft).toBe(false);
+    expect(again.published.questions.map((q: any) => q.code)).toContain('queue_long');
+    // An election using it is today: locked
+    await ds.query(`insert into public.elections (name, election_type, election_date, status, day_template) values ('Polls today', 'governorship', (now() at time zone 'Africa/Lagos')::date, 'upcoming', 'general')`);
+    await http.put(api('/platform/day-templates/general/draft')).set(as(owner)).send({ template: draft }).expect(200);
+    const r = await http.post(api('/platform/day-templates/general/publish')).set(as(owner)).expect(400);
+    expect(r.body.message).toContain('Polls today');
+  });
 });

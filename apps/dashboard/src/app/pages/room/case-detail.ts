@@ -55,6 +55,7 @@ const HIDDEN_EVENTS = ['report_merged', 'created'];
     <h2 class="title">{{ c.what ?? c.title }}@if (c.where && c.where.level === 'pu') { at {{ c.where.name }} }</h2>
     <div class="where">
       @if (c.where) { {{ c.where.level === 'pu' ? c.where.parents.join(' · ') : place(c.where) }} · <span class="code">{{ c.where.code }}</span> }
+      @if (c.pu_code) { · <a [routerLink]="['/unit', c.pu_code]">The unit's day</a> }
       @if (c.registered) { <span class="muted">({{ c.registered | number }} registered)</span> }
       <span class="muted">· {{ reportsLine(c.report_count, c.reporter_count, alerts().length) }} · opened {{ c.created_at | ago }}</span>
       @if (c.merged_into) { · merged into <a [routerLink]="['/room/case', c.merged_into]">another case</a> }

@@ -56,9 +56,12 @@ const ITEMS: { key: keyof Omit<Figures, 'votes' | 'status'>; label: string }[] =
 
       @if (c.status === 'asked') {
         @if (!differ()) {
+          <h3>{{ t('What do you see?') }}</h3>
           <div class="acts">
-            <ion-button expand="block" color="success" (click)="answer(c, true)" [disabled]="busy() || !c.mine"><ion-icon slot="start" name="checkmark-circle" />{{ t('It matches my sheet') }}</ion-button>
-            <ion-button expand="block" color="danger" fill="outline" (click)="differ.set(true)" [disabled]="busy()"><ion-icon slot="start" name="alert-circle" />{{ t('It is different') }}</ion-button>
+            <ion-button expand="block" color="success" (click)="answer(c, 'same')" [disabled]="busy() || !c.mine"><ion-icon slot="start" name="checkmark-circle" />{{ t('Same as my sheet') }}</ion-button>
+            <ion-button expand="block" color="danger" fill="outline" (click)="differ.set(true)" [disabled]="busy()"><ion-icon slot="start" name="alert-circle" />{{ t('A figure is different') }}</ion-button>
+            <ion-button expand="block" color="medium" fill="outline" (click)="answer(c, 'wrong_unit')" [disabled]="busy()"><ion-icon slot="start" name="swap-horizontal" />{{ t('It is another unit\'s sheet') }}</ion-button>
+            <ion-button expand="block" fill="clear" (click)="answer(c, 'unclear')" [disabled]="busy()">{{ t('Too unclear to tell') }}</ion-button>
           </div>
         } @else {
           <ion-list><ion-item>
@@ -66,12 +69,12 @@ const ITEMS: { key: keyof Omit<Figures, 'votes' | 'status'>; label: string }[] =
               [placeholder]="t('e.g. APC is 212 on my sheet but 312 on IReV')" />
           </ion-item></ion-list>
           <div class="acts">
-            <ion-button expand="block" color="danger" (click)="answer(c, false)" [disabled]="busy() || note.trim().length < 3">{{ t('Send to the legal desk') }}</ion-button>
+            <ion-button expand="block" color="danger" (click)="answer(c, 'different')" [disabled]="busy() || note.trim().length < 3">{{ t('Send to the legal desk') }}</ion-button>
             <ion-button expand="block" fill="clear" (click)="differ.set(false)">{{ t('Back') }}</ion-button>
           </div>
         }
       } @else {
-        <p class="done" [class.bad]="c.status === 'differs'">{{ c.status === 'matches' ? (c.auto ? t('Rumfa read the IReV sheet: it matches your result. Nothing to do.') : t('You said it matches. Thank you.')) : t('You said it is different. The legal desk has it.') }}
+        <p class="done" [class.bad]="c.status !== 'matches'">{{ doneText(c) }}
           @if (c.note) { <br><i>{{ c.note }}</i> }</p>
       }
       @if (others().length) { <p class="hint">{{ others().length }} {{ t('more to check') }}: <a (click)="idx.set(idx() + 1)">{{ t('next') }}</a></p> }
@@ -135,11 +138,19 @@ export default class IrevCheckPage {
     try { window.open(await this.checks.sheetUrl(c), '_blank'); } catch (e) { await this.ui.error(e); }
     this.opening.set(false);
   }
-  async answer(c: IrevCheck, matches: boolean) {
+  doneText(c: IrevCheck): string {
+    if (c.status === 'matches') return c.auto ? this.t('Rumfa read the IReV sheet: it matches your result. Nothing to do.') : this.t('You said it matches. Thank you.');
+    if (c.answer_kind === 'wrong_unit') return this.t('You said IReV shows another unit\'s sheet. The legal desk has it.');
+    if (c.status === 'unclear') return this.t('You said the IReV sheet is too unclear. The situation room will read it.');
+    return this.t('You said it is different. The legal desk has it.');
+  }
+  async answer(c: IrevCheck, kind: 'same' | 'different' | 'wrong_unit' | 'unclear') {
+    if (kind === 'wrong_unit' && !(await this.ui.confirm('Another unit\'s sheet?', 'The legal desk is told that IReV shows the wrong sheet for your unit.', 'Yes, tell them', 'Cancel'))) return;
     this.busy.set(true);
     try {
-      await this.checks.answer(c.id, matches, matches ? undefined : this.note.trim());
-      await this.ui.toast(matches ? this.t('Thank you. Your unit is verified.') : this.t('Sent. The legal desk will look into it and may call you.'));
+      await this.checks.answer(c.id, kind === 'same', kind === 'different' ? this.note.trim() : undefined, kind);
+      await this.ui.toast(kind === 'same' ? this.t('Thank you. Your unit is verified.') : kind === 'unclear' ? this.t('Thank you. The situation room will read it.')
+        : this.t('Sent. The legal desk will look into it and may call you.'));
       this.differ.set(false); this.note = '';
       if (!this.checks.pending().length) await this.router.navigateByUrl('/');
     } catch (e) { await this.ui.error(e); }

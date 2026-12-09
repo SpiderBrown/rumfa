@@ -3,7 +3,7 @@ import { Api } from './api';
 
 export interface Figures { registered: number | null; accredited: number | null; rejected: number | null; total_valid: number | null; votes: Record<string, number>; status?: string }
 export interface IrevCheck {
-  id: string; election_id: string; pu_code: string; status: 'asked' | 'matches' | 'differs'; note: string | null; case_id: string | null;
+  id: string; election_id: string; pu_code: string; status: 'asked' | 'matches' | 'differs' | 'unclear'; answer_kind?: 'same' | 'different' | 'wrong_unit' | 'unclear' | null; note: string | null; case_id: string | null;
   asked_at: string; answered_at: string | null; election_name: string; pu_name: string; mine: Figures | null; irev: Figures | null;
   /** Rumfa read the IReV sheet and it matched: settled without an answer. diff: what the reading found different. */
   auto?: boolean; diff?: string[] | null;
@@ -50,8 +50,8 @@ export class IrevChecks {
     return r.queued ? 'Rumfa is looking at IReV for your unit. You will get a notification when the sheet is there.' : (r.reason ?? 'Checked a moment ago');
   }
 
-  async answer(id: string, matches: boolean, note?: string): Promise<{ caseId: string | null }> {
-    const r = await this.api.post<{ caseId: string | null }>(`/irev-checks/${id}`, { matches, note });
+  async answer(id: string, matches: boolean, note?: string, kind?: 'same' | 'different' | 'wrong_unit' | 'unclear'): Promise<{ caseId: string | null }> {
+    const r = await this.api.post<{ caseId: string | null }>(`/irev-checks/${id}`, { matches, note, kind });
     await this.load();
     return r;
   }

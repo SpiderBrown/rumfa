@@ -75,6 +75,7 @@ export class Shell {
       { path: '/places', icon: 'map', label: 'Places' },
       { path: '/parties', icon: 'flag', label: 'Parties' },
       { path: '/elections', icon: 'how_to_vote', label: 'Elections' },
+      { path: '/day-questions', icon: 'checklist', label: 'Election day questions' },
       { path: '/contacts', icon: 'contact_phone', label: 'Authority contacts' },
     ] },
     { title: 'Results data', links: [

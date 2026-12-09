@@ -85,6 +85,7 @@ export function startWorker(ds: DataSource): { stop: () => Promise<void> } {
     every('trend', 600, () => runTrendCheck()),
     every('figures', 300, () => q(`select public.svc_flag_missing_accreditation('11:00')`)), // checked in, no accreditation figure
     every('tasks', 300, () => q(`select public.svc_flag_not_checked_in('08:30')`)),   // agents not checked in once voting starts
+    every('readiness', 600, () => q(`select public.svc_escalate_readiness('18:00')`)), // agents' readiness problems still open at 6 pm the day before → room
     every('stale-contacts', 3600, () => q(`select app.mark_stale_contacts(7)`)),
   ];
 

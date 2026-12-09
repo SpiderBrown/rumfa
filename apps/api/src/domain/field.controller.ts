@@ -8,6 +8,7 @@ import { StorageService } from '../common/storage.service';
 import { callFn, elections } from '../common/fn';
 import { checkinFence, checkinWindow } from '../common/checkin-window';
 import { judgeCheckin } from '../shared';
+import { afterChecklist } from './day.controller';
 
 const PU = /^\d{2}-\d{2}-\d{2}-\d{3}$/;
 
@@ -59,6 +60,8 @@ class FullPhotoDto { @ApiProperty({ description: 'From POST /media/upload-url (k
 class IrevAnswerDto {
   @ApiProperty({ description: 'true: IReV shows the same figures as the signed sheet' }) @IsBoolean() matches: boolean;
   @ApiPropertyOptional({ description: 'What is different' }) @IsOptional() @IsString() @MaxLength(1000) note?: string;
+  @ApiPropertyOptional({ enum: ['same', 'different', 'wrong_unit', 'unclear'], description: "What the agent saw: another unit's sheet, or too unclear to compare" })
+  @IsOptional() @IsIn(['same', 'different', 'wrong_unit', 'unclear']) kind?: 'same' | 'different' | 'wrong_unit' | 'unclear';
 }
 class IncidentDetailsDto {
   @ApiProperty({ description: 'The app\'s id for the report (the clientId it was sent with)' }) @IsUUID() clientId: string;
@@ -155,11 +158,17 @@ export class FieldController {
 
   @Put('checklist') @HttpCode(204) @Roles('agent', 'volunteer', 'coordinator')
   async checklist(@CurrentUser() user: AuthUser, @Body() d: ChecklistDto) {
-    await this.db.asUser(user, async (q) => q(
-      `insert into public.checklist_responses (tenant_id, election_id, volunteer_id, pu_code, item_code, answer, client_id)
-       values ($1, $2, $3, $4, $5, $6, $7)
-       on conflict (election_id, volunteer_id, item_code) do update set answer = excluded.answer, at = now()`,
-      [user.tid, await this.live(q, user), user.mid, d.pu, d.item, JSON.stringify(d.answer ?? null), d.clientId]));
+    const election = await this.db.asUser(user, async (q) => {
+      const live = await this.live(q, user);
+      await q(
+        `insert into public.checklist_responses (tenant_id, election_id, volunteer_id, pu_code, item_code, answer, client_id)
+         values ($1, $2, $3, $4, $5, $6, $7)
+         on conflict (election_id, volunteer_id, item_code) do update set answer = excluded.answer, at = now()`,
+        [user.tid, live, user.mid, d.pu, d.item, JSON.stringify(d.answer ?? null), d.clientId]);
+      return live;
+    });
+    // Readiness before election day: a "no" goes to the coordinator (and the help desk when urgent)
+    await afterChecklist(this.db, user, election, d.pu, d.item, d.answer?.value, d.clientId);
   }
 
   @Post('quick-tallies') @HttpCode(204) @Roles('agent', 'volunteer', 'coordinator')
@@ -256,10 +265,11 @@ export class FieldController {
   @Post('irev-checks/:id') @HttpCode(200) @Roles('agent', 'coordinator')
   @ApiOperation({ summary: 'Answer: the IReV sheet matches my signed sheet, or it is different (opens a case)' })
   async answerIrev(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string, @Body() d: IrevAnswerDto) {
-    if (!d.matches && !d.note?.trim()) throw new BadRequestException('Say what is different');
-    const caseId = await this.db.asUser(user, (q) => callFn(q, 'answer_irev_check', { p_id: id, p_matches: d.matches, p_note: d.note?.trim() || null }));
-    // Different: keep our own copy of INEC's sheet with the case, in case it is changed or taken down on IReV
-    if (!d.matches && caseId) void this.keepIrevEvidence(user.tid, id, caseId).catch(() => undefined);
+    const kind = d.kind ?? (d.matches ? 'same' : 'different');
+    if (kind === 'different' && !d.note?.trim()) throw new BadRequestException('Say what is different');
+    const caseId = await this.db.asUser(user, (q) => callFn(q, 'answer_irev_check', { p_id: id, p_matches: kind === 'same', p_note: d.note?.trim() || null, p_kind: kind }));
+    // Not the same: keep our own copy of INEC's sheet with the case, in case it is changed or taken down on IReV
+    if (kind !== 'same' && caseId) void this.keepIrevEvidence(user.tid, id, caseId).catch(() => undefined);
     return { caseId: caseId ?? null };
   }
 

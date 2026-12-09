@@ -6,6 +6,7 @@ import { I18n } from './i18n';
 import { Outbox } from './outbox';
 import { ResultStatus, diffLines, type MyResult } from './result-status';
 import { Ui } from './ui';
+import { Api } from './api';
 
 /**
  * The check of the agent's result, right after it is sent: the sheet photo being read (usually under a minute), then
@@ -43,23 +44,37 @@ import { Ui } from './ui';
           @let x = r()!;
           @if (x.review?.review === 'needed' || x.sheet_status === 'differs') {
             <b class="ttl"><ion-icon name="alert-circle" />{{ t('Your sheet photo shows different figures') }}</b>
-            <p>{{ t('Look at the signed sheet. Which figures are right?') }}</p>
-            @if (lines().length) {
-              <table>
-                <tr><th></th><th>{{ t('You typed') }}</th><th>{{ t('Sheet shows') }}</th></tr>
-                @for (d of lines(); track d.key) { <tr><td>{{ t(d.label) }}</td><td>{{ d.mine ?? '–' }}</td><td class="d">{{ d.sheet ?? '–' }}</td></tr> }
-              </table>
-            }
-            @if (x.review?.review === 'needed') {
+            @if (lines().length === 1 && x.review?.review === 'needed') {
+              @let d = lines()[0];
+              <!-- One figure: the two numbers themselves are the answers, so nobody has to work out "mine" or "the sheet" -->
+              <p>{{ t('Look at the signed sheet.') }} <b>{{ t(d.label) }}</b>: {{ t('which number is on it?') }}</p>
+              <div class="nums">
+                <button (click)="settle('agent', d.mine)"><b>{{ d.mine ?? '–' }}</b><small>{{ t('is correct') }}</small><span>{{ t('what you typed') }}</span></button>
+                <button (click)="settle('sheet', d.sheet)"><b>{{ d.sheet ?? '–' }}</b><small>{{ t('is correct') }}</small><span>{{ t('what we read on the photo') }}</span></button>
+              </div>
+              <button class="neither" routerLink="/result" [queryParams]="{ photo: 1 }"><ion-icon name="camera" />{{ t('Neither, or I can\'t tell: take the photo again') }}</button>
+            } @else {
+              <p>{{ t('Look at the signed sheet. Which figures are right?') }}</p>
+              @if (lines().length) {
+                <table>
+                  <tr><th></th><th>{{ t('You typed') }}</th><th>{{ t('Sheet shows') }}</th></tr>
+                  @for (d of lines(); track d.key) { <tr><td>{{ t(d.label) }}</td><td>{{ d.mine ?? '–' }}</td><td class="d">{{ d.sheet ?? '–' }}</td></tr> }
+                </table>
+              }
+              @if (x.review?.review === 'needed') {
+                <div class="two">
+                  <button class="p" (click)="settle('agent')">{{ t('What I typed is right') }}</button>
+                  <button (click)="settle('sheet')">{{ t('The photo is right') }}</button>
+                </div>
+              }
               <div class="two">
-                <button class="p" (click)="settle('agent')">{{ t('Mine are right') }}</button>
-                <button (click)="settle('sheet')">{{ t('The sheet is right') }}</button>
+                <button routerLink="/result">{{ t('Correct my figures') }}</button>
+                <button routerLink="/result" [queryParams]="{ photo: 1 }">{{ t('Take the photo again') }}</button>
               </div>
             }
-            <div class="two">
-              <button routerLink="/result">{{ t('Correct my figures') }}</button>
-              <button routerLink="/result" [queryParams]="{ photo: 1 }">{{ t('Take the photo again') }}</button>
-            </div>
+            <!-- A number changed on the sheet itself is evidence: the legal desk looks at it -->
+            @if (altered()) { <p class="flagged"><ion-icon name="flag" />{{ t('Sent to the legal desk: the sheet looks written over.') }}</p> }
+            @else { <button class="flag" (click)="flagAltered()"><ion-icon name="flag" />{{ t('The sheet looks written over or changed') }}</button> }
           } @else if (x.sheet_status === 'wrong_unit') {
             <b class="ttl"><ion-icon name="alert-circle" />{{ t('This photo shows another unit\\'s sheet') }}</b>
             <p>{{ t('Take a photo of your own unit\\'s signed sheet. Your figures are already sent; only the photo is needed.') }}</p>
@@ -92,6 +107,14 @@ import { Ui } from './ui';
       border: 1.5px solid #d5dae1; background: #fff; font: inherit; font-size: 14px; font-weight: 700; color: var(--r-ink); line-height: 1.2; }
     .two button.p { background: var(--r-accent); border-color: var(--r-accent); color: #fff; }
     .two button ion-icon { font-size: 18px; }
+    .nums { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
+    .nums button { display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 12px 6px; border-radius: 16px; border: 2px solid #d5dae1; background: #fff; font: inherit; color: var(--r-ink); }
+    .nums b { font-size: 30px; line-height: 1.1; } .nums small { font-size: 14px; font-weight: 800; } .nums span { font-size: 12px; color: var(--r-muted); }
+    .nums button:active { border-color: var(--r-accent); background: var(--r-accent-soft); }
+    .neither { display: flex; align-items: center; justify-content: center; gap: 6px; width: 100%; min-height: 44px; margin-top: 8px; border: 0; background: none;
+      font: inherit; font-size: 14px; font-weight: 700; color: var(--r-blue); }
+    .flag { display: flex; align-items: center; gap: 6px; margin-top: 10px; padding: 0; border: 0; background: none; font: inherit; font-size: 13.5px; font-weight: 700; color: #9a3412; }
+    .flagged { display: flex; align-items: center; gap: 6px; font-weight: 700; color: #9a3412; }
   `,
 })
 export class ResultCheck {
@@ -132,13 +155,26 @@ export class ResultCheck {
   });
 
   /** The agent settles it: their figures, or the sheet reading's, become the final result */
-  async settle(choice: 'agent' | 'sheet') {
-    const ok = await this.ui.confirm(choice === 'agent' ? 'Keep your figures?' : 'Use the figures on the sheet?',
+  async settle(choice: 'agent' | 'sheet', n?: number | null) {
+    const ok = await this.ui.confirm(n != null ? `${n} ${this.t('is correct?')}` : choice === 'agent' ? 'Keep your figures?' : 'Use the figures on the sheet?',
       choice === 'agent' ? 'Your figures become the final result for your unit. The situation room can still see both.'
         : 'The figures read from the sheet photo become the final result for your unit.', 'Yes', 'Cancel');
     if (!ok) return;
     try { await this.rs.resolve(choice); await this.ui.toast('Saved as the final result'); }
     catch (e) { await this.ui.error(e); }
+  }
+  /** "The sheet looks written over": a case for the legal desk, with the figures that differ */
+  private api = inject(Api);
+  altered = computed(() => { const r = this.r(); return !!r && this.flaggedFor() === `${r.id}`; });
+  private flaggedFor = signal<string | null>(localStorage.getItem('rumfa.sheetflag'));
+  async flagAltered() {
+    const r = this.r(); if (!r) return;
+    if (!(await this.ui.confirm('The sheet looks written over?', 'The legal desk is told, with your photo and both sets of figures.', 'Tell them', 'Cancel'))) return;
+    const what = this.lines().map((d) => `${d.label}: typed ${d.mine ?? '–'}, photo ${d.sheet ?? '–'}`).join('; ');
+    await this.outbox.add('incident', { pu: this.api.me()!.area_code, category: 'result_dispute', severity: 'high',
+      description: `Result sheet looks written over or changed (result ${r.version}). ${what}` }, 'Sheet looks written over');
+    localStorage.setItem('rumfa.sheetflag', r.id); this.flaggedFor.set(r.id);
+    await this.ui.toast('Sent to the legal desk');
   }
   settledText(r: MyResult) {
     const who = r.review?.decided_by === 'you' ? this.t('You') : r.review?.decided_by === 'room' ? this.t('The situation room') : this.t('Your team');

@@ -1,14 +1,12 @@
 // For demos on a local or test server: an agent starts their day afresh (no check-in, answers, events, results,
-// reports or the cases they opened), without making a new user. On a server with DEMO_RESET=1 that is not production,
-// for anyone; on any server (production too), only for the test agents in DEMO_RESET_AGENTS (default VK2P). For
-// everyone else these routes do not exist (404).
+// reports or the cases they opened), without making a new user. Only for the test agents whose codes are in
+// DEMO_RESET_AGENTS (default VK2P), on any server; for everyone else these routes do not exist (404).
 import { Controller, Get, HttpCode, NotFoundException, Post } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { CurrentUser, Roles } from '../auth/decorators';
 import type { AuthUser } from '../auth/auth.types';
 import { Db } from '../database/db.service';
 
-export const demoResetOn = () => process.env.NODE_ENV !== 'production' && process.env.DEMO_RESET === '1';
 /** Agent codes that may reset themselves on any server: test accounts used against the live API */
 const demoAgents = () => (process.env.DEMO_RESET_AGENTS ?? 'VK2P').split(',').map((x) => x.trim().toUpperCase()).filter(Boolean);
 
@@ -19,7 +17,6 @@ export class DemoController {
   constructor(private readonly db: Db) {}
 
   private async guard(u: AuthUser) {
-    if (demoResetOn()) return;
     const [v] = await this.db.system(`select agent_code from public.volunteers where id = $1 and tenant_id = $2`, [u.mid, u.tid]);
     if (!v?.agent_code || !demoAgents().includes(String(v.agent_code).toUpperCase())) throw new NotFoundException();
   }
